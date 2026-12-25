@@ -1,0 +1,846 @@
+"use client";
+
+import React, { useCallback, useEffect, useState } from "react";
+import Link from "next/link";
+import {
+  AlertTriangle,
+  ArrowLeft,
+  ExternalLink,
+  Layers,
+  Loader2,
+  PieChart,
+  Radar,
+  RefreshCw,
+  ShieldAlert,
+  Sparkles,
+} from "lucide-react";
+import type {
+  FullMarketCandidate,
+  FullMarketDiscoveryReport,
+} from "@/lib/research/full-market-scanner";
+import type {
+  PortfolioAllocationReport,
+  PortfolioRiskProfile,
+} from "@/lib/research/portfolio-engine";
+import { cn } from "@/lib/utils";
+
+type RadarSubTab = "catalyst" | "breakout" | "value" | "risk_mine";
+
+function CandidateTable({
+  items,
+  emptyText,
+}: {
+  items: FullMarketCandidate[];
+  emptyText: string;
+}) {
+  if (items.length === 0) {
+    return (
+      <div className="rounded-xl border border-dashed border-slate-300 bg-slate-50/60 p-8 text-center text-sm text-slate-500">
+        {emptyText}
+      </div>
+    );
+  }
+  return (
+    <div className="space-y-3">
+      {items.map((item) => (
+        <article
+          key={`${item.code}-${item.signalLabel}`}
+          className="rounded-xl border border-slate-200 bg-white p-4 shadow-2xs transition hover:border-blue-300"
+        >
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-lg font-bold text-slate-900">{item.name}</span>
+              <span className="font-mono text-xs text-slate-500">{item.code}</span>
+              <span className="rounded-md border border-blue-200 bg-blue-50 px-2 py-0.5 text-xs font-semibold text-blue-800">
+                {item.boardLabel}
+              </span>
+              <span className="rounded-md bg-indigo-50 px-2 py-0.5 text-xs font-bold text-indigo-800">
+                {item.signalLabel}
+              </span>
+              {item.isOutside72 ? (
+                <span className="rounded-full bg-emerald-600 px-2.5 py-0.5 text-[11px] font-bold text-white">
+                  72股池外新发现
+                </span>
+              ) : (
+                <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-600">
+                  核心池内共振
+                </span>
+              )}
+            </div>
+
+            <div className="flex items-baseline gap-2.5 tabular-nums">
+              <span className="text-xl font-extrabold text-slate-900">
+                ¥{item.latestPrice.toFixed(2)}
+              </span>
+              <span
+                className={cn(
+                  "text-sm font-bold",
+                  item.changePct > 0
+                    ? "text-[var(--up)]"
+                    : item.changePct < 0
+                    ? "text-[var(--down)]"
+                    : "text-slate-600"
+                )}
+              >
+                {item.changePct > 0 ? "+" : ""}
+                {item.changePct.toFixed(2)}%
+              </span>
+            </div>
+          </div>
+
+          <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-slate-600 tabular-nums">
+            <span>
+              总市值 <strong>{item.totalCapBillion !== null ? `${item.totalCapBillion.toFixed(0)}亿` : "--"}</strong>
+            </span>
+            <span>
+              成交额 <strong>{item.turnoverAmountBillion.toFixed(2)}亿</strong>
+            </span>
+            <span>
+              换手率 <strong>{item.turnoverRatePct !== null ? `${item.turnoverRatePct.toFixed(2)}%` : "--"}</strong>
+            </span>
+            <span>
+              PE(TTM) <strong>{item.peTtm !== null ? item.peTtm.toFixed(1) : "--"}</strong>
+            </span>
+            <span>
+              PB <strong>{item.pb !== null ? item.pb.toFixed(2) : "--"}</strong>
+            </span>
+            <span className="text-blue-700 font-semibold">适配：{item.targetSystem}</span>
+          </div>
+
+          <p className="mt-2.5 rounded-lg bg-slate-50 px-3 py-2 text-sm leading-relaxed text-slate-700">
+            {item.reason}
+          </p>
+
+          {item.eventUrl ? (
+            <div className="mt-2 flex justify-end">
+              <a
+                href={item.eventUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1 text-xs font-semibold text-blue-700 hover:underline"
+              >
+                核验巨潮资讯原始法定公告 PDF（{item.eventDate}）
+                <ExternalLink className="h-3.5 w-3.5" />
+              </a>
+            </div>
+          ) : null}
+        </article>
+      ))}
+    </div>
+  );
+}
+
+export function FullMarketPortfolioView() {
+  const [activeMainTab, setActiveMainTab] = useState<"radar" | "portfolio">("radar");
+  const [radarTab, setRadarTab] = useState<RadarSubTab>("catalyst");
+
+  const [discovery, setDiscovery] = useState<FullMarketDiscoveryReport | null>(null);
+  const [discoveryLoading, setDiscoveryLoading] = useState(true);
+  const [discoveryError, setDiscoveryError] = useState<string | null>(null);
+
+  const [capitalInput, setCapitalInput] = useState("100000");
+  const [riskProfile, setRiskProfile] = useState<PortfolioRiskProfile>("balanced");
+  const [portfolio, setPortfolio] = useState<PortfolioAllocationReport | null>(null);
+  const [portfolioLoading, setPortfolioLoading] = useState(true);
+  const [portfolioError, setPortfolioError] = useState<string | null>(null);
+
+  const handleRefreshDiscovery = useCallback(async () => {
+    setDiscoveryLoading(true);
+    setDiscoveryError(null);
+    try {
+      const res = await fetch("/api/research/full-market?force=true", { cache: "no-store" });
+      const json = (await res.json()) as FullMarketDiscoveryReport & { error?: string };
+      if (!res.ok || json.error) throw new Error(json.error || `HTTP ${res.status}`);
+      setDiscovery(json);
+    } catch (err) {
+      setDiscoveryError(err instanceof Error ? err.message : "全市场扫描失败");
+    } finally {
+      setDiscoveryLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    fetch("/api/research/full-market", { cache: "no-store" })
+      .then(async (res) => {
+        const json = (await res.json()) as FullMarketDiscoveryReport & { error?: string };
+        if (!res.ok || json.error) throw new Error(json.error || `HTTP ${res.status}`);
+        if (!cancelled) {
+          setDiscovery(json);
+          setDiscoveryError(null);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setDiscoveryError(err instanceof Error ? err.message : "全市场扫描失败");
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setDiscoveryLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    const capNum = Math.max(10_000, Number(capitalInput) || 100_000);
+    fetch(`/api/research/portfolio?capital=${capNum}&profile=${riskProfile}`, {
+      cache: "no-store",
+    })
+      .then(async (res) => {
+        const json = (await res.json()) as PortfolioAllocationReport & { error?: string };
+        if (!res.ok || json.error) throw new Error(json.error || `HTTP ${res.status}`);
+        if (!cancelled) {
+          setPortfolio(json);
+          setPortfolioError(null);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setPortfolioError(err instanceof Error ? err.message : "组合相关性计算失败");
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setPortfolioLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [capitalInput, riskProfile]);
+
+  const b = discovery?.breadth;
+
+  return (
+    <div className="space-y-6 px-4 py-5 md:px-6">
+      {/* 顶栏 */}
+      <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+        <div>
+          <Link
+            href="/research"
+            className="inline-flex items-center gap-1 text-xs font-semibold text-blue-700 hover:underline"
+          >
+            <ArrowLeft className="h-3.5 w-3.5" />
+            返回四大选股体系总控台
+          </Link>
+          <h1 className="mt-1 text-2xl font-bold tracking-tight text-slate-900">
+            全市场 5,225 股动态雷达 & 组合凯利资金分配
+          </h1>
+          <p className="mt-1 text-sm text-slate-600">
+            打破 72 股静态池上限：实时扫描沪深全市场宽度与巨潮近 7 日法定公告，并基于 60 日真实跨体系相关性执行半凯利资金分配。
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => void handleRefreshDiscovery()}
+            disabled={discoveryLoading}
+            className="inline-flex items-center gap-1.5 rounded-xl bg-blue-700 px-4 py-2.5 text-sm font-semibold text-white shadow-xs transition hover:bg-blue-800 disabled:opacity-50"
+          >
+            <RefreshCw className={cn("h-4 w-4", discoveryLoading ? "animate-spin" : "")} />
+            立即重扫全市场 5,225 股
+          </button>
+        </div>
+      </div>
+
+      {/* 主切换 Tabs */}
+      <div className="flex flex-wrap gap-2">
+        <button
+          type="button"
+          onClick={() => setActiveMainTab("radar")}
+          className={cn(
+            "inline-flex items-center gap-2 rounded-xl border px-4 py-2.5 text-sm font-bold transition",
+            activeMainTab === "radar"
+              ? "border-blue-700 bg-blue-700 text-white shadow-xs"
+              : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
+          )}
+        >
+          <Radar className="h-4 w-4" />
+          全市场 5,225 股宽度 & 巨潮法定公告雷达
+        </button>
+        <button
+          type="button"
+          onClick={() => setActiveMainTab("portfolio")}
+          className={cn(
+            "inline-flex items-center gap-2 rounded-xl border px-4 py-2.5 text-sm font-bold transition",
+            activeMainTab === "portfolio"
+              ? "border-indigo-700 bg-indigo-700 text-white shadow-xs"
+              : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
+          )}
+        >
+          <PieChart className="h-4 w-4" />
+          组合层 4×4 相关性矩阵 & 动态半凯利资金分配
+        </button>
+      </div>
+
+      {/* =================================================================== */}
+      {/* TAB 1: 全市场 5,225 股宽度 + 巨潮公告黑马雷达                         */}
+      {/* =================================================================== */}
+      {activeMainTab === "radar" ? (
+        <div className="space-y-5">
+          {discoveryLoading && !discovery ? (
+            <div className="flex items-center justify-center gap-2.5 rounded-2xl border border-slate-200 bg-white py-16 text-base text-slate-600">
+              <Loader2 className="h-5 w-5 animate-spin text-blue-700" />
+              正在并发扫描沪深 5,225 只 A 股实时快照与巨潮资讯近 7 日法定公告...
+            </div>
+          ) : discoveryError ? (
+            <div className="rounded-2xl border border-rose-200 bg-rose-50 p-5 text-sm text-rose-800">
+              全市场扫描失败：{discoveryError}
+            </div>
+          ) : discovery && b ? (
+            <>
+              {/* 1. 全市场 5,225 股真实情绪宽度与熔断诊断面板 */}
+              <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="rounded-full bg-slate-900 px-2.5 py-0.5 text-xs font-bold text-white">
+                      全市场真实宽度 [K]
+                    </span>
+                    <span className="text-lg font-extrabold text-slate-900">
+                      情绪阶段：{b.stage}
+                    </span>
+                    <span className="rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-0.5 text-xs font-bold text-blue-800">
+                      建议短线总仓位上限：{b.maxPositionLabel}
+                    </span>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                    <span
+                      className={cn(
+                        "rounded-full border px-2.5 py-0.5 font-bold",
+                        b.circuitBreakerTriggered
+                          ? "border-rose-300 bg-rose-100 text-rose-800"
+                          : "border-emerald-200 bg-emerald-50 text-emerald-700"
+                      )}
+                    >
+                      {b.circuitBreakerTriggered ? "已触发全市场熔断（0%）" : "未触发全市场熔断"}
+                    </span>
+                    <span className="rounded-full border border-slate-200 bg-slate-50 px-2.5 py-0.5 font-semibold text-slate-600">
+                      {discovery.storageBackend === "supabase" ? "Supabase 云端持久化" : "本地 JSON"} ·{" "}
+                      {discovery.scanDate} · 耗时 {(discovery.scanDurationMs / 1000).toFixed(1)}s
+                    </span>
+                  </div>
+                </div>
+
+                {/* 6 项全市场大字 KPI */}
+                <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+                  <div className="rounded-xl bg-slate-50 p-3">
+                    <div className="text-xs text-slate-500">实扫有效非ST</div>
+                    <div className="mt-1 text-xl font-extrabold text-slate-900 tabular-nums">
+                      {b.totalActiveNonSt} 只
+                    </div>
+                    <div className="text-[11px] text-slate-500">
+                      目录共 {b.totalListedCatalog} 只
+                    </div>
+                  </div>
+
+                  <div className="rounded-xl bg-slate-50 p-3">
+                    <div className="text-xs text-slate-500">上涨 / 下跌占比</div>
+                    <div className="mt-1 text-xl font-extrabold text-slate-900 tabular-nums">
+                      {b.upRatioPct}%
+                    </div>
+                    <div className="text-[11px] text-slate-500 tabular-nums">
+                      涨 {b.upCount} / 跌 {b.downCount}
+                    </div>
+                  </div>
+
+                  <div className="rounded-xl bg-slate-50 p-3">
+                    <div className="text-xs text-slate-500">非ST 涨停 / 跌停</div>
+                    <div className="mt-1 text-xl font-extrabold tabular-nums">
+                      <span className="text-[var(--up)]">{b.limitUpCount}</span>
+                      <span className="mx-1 text-slate-400">/</span>
+                      <span className="text-[var(--down)]">{b.limitDownCount}</span>
+                    </div>
+                    <div className="text-[11px] text-slate-500 tabular-nums">
+                      大面(≤-7%) {b.bigLossCount} 家
+                    </div>
+                  </div>
+
+                  <div className="rounded-xl bg-slate-50 p-3">
+                    <div className="text-xs text-slate-500">全市场炸板率</div>
+                    <div className="mt-1 text-xl font-extrabold text-amber-800 tabular-nums">
+                      {b.blownBoardRatePct !== null ? `${b.blownBoardRatePct}%` : "--"}
+                    </div>
+                    <div className="text-[11px] text-slate-500 tabular-nums">
+                      炸板 {b.blownBoardCount} 家
+                    </div>
+                  </div>
+
+                  <div className="rounded-xl bg-slate-50 p-3">
+                    <div className="text-xs text-slate-500">沪深总成交额</div>
+                    <div className="mt-1 text-xl font-extrabold text-blue-800 tabular-nums">
+                      {b.totalTurnoverBillion.toFixed(0)} 亿
+                    </div>
+                    <div className="text-[11px] text-slate-500">真实逐股汇总</div>
+                  </div>
+
+                  <div className="rounded-xl bg-slate-50 p-3">
+                    <div className="text-xs text-slate-500">风格跷跷板</div>
+                    <div className="mt-1 text-sm font-extrabold text-slate-900 tabular-nums">
+                      微盘 {b.microCapAvgPct > 0 ? "+" : ""}
+                      {b.microCapAvgPct}%
+                    </div>
+                    <div className="text-xs font-semibold text-slate-600 tabular-nums">
+                      大盘 {b.largeCapAvgPct > 0 ? "+" : ""}
+                      {b.largeCapAvgPct}% · 20CM {b.growth20cmAvgPct > 0 ? "+" : ""}
+                      {b.growth20cmAvgPct}%
+                    </div>
+                  </div>
+                </div>
+
+                {discovery.static72RiskOverlap.length > 0 ? (
+                  <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-xs text-rose-900">
+                    <strong className="inline-flex items-center gap-1 text-rose-800">
+                      <ShieldAlert className="h-4 w-4" />
+                      核心 72 股池近 7 日巨潮法定排雷预警（{discovery.static72RiskOverlap.length} 条）：
+                    </strong>
+                    <span className="ml-1">
+                      {discovery.static72RiskOverlap
+                        .map((r) => `${r.name}(${r.code})：${r.title}`)
+                        .join(" ｜ ")}
+                    </span>
+                  </div>
+                ) : null}
+              </section>
+
+              {/* 2. 四类全市场动态初筛切换 */}
+              <div className="flex flex-wrap gap-2">
+                {[
+                  {
+                    id: "catalyst" as const,
+                    label: `巨潮公告催化黑马（${discovery.catalystDarkHorses.length}）`,
+                  },
+                  {
+                    id: "breakout" as const,
+                    label: `全市场放量突破先锋（${discovery.shortTermBreakouts.length}）`,
+                  },
+                  {
+                    id: "value" as const,
+                    label: `≤180亿低估值右侧初筛（${discovery.valueInflectionScreen.length}）`,
+                  },
+                  {
+                    id: "risk_mine" as const,
+                    label: `巨潮减持/立案排雷黑名单（${discovery.riskMineBlacklist.length}）`,
+                  },
+                ].map((t) => (
+                  <button
+                    key={t.id}
+                    type="button"
+                    onClick={() => setRadarTab(t.id)}
+                    className={cn(
+                      "rounded-full border px-3.5 py-1.5 text-xs font-bold transition",
+                      radarTab === t.id
+                        ? t.id === "risk_mine"
+                          ? "border-rose-700 bg-rose-700 text-white"
+                          : "border-blue-700 bg-blue-700 text-white"
+                        : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
+                    )}
+                  >
+                    {t.label}
+                  </button>
+                ))}
+              </div>
+
+              {radarTab === "catalyst" ? (
+                <CandidateTable
+                  items={discovery.catalystDarkHorses}
+                  emptyText="近 7 日暂无通过流动性与排雷过滤的重大合同/业绩/重组/增持公告标的。"
+                />
+              ) : radarTab === "breakout" ? (
+                <CandidateTable
+                  items={discovery.shortTermBreakouts}
+                  emptyText="当日全市场暂无满足 ≥5亿成交额且涨幅 ≥5% 的非一字放量先锋。"
+                />
+              ) : radarTab === "value" ? (
+                <CandidateTable
+                  items={discovery.valueInflectionScreen}
+                  emptyText="当日全市场暂无满足 30–180亿市值、0<PE≤25、PB≤3.5 且右侧微涨的中小盘标的。"
+                />
+              ) : (
+                <div className="space-y-2.5">
+                  {discovery.riskMineBlacklist.map((ev) => (
+                    <div
+                      key={ev.id}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-rose-200/80 bg-rose-50/40 px-4 py-3 text-sm"
+                    >
+                      <div className="space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <AlertTriangle className="h-4 w-4 text-rose-600 shrink-0" />
+                          <span className="font-bold text-slate-900">{ev.name}</span>
+                          <span className="font-mono text-xs text-slate-500">{ev.code}</span>
+                          <span className="rounded bg-rose-100 px-2 py-0.5 text-[11px] font-bold text-rose-800">
+                            {ev.announcementDate}
+                          </span>
+                          {ev.inStatic72Pool ? (
+                            <span className="rounded bg-rose-700 px-2 py-0.5 text-[11px] font-bold text-white">
+                              命中核心72股池！
+                            </span>
+                          ) : null}
+                        </div>
+                        <div className="text-xs text-slate-700">{ev.title}</div>
+                      </div>
+                      <a
+                        href={ev.pdfUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 text-xs font-semibold text-rose-700 hover:underline shrink-0"
+                      >
+                        巨潮公告原件
+                        <ExternalLink className="h-3.5 w-3.5" />
+                      </a>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div className="text-xs text-slate-500 space-y-1">
+                {discovery.dataGaps.map((g, i) => (
+                  <p key={i}>{g}</p>
+                ))}
+              </div>
+            </>
+          ) : null}
+        </div>
+      ) : (
+        /* ================================================================= */
+        /* TAB 2: 组合层 4×4 相关性矩阵 & 动态半凯利资金分配                    */
+        /* ================================================================= */
+        <div className="space-y-5">
+          {/* 账户总资金 & 风险偏好控制条 */}
+          <section className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-indigo-200 bg-white p-4 shadow-2xs">
+            <div className="flex flex-wrap items-center gap-2.5 text-sm">
+              <label className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5">
+                <span className="text-xs font-bold text-slate-600">总资金（元）</span>
+                <input
+                  type="number"
+                  min={10000}
+                  step={10000}
+                  value={capitalInput}
+                  onChange={(e) => setCapitalInput(e.target.value)}
+                  className="w-28 bg-transparent font-extrabold text-slate-900 tabular-nums focus:outline-none"
+                />
+              </label>
+              {["100000", "300000", "1000000"].map((v) => (
+                <button
+                  key={v}
+                  type="button"
+                  onClick={() => setCapitalInput(v)}
+                  className={cn(
+                    "rounded-lg border px-2.5 py-1.5 text-xs font-semibold",
+                    capitalInput === v
+                      ? "border-indigo-700 bg-indigo-50 text-indigo-800"
+                      : "border-slate-200 bg-white text-slate-600"
+                  )}
+                >
+                  ¥{(Number(v) / 10000).toFixed(0)}万
+                </button>
+              ))}
+            </div>
+
+            <div className="flex items-center gap-1.5 rounded-xl bg-slate-100 p-1 text-xs">
+              {(
+                [
+                  { id: "conservative", label: "保守 0.25x Kelly" },
+                  { id: "balanced", label: "均衡 0.50x Kelly" },
+                  { id: "aggressive", label: "积极 0.65x Kelly" },
+                ] as const
+              ).map((p) => (
+                <button
+                  key={p.id}
+                  type="button"
+                  onClick={() => setRiskProfile(p.id)}
+                  className={cn(
+                    "rounded-lg px-3 py-1.5 font-bold transition",
+                    riskProfile === p.id
+                      ? "bg-white text-indigo-700 shadow-2xs"
+                      : "text-slate-600 hover:text-slate-900"
+                  )}
+                >
+                  {p.label}
+                </button>
+              ))}
+            </div>
+          </section>
+
+          {portfolioLoading ? (
+            <div className="flex items-center justify-center gap-2.5 rounded-2xl border border-slate-200 bg-white py-16 text-base text-slate-600">
+              <Loader2 className="h-5 w-5 animate-spin text-indigo-700" />
+              正在拉取四大体系入选标的近 60 个交易日真实序列，计算 4×4 相关性矩阵与多策略凯利分配...
+            </div>
+          ) : portfolioError ? (
+            <div className="rounded-2xl border border-rose-200 bg-rose-50 p-5 text-sm text-rose-800">
+              组合计算失败：{portfolioError}
+            </div>
+          ) : portfolio ? (
+            <>
+              {/* 1. 组合总仓位与现金期权储备 KPI */}
+              <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+                <div className="rounded-2xl border border-slate-200 bg-white p-4">
+                  <div className="text-xs text-slate-500">当前体制总仓位硬上限</div>
+                  <div className="mt-1 text-2xl font-extrabold text-indigo-700 tabular-nums">
+                    {portfolio.regimeGrossCapPct}%
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-slate-500">
+                    {portfolio.regimeSourceLabel}
+                  </div>
+                </div>
+                <div className="rounded-2xl border border-slate-200 bg-white p-4">
+                  <div className="text-xs text-slate-500">实际执行权益仓位（100股取整后）</div>
+                  <div className="mt-1 text-2xl font-extrabold text-slate-900 tabular-nums">
+                    {portfolio.effectiveGrossEquityPct}%
+                  </div>
+                  <div className="mt-0.5 text-xs text-slate-600 tabular-nums">
+                    ¥{(portfolio.totalCapitalYuan - portfolio.cashReserveYuan).toLocaleString()}
+                  </div>
+                </div>
+                <div className="rounded-2xl border border-emerald-200 bg-emerald-50/40 p-4">
+                  <div className="text-xs text-emerald-800">现金期权储备（防守/抄底子弹）</div>
+                  <div className="mt-1 text-2xl font-extrabold text-emerald-700 tabular-nums">
+                    {portfolio.cashReservePct}%
+                  </div>
+                  <div className="mt-0.5 text-xs text-emerald-800 tabular-nums">
+                    ¥{portfolio.cashReserveYuan.toLocaleString()}
+                  </div>
+                </div>
+                <div className="rounded-2xl border border-slate-200 bg-white p-4">
+                  <div className="text-xs text-slate-500">单票硬上限 & 协方差窗口</div>
+                  <div className="mt-1 text-2xl font-extrabold text-slate-900 tabular-nums">
+                    ≤{portfolio.singleStockHardCapPct}% / {portfolio.lookbackTradingDays}日
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-slate-500">
+                    跨体系重叠自动去重防翻倍风险
+                  </div>
+                </div>
+              </div>
+
+              {/* 2. 4×4 跨体系真实相关性热力矩阵 + 三套组合模型对比 */}
+              <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+                <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs">
+                  <h2 className="flex items-center gap-1.5 text-sm font-bold text-slate-900">
+                    <Layers className="h-4 w-4 text-indigo-700" />
+                    四大体系 60 交易日真实 Pearson 相关性矩阵（[C]）
+                  </h2>
+                  <p className="mt-1 text-xs text-slate-500">
+                    相关系数越低（绿色），组合分散化降波动效果越强；相关系数越高（红色），多策略凯利会自动收缩重复风险暴露。
+                  </p>
+                  <div className="mt-3 overflow-x-auto">
+                    <table className="w-full border-collapse text-center text-xs">
+                      <thead>
+                        <tr>
+                          <th className="border border-slate-200 bg-slate-50 px-2 py-2 text-left text-slate-600">
+                            体系
+                          </th>
+                          {portfolio.systemMetrics.map((m) => (
+                            <th
+                              key={m.systemId}
+                              className="border border-slate-200 bg-slate-50 px-2 py-2 font-semibold text-slate-700"
+                            >
+                              {m.title.replace(" V1.1", "")}
+                            </th>
+                          ))}
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {portfolio.systemMetrics.map((rowM, i) => (
+                          <tr key={rowM.systemId}>
+                            <td className="border border-slate-200 bg-slate-50 px-2 py-2 text-left font-bold text-slate-800">
+                              {rowM.title.replace(" V1.1", "")}
+                            </td>
+                            {portfolio.correlationMatrix[i].map((rho, j) => (
+                              <td
+                                key={`${i}-${j}`}
+                                className={cn(
+                                  "border border-slate-200 px-2 py-2 font-mono font-bold tabular-nums",
+                                  i === j
+                                    ? "bg-slate-100 text-slate-500"
+                                    : rho === null
+                                    ? "text-slate-400"
+                                    : rho <= 0.35
+                                    ? "bg-emerald-50 text-emerald-800"
+                                    : rho <= 0.65
+                                    ? "bg-amber-50 text-amber-800"
+                                    : "bg-rose-50 text-rose-800"
+                                )}
+                              >
+                                {rho !== null ? rho.toFixed(2) : "--"}
+                              </td>
+                            ))}
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                </section>
+
+                <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs">
+                  <h2 className="text-sm font-bold text-slate-900">
+                    三套组合分配模型同窗口实测对比（等权 vs 风险平价 vs 相关性修正凯利）
+                  </h2>
+                  <div className="mt-3 space-y-2.5">
+                    {portfolio.modelComparison.map((row) => (
+                      <div
+                        key={row.modelId}
+                        className={cn(
+                          "rounded-xl border p-3 text-xs",
+                          row.modelId === "half_kelly"
+                            ? "border-indigo-300 bg-indigo-50/50"
+                            : "border-slate-200 bg-slate-50/50"
+                        )}
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-bold text-slate-900">{row.label}</span>
+                          <span className="font-mono font-bold text-indigo-800 tabular-nums">
+                            权益 {row.grossEquityPct}% / 现金 {row.cashReservePct}%
+                          </span>
+                        </div>
+                        <div className="mt-1.5 flex flex-wrap gap-x-4 gap-y-1 text-slate-700 tabular-nums">
+                          <span>
+                            60日年化波动{" "}
+                            <strong>
+                              {row.realizedAnnVolPct !== null ? `${row.realizedAnnVolPct}%` : "--"}
+                            </strong>
+                          </span>
+                          <span>
+                            60日最大回撤{" "}
+                            <strong>
+                              {row.realizedMaxDd60dPct !== null ? `${row.realizedMaxDd60dPct}%` : "--"}
+                            </strong>
+                          </span>
+                          <span>
+                            分散化比率 DR{" "}
+                            <strong>
+                              {row.diversificationRatio !== null ? `${row.diversificationRatio}x` : "--"}
+                            </strong>
+                          </span>
+                        </div>
+                        <p className="mt-1 text-[11px] text-slate-500">{row.note}</p>
+                      </div>
+                    ))}
+                  </div>
+                </section>
+              </div>
+
+              {/* 3. 四大体系资金分配明细表 */}
+              <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs">
+                <h2 className="text-sm font-bold text-slate-900">
+                  分体系波动率与动态凯利预算分配
+                </h2>
+                <div className="mt-3 overflow-x-auto">
+                  <table className="w-full min-w-[680px] border-collapse text-left text-xs">
+                    <thead>
+                      <tr className="border-b border-slate-200 bg-slate-50 text-slate-600">
+                        <th className="px-3 py-2">选股体系</th>
+                        <th className="px-3 py-2 text-right">标的数</th>
+                        <th className="px-3 py-2 text-right">60日年化波动</th>
+                        <th className="px-3 py-2 text-right">60日最大回撤</th>
+                        <th className="px-3 py-2 text-right">等权</th>
+                        <th className="px-3 py-2 text-right">风险平价</th>
+                        <th className="px-3 py-2 text-right">凯利建议仓位</th>
+                        <th className="px-3 py-2 text-right">建议金额</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 tabular-nums">
+                      {portfolio.systemMetrics.map((m) => (
+                        <tr key={m.systemId}>
+                          <td className="px-3 py-2.5 font-bold text-slate-900">{m.title}</td>
+                          <td className="px-3 py-2.5 text-right">{m.constituentCount}</td>
+                          <td className="px-3 py-2.5 text-right">
+                            {m.annualizedVolPct !== null ? `${m.annualizedVolPct}%` : "--"}
+                          </td>
+                          <td className="px-3 py-2.5 text-right">
+                            {m.maxDrawdown60dPct !== null ? `${m.maxDrawdown60dPct}%` : "--"}
+                          </td>
+                          <td className="px-3 py-2.5 text-right text-slate-500">
+                            {m.equalWeightPct}%
+                          </td>
+                          <td className="px-3 py-2.5 text-right text-slate-600">
+                            {m.riskParityWeightPct}%
+                          </td>
+                          <td className="px-3 py-2.5 text-right font-extrabold text-indigo-700">
+                            {m.halfKellyWeightPct}%
+                          </td>
+                          <td className="px-3 py-2.5 text-right font-bold text-slate-900">
+                            ¥{m.allocatedYuan.toLocaleString()}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+
+              {/* 4. 跨体系去重单票可执行计划表（含 A 股 100 股一手取整 & 单票止损风险额） */}
+              <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h2 className="flex items-center gap-1.5 text-sm font-bold text-slate-900">
+                    <Sparkles className="h-4 w-4 text-indigo-700" />
+                    跨体系去重单票执行预算表（自动合并重叠标的 · 100 股一手取整）
+                  </h2>
+                  <span className="text-xs text-slate-500">
+                    共 {portfolio.allocations.length} 只去重标的 · 单票硬上限 ≤{portfolio.singleStockHardCapPct}%
+                  </span>
+                </div>
+                <div className="mt-3 overflow-x-auto">
+                  <table className="w-full min-w-[760px] border-collapse text-left text-xs">
+                    <thead>
+                      <tr className="border-b border-slate-200 bg-slate-50 text-slate-600">
+                        <th className="px-3 py-2">标的</th>
+                        <th className="px-3 py-2">来源体系（自动去重）</th>
+                        <th className="px-3 py-2 text-right">现价</th>
+                        <th className="px-3 py-2 text-right">目标占比</th>
+                        <th className="px-3 py-2 text-right">建议股数(100股手)</th>
+                        <th className="px-3 py-2 text-right">实占资金</th>
+                        <th className="px-3 py-2 text-right">硬止损价 / 最大亏额</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 tabular-nums">
+                      {portfolio.allocations.map((a) => (
+                        <tr key={a.code} className="hover:bg-slate-50/70">
+                          <td className="px-3 py-2.5">
+                            <span className="font-bold text-slate-900">{a.name}</span>
+                            <span className="ml-1.5 font-mono text-[11px] text-slate-500">
+                              {a.code}
+                            </span>
+                            {a.isCrossSystemResonance ? (
+                              <span className="ml-1.5 rounded bg-indigo-700 px-1.5 py-0.5 text-[10px] font-bold text-white">
+                                跨体系共振
+                              </span>
+                            ) : null}
+                          </td>
+                          <td className="px-3 py-2.5 text-slate-700">{a.systems.join(" + ")}</td>
+                          <td className="px-3 py-2.5 text-right font-medium">
+                            ¥{a.latestClose.toFixed(2)}
+                          </td>
+                          <td className="px-3 py-2.5 text-right font-bold text-indigo-700">
+                            {a.targetWeightPct}%
+                          </td>
+                          <td className="px-3 py-2.5 text-right font-bold text-slate-900">
+                            {a.suggestedShares > 0 ? `${a.suggestedShares} 股` : "0（单手超预算）"}
+                          </td>
+                          <td className="px-3 py-2.5 text-right font-semibold">
+                            ¥{a.actualYuan.toLocaleString()}
+                          </td>
+                          <td className="px-3 py-2.5 text-right text-emerald-800">
+                            ¥{a.stopLossPrice.toFixed(2)} / -¥{a.maxSingleLossYuan.toLocaleString()}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+
+              <div className="text-xs text-slate-500 space-y-1">
+                {portfolio.dataGaps.map((g, i) => (
+                  <p key={i}>{g}</p>
+                ))}
+              </div>
+            </>
+          ) : null}
+        </div>
+      )}
+    </div>
+  );
+}

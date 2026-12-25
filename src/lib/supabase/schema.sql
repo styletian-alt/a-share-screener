@@ -284,3 +284,29 @@ drop policy if exists "period_reviews_read_authenticated" on public.period_revie
 create policy "period_reviews_read_authenticated"
   on public.period_reviews for select to authenticated
   using (true);
+
+-- 9. 全市场 5,200+ 股动态初筛与巨潮公告事件快照表（方案 C 突破底座）
+create table if not exists public.market_discovery_snapshots (
+  scan_date date primary key,
+  total_scanned integer not null default 0,
+  limit_up_count integer not null default 0,
+  limit_down_count integer not null default 0,
+  blown_board_rate_pct numeric(6, 2),
+  total_turnover_billion numeric(12, 2),
+  market_stage text,
+  circuit_breaker_triggered boolean not null default false,
+  announcements_count integer not null default 0,
+  payload_json jsonb not null,
+  saved_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create index if not exists market_discovery_snapshots_saved_idx
+  on public.market_discovery_snapshots (scan_date desc, saved_at desc);
+
+alter table public.market_discovery_snapshots enable row level security;
+
+drop policy if exists "market_discovery_snapshots_read_authenticated" on public.market_discovery_snapshots;
+create policy "market_discovery_snapshots_read_authenticated"
+  on public.market_discovery_snapshots for select to authenticated
+  using (true);

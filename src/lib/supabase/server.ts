@@ -23,6 +23,7 @@ export interface SupabaseHealthResult {
   tables: {
     daily_scan_snapshots: boolean;
     period_reviews: boolean;
+    market_discovery_snapshots: boolean;
   };
   error?: string;
 }
@@ -175,6 +176,7 @@ export async function testSupabasePersistenceTables(): Promise<SupabaseHealthRes
       tables: {
         daily_scan_snapshots: false,
         period_reviews: false,
+        market_discovery_snapshots: false,
       },
       error: "未配置 NEXT_PUBLIC_SUPABASE_URL 或 SUPABASE_SERVICE_ROLE_KEY",
     };
@@ -199,15 +201,17 @@ export async function testSupabasePersistenceTables(): Promise<SupabaseHealthRes
     }
   };
 
-  const [dailyRes, reviewRes] = await Promise.all([
+  const [dailyRes, reviewRes, discoveryRes] = await Promise.all([
     checkTable("daily_scan_snapshots"),
     checkTable("period_reviews"),
+    checkTable("market_discovery_snapshots"),
   ]);
 
-  const reachable = dailyRes.ok || reviewRes.ok;
+  const reachable = dailyRes.ok || reviewRes.ok || discoveryRes.ok;
   const errors = [
     !dailyRes.ok ? `daily_scan_snapshots(${dailyRes.err})` : null,
     !reviewRes.ok ? `period_reviews(${reviewRes.err})` : null,
+    !discoveryRes.ok ? `market_discovery_snapshots(${discoveryRes.err})` : null,
   ].filter(Boolean);
 
   return {
@@ -216,6 +220,7 @@ export async function testSupabasePersistenceTables(): Promise<SupabaseHealthRes
     tables: {
       daily_scan_snapshots: dailyRes.ok,
       period_reviews: reviewRes.ok,
+      market_discovery_snapshots: discoveryRes.ok,
     },
     error: errors.length > 0 ? errors.join("；") : undefined,
   };

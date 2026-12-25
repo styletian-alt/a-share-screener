@@ -5,6 +5,7 @@ import {
   saveDailyScanSnapshot,
   type ScanSlotId,
 } from "@/lib/research/daily-scan-store";
+import { runFullMarketDiscoveryScan } from "@/lib/research/full-market-scanner";
 import { generateMultiSystemRecommendations } from "@/lib/research/recommendation-engine";
 
 export const runtime = "nodejs";
@@ -57,6 +58,25 @@ export async function GET(request: Request) {
       data,
     });
 
+    // 同步执行全市场 5,225 股宽度 + 巨潮公告发现扫描并落库（非阻塞兜底，单次异常不影响主定时任务）
+    let fullMarketSummary: {
+      totalActiveNonSt: number;
+      stage: string;
+      announcementsCount: number;
+      persistedToCloud: boolean;
+    } | null = null;
+    try {
+      const fm = await runFullMarketDiscoveryScan({ lookbackDays: 7, persist: true });
+      fullMarketSummary = {
+        totalActiveNonSt: fm.breadth.totalActiveNonSt,
+        stage: fm.breadth.stage,
+        announcementsCount: fm.announcementsSummary.totalEventsCaptured,
+        persistedToCloud: Boolean(fm.persistedToCloud),
+      };
+    } catch {
+      // 忽略外部公告源临时波动
+    }
+
     return NextResponse.json(
       {
         ok: true,
@@ -73,6 +93,7 @@ export async function GET(request: Request) {
           chiNext20cm: data.groups["chinext-20cm"].items.length,
         },
         resonanceCount: data.crossSystemResonances.length,
+        fullMarketDiscovery: fullMarketSummary,
       },
       { headers: { "Cache-Control": "no-store" } }
     );

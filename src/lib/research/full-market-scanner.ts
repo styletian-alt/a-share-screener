@@ -1,0 +1,883 @@
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import path from "node:path";
+import type { BoardType } from "@/lib/data/types";
+import { BOARD_FULL_LABELS } from "@/lib/data/screener";
+import {
+  isSupabaseServerPersistenceConfigured,
+  supabaseRestSelect,
+  supabaseRestUpsert,
+} from "@/lib/supabase/server";
+import { getBeijingNowInfo, type PersistenceBackend } from "./daily-scan-store";
+import { RESEARCH_PROFILE_BY_CODE } from "./universe";
+import type { SentimentStage } from "./types";
+
+/**
+ * 全市场 5,200+ 只 A 股动态初筛 + 巨潮法定公告事件挖掘引擎（方案 C 核心突破底座）
+ * - 打破 72 只静态研究池天花板，直接扫描深交所+上交所全部非停牌 A 股；
+ * - 实时拉取巨潮资讯（cninfo.com.cn）近 7 日法定公告：中标/重大合同、业绩预告/快报、并购重组/控制权变更、回购/增持、减持/立案/风险警示排雷；
+ * - 产出全市场真实 5,200+ 股情绪宽度（真实涨停/跌停/炸板率/微盘vs大盘跷跷板/全市场成交额）并持久化到 Supabase `market_discovery_snapshots`（兼容本地 JSON 降级）。
+ */
+
+export type CninfoEventCategory =
+  | "contract_win"
+  | "earnings_jump"
+  | "ma_control"
+  | "buyback_increase"
+  | "risk_mine";
+
+export interface RawMarketQuote {
+  code: string;
+  symbol: string;
+  name: string;
+  board: BoardType;
+  latestPrice: number;
+  prevClose: number;
+  openPrice: number;
+  highPrice: number;
+  lowPrice: number;
+  changePct: number;
+  amplitude: number;
+  turnoverAmountBillion: number;
+  turnoverRatePct: number | null;
+  peTtm: number | null;
+  pb: number | null;
+  floatCapBillion: number | null;
+  totalCapBillion: number | null;
+  isSt: boolean;
+  isSuspended: boolean;
+}
+
+export interface StatutoryAnnouncementEvent {
+  id: string;
+  code: string;
+  symbol: string;
+  name: string;
+  boardLabel: string;
+  category: CninfoEventCategory;
+  categoryLabel: string;
+  title: string;
+  announcementDate: string;
+  pdfUrl: string;
+  inStatic72Pool: boolean;
+  latestPrice: number | null;
+  changePct: number | null;
+  totalCapBillion: number | null;
+  peTtm: number | null;
+  pb: number | null;
+  turnoverAmountBillion: number | null;
+  mappedSystems: string[];
+}
+
+export interface FullMarketCandidate {
+  code: string;
+  symbol: string;
+  name: string;
+  boardLabel: string;
+  isOutside72: boolean;
+  latestPrice: number;
+  changePct: number;
+  amplitude: number;
+  turnoverAmountBillion: number;
+  turnoverRatePct: number | null;
+  totalCapBillion: number | null;
+  peTtm: number | null;
+  pb: number | null;
+  signalLabel: string;
+  reason: string;
+  eventTitle?: string;
+  eventDate?: string;
+  eventUrl?: string;
+  targetSystem: string;
+}
+
+export interface FullMarketBreadth {
+  totalListedCatalog: number;
+  totalActiveNonSt: number;
+  upCount: number;
+  downCount: number;
+  flatCount: number;
+  upRatioPct: number;
+  limitUpCount: number;
+  blownBoardCount: number;
+  blownBoardRatePct: number | null;
+  limitDownCount: number;
+  bigLossCount: number; // <= -7%
+  bigLossRatePct: number;
+  totalTurnoverBillion: number;
+  mainBoardAvgPct: number;
+  growth20cmAvgPct: number;
+  microCapAvgPct: number; // < 60亿
+  largeCapAvgPct: number; // >= 800亿
+  stage: SentimentStage;
+  maxPositionLabel: string;
+  maxPositionPct: number;
+  circuitBreakerTriggered: boolean;
+  circuitBreakerReasons: string[];
+}
+
+export interface FullMarketDiscoveryReport {
+  scanDate: string; // YYYY-MM-DD (北京时间)
+  generatedAt: string;
+  scanDurationMs: number;
+  dataSources: string[];
+  breadth: FullMarketBreadth;
+  announcementsSummary: {
+    lookbackDays: number;
+    totalEventsCaptured: number;
+    byCategory: Record<CninfoEventCategory, number>;
+  };
+  /** 池外+池内 重大合同/业绩/重组/增持公告催化黑马 TOP15 */
+  catalystDarkHorses: FullMarketCandidate[];
+  /** 全市场资金活跃突破先锋（非一字、非排雷）TOP12 */
+  shortTermBreakouts: FullMarketCandidate[];
+  /** 全市场低估值中小盘右侧企稳初筛（30–180亿、PE<=25、PB<=3.5）TOP12 */
+  valueInflectionScreen: FullMarketCandidate[];
+  /** 近 7 日巨潮法定减持/立案/风险警示排雷清单 */
+  riskMineBlacklist: StatutoryAnnouncementEvent[];
+  /** 与现有 72 只核心池重叠的排雷预警 */
+  static72RiskOverlap: StatutoryAnnouncementEvent[];
+  storageBackend?: PersistenceBackend;
+  persistedToCloud?: boolean;
+  dataGaps: string[];
+}
+
+interface CompactCodeRecord {
+  c: string;
+  s: string;
+  n: string;
+  b: BoardType;
+}
+
+interface SupabaseDiscoveryRow {
+  scan_date: string;
+  payload_json: FullMarketDiscoveryReport;
+}
+
+const CODES_FILE = path.join(process.cwd(), "data", "research", "a-share-codes.json");
+const DISCOVERY_DIR = path.join(process.cwd(), "data", "research", "market-discovery");
+
+let cachedCodes: CompactCodeRecord[] | null = null;
+
+function round2(n: number): number {
+  return Math.round(n * 100) / 100;
+}
+
+function roundHalfUp2(value: number): number {
+  return Math.floor(value * 100 + 0.5) / 100;
+}
+
+function parseFinite(raw: string | undefined): number | null {
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const n = Number(trimmed);
+  return Number.isFinite(n) ? n : null;
+}
+
+async function loadAShareCatalog(): Promise<CompactCodeRecord[]> {
+  if (cachedCodes) return cachedCodes;
+  const raw = await readFile(CODES_FILE, "utf-8");
+  const parsed = JSON.parse(raw) as { items?: CompactCodeRecord[] };
+  cachedCodes = parsed.items ?? [];
+  return cachedCodes;
+}
+
+/**
+ * 并发批量拉取全市场 5,225 只沪深 A 股实时/收盘快照（腾讯 qt.gtimg.cn，80 只/批，12 并发，约 3–5 秒）
+ */
+async function fetchFullMarketQuotes(catalog: CompactCodeRecord[]): Promise<Map<string, RawMarketQuote>> {
+  const byCode = new Map<string, RawMarketQuote>();
+  const metaByQuery = new Map<string, CompactCodeRecord>();
+  const queryCodes: string[] = [];
+
+  for (const item of catalog) {
+    const prefix = item.c.endsWith(".SH") ? "sh" : "sz";
+    const q = `${prefix}${item.s}`;
+    metaByQuery.set(q, item);
+    queryCodes.push(q);
+  }
+
+  const batchSize = 80;
+  const batches: string[][] = [];
+  for (let i = 0; i < queryCodes.length; i += batchSize) {
+    batches.push(queryCodes.slice(i, i + batchSize));
+  }
+
+  const gbkDecoder = new TextDecoder("gbk");
+  const concurrency = 12;
+  let cursor = 0;
+
+  async function worker() {
+    while (cursor < batches.length) {
+      const idx = cursor++;
+      const batch = batches[idx];
+      try {
+        const res = await fetch(`https://qt.gtimg.cn/q=${batch.join(",")}`, {
+          headers: { "User-Agent": "Mozilla/5.0" },
+          cache: "no-store",
+          signal: AbortSignal.timeout(8000),
+        });
+        if (!res.ok) continue;
+        const buf = await res.arrayBuffer();
+        const text = gbkDecoder.decode(buf);
+
+        for (const line of text.split("\n")) {
+          const eqIdx = line.indexOf("=");
+          if (eqIdx < 0) continue;
+          const varName = line.slice(0, eqIdx).trim(); // v_sh600519
+          const qKey = varName.replace(/^v_/, "");
+          const meta = metaByQuery.get(qKey);
+          if (!meta) continue;
+
+          const firstQuote = line.indexOf('"');
+          const lastQuote = line.lastIndexOf('"');
+          if (firstQuote < 0 || lastQuote <= firstQuote) continue;
+          const fields = line.slice(firstQuote + 1, lastQuote).split("~");
+          if (fields.length < 48) continue;
+
+          const name = (fields[1] || meta.n).trim();
+          const latestPrice = parseFinite(fields[3]) ?? 0;
+          const prevClose = parseFinite(fields[4]) ?? 0;
+          const openPrice = parseFinite(fields[5]) ?? 0;
+          const highPrice = parseFinite(fields[33]) ?? 0;
+          const lowPrice = parseFinite(fields[34]) ?? 0;
+          const changePct = parseFinite(fields[32]) ?? 0;
+          const amtWan = parseFinite(fields[37]) ?? 0;
+          const turnoverRatePct = parseFinite(fields[38]);
+          const peTtm = parseFinite(fields[39]);
+          const amplitude = parseFinite(fields[43]) ?? 0;
+          const floatCapBillion = parseFinite(fields[44]);
+          const totalCapBillion = parseFinite(fields[45]);
+          const pb = parseFinite(fields[46]);
+
+          const isSt = /ST|退/i.test(name);
+          const isSuspended = latestPrice <= 0 || amtWan <= 0;
+
+          byCode.set(meta.c, {
+            code: meta.c,
+            symbol: meta.s,
+            name,
+            board: meta.b,
+            latestPrice,
+            prevClose,
+            openPrice,
+            highPrice,
+            lowPrice,
+            changePct,
+            amplitude,
+            turnoverAmountBillion: round2(amtWan / 10000),
+            turnoverRatePct,
+            peTtm,
+            pb,
+            floatCapBillion,
+            totalCapBillion,
+            isSt,
+            isSuspended,
+          });
+        }
+      } catch {
+        // 单批失败不中断全局扫描
+      }
+    }
+  }
+
+  await Promise.all(Array.from({ length: concurrency }, () => worker()));
+  return byCode;
+}
+
+interface CninfoRawItem {
+  announcementId?: string;
+  secCode?: string;
+  secName?: string;
+  announcementTitle?: string;
+  announcementTime?: number;
+  adjunctUrl?: string;
+}
+
+interface CninfoQuerySpec {
+  category: CninfoEventCategory;
+  categoryLabel: string;
+  searchkey: string;
+  mappedSystems: string[];
+  includeRe: RegExp;
+  excludeRe: RegExp;
+}
+
+const CNINFO_QUERY_SPECS: CninfoQuerySpec[] = [
+  {
+    category: "contract_win",
+    categoryLabel: "重大合同/中标 [K]",
+    searchkey: "中标",
+    mappedSystems: ["未定价价值重估", "AI+新产业认知差"],
+    includeRe: /中标|重大合同|签订.*合同|订单/,
+    excludeRe: /核查意见|法律意见|独立财务顾问|澄清|未中标|取消/,
+  },
+  {
+    category: "contract_win",
+    categoryLabel: "重大合同/中标 [K]",
+    searchkey: "重大合同",
+    mappedSystems: ["未定价价值重估", "AI+新产业认知差"],
+    includeRe: /重大合同|战略合作|日常经营重大合同|框架协议/,
+    excludeRe: /核查意见|法律意见|进展|履行完毕/,
+  },
+  {
+    category: "earnings_jump",
+    categoryLabel: "业绩预告/快报 [K]",
+    searchkey: "业绩预告",
+    mappedSystems: ["未定价价值重估", "最强交易机会"],
+    includeRe: /业绩预告|业绩快报|预增|扭亏/,
+    excludeRe: /预亏|预减|修正.*下降|更正/,
+  },
+  {
+    category: "ma_control",
+    categoryLabel: "并购重组/控制权 [K]",
+    searchkey: "重大资产重组",
+    mappedSystems: ["未定价价值重估"],
+    includeRe: /重大资产重组|控制权变更|发行股份购买资产|筹划.*收购/,
+    excludeRe: /终止|法律意见|核查意见|评估报告|审计报告|独立董事/,
+  },
+  {
+    category: "ma_control",
+    categoryLabel: "并购重组/控制权 [K]",
+    searchkey: "控制权变更",
+    mappedSystems: ["未定价价值重估"],
+    includeRe: /控制权.*变更|实际控制人.*变更|要约收购/,
+    excludeRe: /法律意见|核查意见|未发生变更/,
+  },
+  {
+    category: "buyback_increase",
+    categoryLabel: "回购/重要股东增持 [K]",
+    searchkey: "增持计划",
+    mappedSystems: ["未定价价值重估"],
+    includeRe: /增持.*计划|回购.*方案|首次回购/,
+    excludeRe: /届满|完成|核查意见|法律意见|减持/,
+  },
+  {
+    category: "risk_mine",
+    categoryLabel: "减持/立案/风险排雷 [K]",
+    searchkey: "减持计划",
+    mappedSystems: ["全体系排雷黑名单"],
+    includeRe: /减持.*计划|减持股份预披露|拟减持/,
+    excludeRe: /不减持|终止减持|承诺不减持|未减持/,
+  },
+  {
+    category: "risk_mine",
+    categoryLabel: "减持/立案/风险排雷 [K]",
+    searchkey: "立案",
+    mappedSystems: ["全体系排雷黑名单"],
+    includeRe: /立案告知书|收到.*立案|被证监会立案|实施.*风险警示|退市风险/,
+    excludeRe: /不予立案|撤回|撤销.*风险警示/,
+  },
+];
+
+async function fetchCninfoStatutoryEvents(
+  lookbackDays: number,
+  quotesByCode: Map<string, RawMarketQuote>
+): Promise<StatutoryAnnouncementEvent[]> {
+  const now = new Date();
+  const start = new Date(now.getTime() - lookbackDays * 86400_000);
+  const fmt = (d: Date) =>
+    new Intl.DateTimeFormat("en-CA", {
+      timeZone: "Asia/Shanghai",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).format(d);
+  const seDate = `${fmt(start)}~${fmt(now)}`;
+
+  const dedup = new Map<string, StatutoryAnnouncementEvent>();
+
+  await Promise.all(
+    CNINFO_QUERY_SPECS.map(async (spec) => {
+      try {
+        const body = new URLSearchParams({
+          pageNum: "1",
+          pageSize: "30",
+          column: "szse",
+          tabName: "fulltext",
+          plate: "",
+          stock: "",
+          searchkey: spec.searchkey,
+          secid: "",
+          category: "",
+          trade: "",
+          seDate,
+          sortName: "",
+          sortType: "",
+          isHLtitle: "false",
+        });
+
+        const res = await fetch("http://www.cninfo.com.cn/new/hisAnnouncement/query", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+            "User-Agent": "Mozilla/5.0",
+            Referer: "http://www.cninfo.com.cn/new/commonUrl/pageOfSearch?url=disclosure/list/search",
+          },
+          body: body.toString(),
+          cache: "no-store",
+          signal: AbortSignal.timeout(8000),
+        });
+        if (!res.ok) return;
+        const json = (await res.json()) as { announcements?: CninfoRawItem[] | null };
+        for (const a of json.announcements ?? []) {
+          const sym = String(a.secCode ?? "").trim();
+          if (!/^(00|30|60|68)\d{4}$/.test(sym)) continue;
+          const title = String(a.announcementTitle ?? "").replace(/<[^>]+>/g, "").trim();
+          if (!title) continue;
+          if (!spec.includeRe.test(title) || spec.excludeRe.test(title)) continue;
+
+          const suffix = sym.startsWith("6") ? "SH" : "SZ";
+          const code = `${sym}.${suffix}`;
+          const key = `${spec.category}::${code}::${title.slice(0, 20)}`;
+          if (dedup.has(key)) continue;
+
+          const quote = quotesByCode.get(code);
+          const annDate = a.announcementTime
+            ? fmt(new Date(a.announcementTime))
+            : fmt(now);
+          const adjunct = String(a.adjunctUrl ?? "").replace(/^\/+/, "");
+          const pdfUrl = adjunct
+            ? `https://static.cninfo.com.cn/${adjunct}`
+            : `http://www.cninfo.com.cn/new/disclosure/stock?stockCode=${sym}`;
+
+          const board: BoardType = sym.startsWith("30")
+            ? "CYB"
+            : sym.startsWith("68")
+            ? "KCB"
+            : sym.startsWith("60")
+            ? "MAIN_SH"
+            : "MAIN_SZ";
+
+          dedup.set(key, {
+            id: String(a.announcementId ?? key),
+            code,
+            symbol: sym,
+            name: quote?.name || String(a.secName ?? sym).trim(),
+            boardLabel: BOARD_FULL_LABELS[board],
+            category: spec.category,
+            categoryLabel: spec.categoryLabel,
+            title,
+            announcementDate: annDate,
+            pdfUrl,
+            inStatic72Pool: RESEARCH_PROFILE_BY_CODE.has(code),
+            latestPrice: quote && !quote.isSuspended ? quote.latestPrice : null,
+            changePct: quote && !quote.isSuspended ? quote.changePct : null,
+            totalCapBillion: quote?.totalCapBillion ?? null,
+            peTtm: quote?.peTtm ?? null,
+            pb: quote?.pb ?? null,
+            turnoverAmountBillion: quote && !quote.isSuspended ? quote.turnoverAmountBillion : null,
+            mappedSystems: spec.mappedSystems,
+          });
+        }
+      } catch {
+        // 单类别查询异常不影响其余类别
+      }
+    })
+  );
+
+  return Array.from(dedup.values()).sort((a, b) =>
+    a.announcementDate < b.announcementDate ? 1 : -1
+  );
+}
+
+function computeFullMarketBreadth(
+  totalCatalog: number,
+  quotes: RawMarketQuote[]
+): FullMarketBreadth {
+  const activeNonSt = quotes.filter((q) => !q.isSt && !q.isSuspended && q.prevClose > 0);
+  const n = activeNonSt.length;
+
+  let upCount = 0;
+  let downCount = 0;
+  let flatCount = 0;
+  let limitUpCount = 0;
+  let blownBoardCount = 0;
+  let limitDownCount = 0;
+  let bigLossCount = 0;
+  let totalTurnoverBillion = 0;
+
+  const mainPcts: number[] = [];
+  const growth20Pcts: number[] = [];
+  const microPcts: number[] = [];
+  const largePcts: number[] = [];
+
+  for (const q of activeNonSt) {
+    totalTurnoverBillion += q.turnoverAmountBillion;
+    if (q.changePct > 0) upCount++;
+    else if (q.changePct < 0) downCount++;
+    else flatCount++;
+
+    if (q.changePct <= -7) bigLossCount++;
+
+    const is20cm = q.board === "CYB" || q.board === "KCB";
+    const limitMult = is20cm ? 1.2 : 1.1;
+    const downMult = is20cm ? 0.8 : 0.9;
+    const limitUpPrice = roundHalfUp2(q.prevClose * limitMult);
+    const limitDownPrice = roundHalfUp2(q.prevClose * downMult);
+
+    const hitLimitUp = q.highPrice >= limitUpPrice - 0.005;
+    const sealedLimitUp = q.latestPrice >= limitUpPrice - 0.005;
+    const sealedLimitDown = q.latestPrice <= limitDownPrice + 0.005;
+
+    if (sealedLimitUp) limitUpCount++;
+    else if (hitLimitUp) blownBoardCount++;
+    if (sealedLimitDown) limitDownCount++;
+
+    if (is20cm) growth20Pcts.push(q.changePct);
+    else mainPcts.push(q.changePct);
+
+    if (q.totalCapBillion !== null && q.totalCapBillion > 0) {
+      if (q.totalCapBillion < 60) microPcts.push(q.changePct);
+      else if (q.totalCapBillion >= 800) largePcts.push(q.changePct);
+    }
+  }
+
+  const avg = (arr: number[]) =>
+    arr.length > 0 ? round2(arr.reduce((a, b) => a + b, 0) / arr.length) : 0;
+
+  const upRatioPct = n > 0 ? round2((upCount / n) * 100) : 0;
+  const bigLossRatePct = n > 0 ? round2((bigLossCount / n) * 100) : 0;
+  const blownTotal = limitUpCount + blownBoardCount;
+  const blownBoardRatePct =
+    blownTotal > 0 ? round2((blownBoardCount / blownTotal) * 100) : null;
+
+  // V1.1 全市场真实宽度判定 6 阶段与空仓熔断红线
+  const circuitBreakerReasons: string[] = [];
+  if (limitDownCount >= 15 && bigLossRatePct >= 5) {
+    circuitBreakerReasons.push(`全市场非ST跌停 ${limitDownCount} 家且大面扩散（跌≥7%占比 ${bigLossRatePct}%）`);
+  }
+  if (blownBoardRatePct !== null && blownBoardRatePct > 45 && limitUpCount < 35) {
+    circuitBreakerReasons.push(`炸板率高达 ${blownBoardRatePct}% 且涨停仅 ${limitUpCount} 家`);
+  }
+  const circuitBreakerTriggered = circuitBreakerReasons.length > 0;
+
+  let stage: SentimentStage = "修复期";
+  let maxPositionLabel = "20%–30%";
+  let maxPositionPct = 30;
+
+  if (circuitBreakerTriggered || limitDownCount >= 20) {
+    stage = "退潮期";
+    maxPositionLabel = "0%（强制熔断空仓）";
+    maxPositionPct = 0;
+  } else if (limitUpCount < 35 && upRatioPct < 35) {
+    stage = "冰点期";
+    maxPositionLabel = "0%–10%（空仓/极轻仓试错）";
+    maxPositionPct = 10;
+  } else if (limitUpCount > 90 && upRatioPct >= 75) {
+    stage = "高潮期";
+    maxPositionLabel = "≤ 30%（只卖不追）";
+    maxPositionPct = 30;
+  } else if (limitUpCount > 60 && upRatioPct >= 55 && (blownBoardRatePct ?? 0) <= 35) {
+    stage = "发酵/主升期";
+    maxPositionLabel = "50%–80%";
+    maxPositionPct = 80;
+  } else if ((blownBoardRatePct ?? 0) > 35) {
+    stage = "分歧期";
+    maxPositionLabel = "20%–40%";
+    maxPositionPct = 40;
+  } else {
+    stage = "修复期";
+    maxPositionLabel = "20%–30%";
+    maxPositionPct = 30;
+  }
+
+  return {
+    totalListedCatalog: totalCatalog,
+    totalActiveNonSt: n,
+    upCount,
+    downCount,
+    flatCount,
+    upRatioPct,
+    limitUpCount,
+    blownBoardCount,
+    blownBoardRatePct,
+    limitDownCount,
+    bigLossCount,
+    bigLossRatePct,
+    totalTurnoverBillion: round2(totalTurnoverBillion),
+    mainBoardAvgPct: avg(mainPcts),
+    growth20cmAvgPct: avg(growth20Pcts),
+    microCapAvgPct: avg(microPcts),
+    largeCapAvgPct: avg(largePcts),
+    stage,
+    maxPositionLabel,
+    maxPositionPct,
+    circuitBreakerTriggered,
+    circuitBreakerReasons,
+  };
+}
+
+/**
+ * 执行全市场 5,225 股动态初筛 + 巨潮近 7 日法定公告事件扫描，并自动持久化到 Supabase（降级本地 JSON）。
+ */
+export async function runFullMarketDiscoveryScan(options?: {
+  lookbackDays?: number;
+  persist?: boolean;
+}): Promise<FullMarketDiscoveryReport> {
+  const t0 = Date.now();
+  const lookbackDays = options?.lookbackDays ?? 7;
+  const bj = getBeijingNowInfo();
+
+  const catalog = await loadAShareCatalog();
+  const quotesByCode = await fetchFullMarketQuotes(catalog);
+  const allQuotes = Array.from(quotesByCode.values());
+  const breadth = computeFullMarketBreadth(catalog.length, allQuotes);
+  const events = await fetchCninfoStatutoryEvents(lookbackDays, quotesByCode);
+
+  const byCategory: Record<CninfoEventCategory, number> = {
+    contract_win: 0,
+    earnings_jump: 0,
+    ma_control: 0,
+    buyback_increase: 0,
+    risk_mine: 0,
+  };
+  for (const e of events) byCategory[e.category] += 1;
+
+  const riskMineBlacklist = events.filter((e) => e.category === "risk_mine");
+  const riskCodes = new Set(riskMineBlacklist.map((e) => e.code));
+  const static72RiskOverlap = riskMineBlacklist.filter((e) => e.inStatic72Pool);
+
+  // 1. 全市场公告催化黑马 TOP15（打破 72 股静态池限制！）
+  const positiveEvents = events.filter((e) => e.category !== "risk_mine" && !riskCodes.has(e.code));
+  const seenCat = new Set<string>();
+  const catalystDarkHorses: FullMarketCandidate[] = [];
+  for (const ev of positiveEvents) {
+    if (seenCat.has(ev.code)) continue;
+    const q = quotesByCode.get(ev.code);
+    if (!q || q.isSt || q.isSuspended) continue;
+    // 排除一字无量涨停与流动性枯竭(<0.3亿)
+    if (q.turnoverAmountBillion < 0.3) continue;
+    const is20cm = q.board === "CYB" || q.board === "KCB";
+    if ((is20cm ? q.changePct >= 19.5 : q.changePct >= 9.8) && q.amplitude <= 0.5) continue;
+
+    seenCat.add(ev.code);
+    catalystDarkHorses.push({
+      code: q.code,
+      symbol: q.symbol,
+      name: q.name,
+      boardLabel: BOARD_FULL_LABELS[q.board],
+      isOutside72: !ev.inStatic72Pool,
+      latestPrice: q.latestPrice,
+      changePct: q.changePct,
+      amplitude: q.amplitude,
+      turnoverAmountBillion: q.turnoverAmountBillion,
+      turnoverRatePct: q.turnoverRatePct,
+      totalCapBillion: q.totalCapBillion,
+      peTtm: q.peTtm,
+      pb: q.pb,
+      signalLabel: ev.categoryLabel,
+      reason: `巨潮法定公告（${ev.announcementDate}）：「${ev.title}」；总市值 ${
+        q.totalCapBillion !== null ? `${q.totalCapBillion.toFixed(0)}亿` : "--"
+      }、成交额 ${q.turnoverAmountBillion.toFixed(2)}亿、当日 ${
+        q.changePct >= 0 ? "+" : ""
+      }${q.changePct.toFixed(2)}%。`,
+      eventTitle: ev.title,
+      eventDate: ev.announcementDate,
+      eventUrl: ev.pdfUrl,
+      targetSystem: ev.mappedSystems.join(" / "),
+    });
+  }
+  catalystDarkHorses.sort((a, b) => {
+    // 优先 72 股池外中小市值 + 高活跃催化
+    const capScoreA = a.totalCapBillion !== null && a.totalCapBillion <= 200 ? 20 : 8;
+    const capScoreB = b.totalCapBillion !== null && b.totalCapBillion <= 200 ? 20 : 8;
+    return (
+      capScoreB + Math.min(20, b.turnoverAmountBillion * 2) + (b.isOutside72 ? 5 : 0) -
+      (capScoreA + Math.min(20, a.turnoverAmountBillion * 2) + (a.isOutside72 ? 5 : 0))
+    );
+  });
+
+  // 2. 全市场资金活跃突破先锋 TOP12（非ST、非排雷、非一字涨停、成交额>=5亿、涨幅>=5%）
+  const shortTermBreakouts: FullMarketCandidate[] = allQuotes
+    .filter((q) => {
+      if (q.isSt || q.isSuspended || riskCodes.has(q.code)) return false;
+      const is20cm = q.board === "CYB" || q.board === "KCB";
+      const isOneWord = (is20cm ? q.changePct >= 19.5 : q.changePct >= 9.8) && q.amplitude <= 0.5;
+      if (isOneWord) return false;
+      return (
+        q.turnoverAmountBillion >= 5 &&
+        q.changePct >= 5 &&
+        (q.turnoverRatePct ?? 0) >= 3 &&
+        (q.turnoverRatePct ?? 0) <= 30
+      );
+    })
+    .sort(
+      (a, b) =>
+        b.changePct * 1.5 +
+        Math.min(18, b.turnoverAmountBillion) -
+        (a.changePct * 1.5 + Math.min(18, a.turnoverAmountBillion))
+    )
+    .slice(0, 12)
+    .map((q) => {
+      const is20cm = q.board === "CYB" || q.board === "KCB";
+      return {
+        code: q.code,
+        symbol: q.symbol,
+        name: q.name,
+        boardLabel: BOARD_FULL_LABELS[q.board],
+        isOutside72: !RESEARCH_PROFILE_BY_CODE.has(q.code),
+        latestPrice: q.latestPrice,
+        changePct: q.changePct,
+        amplitude: q.amplitude,
+        turnoverAmountBillion: q.turnoverAmountBillion,
+        turnoverRatePct: q.turnoverRatePct,
+        totalCapBillion: q.totalCapBillion,
+        peTtm: q.peTtm,
+        pb: q.pb,
+        signalLabel: is20cm ? "20CM 放量先锋" : "10CM 资金领涨",
+        reason: `全市场动态捕捉：当日 ${q.changePct >= 0 ? "+" : ""}${q.changePct.toFixed(
+          2
+        )}%、振幅 ${q.amplitude.toFixed(1)}%、成交额 ${q.turnoverAmountBillion.toFixed(
+          1
+        )}亿、换手 ${q.turnoverRatePct !== null ? `${q.turnoverRatePct.toFixed(1)}%` : "--"}（非一字不可成交，已过巨潮排雷）。`,
+        targetSystem: is20cm ? "创业板20CM / 最强交易机会" : "最强交易机会 V1.1",
+      };
+    });
+
+  // 3. 全市场中小盘低估值右侧企稳初筛 TOP12（30–180亿、0<PE<=25、0<PB<=3.5、成交>=2亿、当日+0.5%~+7%）
+  const valueInflectionScreen: FullMarketCandidate[] = allQuotes
+    .filter((q) => {
+      if (q.isSt || q.isSuspended || riskCodes.has(q.code)) return false;
+      return (
+        q.totalCapBillion !== null &&
+        q.totalCapBillion >= 30 &&
+        q.totalCapBillion <= 180 &&
+        q.peTtm !== null &&
+        q.peTtm > 0 &&
+        q.peTtm <= 25 &&
+        q.pb !== null &&
+        q.pb > 0 &&
+        q.pb <= 3.5 &&
+        q.turnoverAmountBillion >= 2 &&
+        q.changePct >= 0.5 &&
+        q.changePct <= 7
+      );
+    })
+    .sort((a, b) => {
+      const scoreA = (25 - (a.peTtm ?? 25)) * 2 + Math.min(15, a.turnoverAmountBillion * 2) + a.changePct;
+      const scoreB = (25 - (b.peTtm ?? 25)) * 2 + Math.min(15, b.turnoverAmountBillion * 2) + b.changePct;
+      return scoreB - scoreA;
+    })
+    .slice(0, 12)
+    .map((q) => ({
+      code: q.code,
+      symbol: q.symbol,
+      name: q.name,
+      boardLabel: BOARD_FULL_LABELS[q.board],
+      isOutside72: !RESEARCH_PROFILE_BY_CODE.has(q.code),
+      latestPrice: q.latestPrice,
+      changePct: q.changePct,
+      amplitude: q.amplitude,
+      turnoverAmountBillion: q.turnoverAmountBillion,
+      turnoverRatePct: q.turnoverRatePct,
+      totalCapBillion: q.totalCapBillion,
+      peTtm: q.peTtm,
+      pb: q.pb,
+      signalLabel: "≤180亿低估值右侧企稳",
+      reason: `全市场中小盘初筛：总市值 ${q.totalCapBillion?.toFixed(0)}亿、PE(TTM) ${q.peTtm?.toFixed(
+        1
+      )}、PB ${q.pb?.toFixed(2)}、成交额 ${q.turnoverAmountBillion.toFixed(
+        1
+      )}亿、当日 +${q.changePct.toFixed(2)}%（已过近 7 日巨潮减持/立案排雷，建议进一步核查同花顺 ROE 与现金流）。`,
+      targetSystem: "未定价价值重估 V1.1",
+    }));
+
+  const report: FullMarketDiscoveryReport = {
+    scanDate: bj.dateStr,
+    generatedAt: new Date().toISOString(),
+    scanDurationMs: Date.now() - t0,
+    dataSources: [
+      "sse_szse_official_catalog:5225_stocks",
+      "tencent_qt_batch_live_quotes",
+      "cninfo_official_statutory_announcements",
+    ],
+    breadth,
+    announcementsSummary: {
+      lookbackDays,
+      totalEventsCaptured: events.length,
+      byCategory,
+    },
+    catalystDarkHorses: catalystDarkHorses.slice(0, 15),
+    shortTermBreakouts,
+    valueInflectionScreen,
+    riskMineBlacklist: riskMineBlacklist.slice(0, 25),
+    static72RiskOverlap,
+    dataGaps: [
+      "[K] 5,225 只沪深 A 股实时/收盘价格、涨停/跌停/炸板率与全市场成交额均为真实全量扫描；北交所 30CM 暂未纳入目录。",
+      "[G] 巨潮法定公告为近 7 日标题关键词高精度提取（附官方 PDF 链接供人工终审），尚未解析 PDF 正文金额/占营收比。",
+    ],
+  };
+
+  let persistedToCloud = false;
+  if (options?.persist !== false) {
+    if (isSupabaseServerPersistenceConfigured()) {
+      persistedToCloud = await supabaseRestUpsert(
+        "market_discovery_snapshots",
+        {
+          scan_date: report.scanDate,
+          total_scanned: breadth.totalActiveNonSt,
+          limit_up_count: breadth.limitUpCount,
+          limit_down_count: breadth.limitDownCount,
+          blown_board_rate_pct: breadth.blownBoardRatePct,
+          total_turnover_billion: breadth.totalTurnoverBillion,
+          market_stage: breadth.stage,
+          circuit_breaker_triggered: breadth.circuitBreakerTriggered,
+          announcements_count: events.length,
+          payload_json: report,
+          saved_at: report.generatedAt,
+          updated_at: report.generatedAt,
+        },
+        "scan_date"
+      );
+    }
+
+    try {
+      await mkdir(DISCOVERY_DIR, { recursive: true });
+      await writeFile(
+        path.join(DISCOVERY_DIR, `${report.scanDate}.json`),
+        JSON.stringify(report, null, 2),
+        "utf-8"
+      );
+    } catch {
+      // Vercel 只读文件系统静默降级
+    }
+  }
+
+  return {
+    ...report,
+    storageBackend: persistedToCloud ? "supabase" : "local_json",
+    persistedToCloud,
+  };
+}
+
+export async function readLatestFullMarketDiscovery(
+  dateStr?: string
+): Promise<FullMarketDiscoveryReport | null> {
+  if (isSupabaseServerPersistenceConfigured()) {
+    const query =
+      dateStr && /^\d{4}-\d{2}-\d{2}$/.test(dateStr)
+        ? `select=scan_date,payload_json&scan_date=eq.${encodeURIComponent(dateStr)}&limit=1`
+        : "select=scan_date,payload_json&order=scan_date.desc&limit=1";
+    const rows = await supabaseRestSelect<SupabaseDiscoveryRow>(
+      "market_discovery_snapshots",
+      query
+    );
+    if (rows && rows.length > 0 && rows[0].payload_json) {
+      return {
+        ...rows[0].payload_json,
+        storageBackend: "supabase",
+        persistedToCloud: true,
+      };
+    }
+  }
+
+  const targetDate = dateStr && /^\d{4}-\d{2}-\d{2}$/.test(dateStr) ? dateStr : getBeijingNowInfo().dateStr;
+  try {
+    const raw = await readFile(path.join(DISCOVERY_DIR, `${targetDate}.json`), "utf-8");
+    const parsed = JSON.parse(raw) as FullMarketDiscoveryReport;
+    return { ...parsed, storageBackend: "local_json" };
+  } catch {
+    return null;
+  }
+}

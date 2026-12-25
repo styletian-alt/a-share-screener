@@ -10,6 +10,7 @@ import {
   Clock,
   Loader2,
   Lock,
+  Radar,
   RefreshCw,
   ShieldCheck,
   Sparkles,
@@ -102,6 +103,14 @@ export function ResearchHubView() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <Link
+            href="/research/discovery"
+            className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-700 px-3.5 py-2.5 text-sm font-semibold text-white shadow-xs transition hover:bg-emerald-800"
+          >
+            <Radar className="h-4 w-4" />
+            全市场5200股雷达 & 组合凯利
+          </Link>
+
           <button
             type="button"
             onClick={() => void handleRunReview("weekly")}
