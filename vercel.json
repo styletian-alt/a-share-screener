@@ -4,12 +4,20 @@
   "regions": ["hkg1"],
   "crons": [
     {
+      "path": "/api/cron/risk-recheck?slot=08:45",
+      "schedule": "45 0 * * 1-5"
+    },
+    {
       "path": "/api/cron/daily-scan?slot=18:00",
       "schedule": "0 10 * * 1-5"
     },
     {
       "path": "/api/cron/daily-scan?slot=21:00",
       "schedule": "0 13 * * 1-5"
+    },
+    {
+      "path": "/api/cron/risk-recheck?slot=21:30",
+      "schedule": "30 13 * * 1-5"
     },
     {
       "path": "/api/cron/weekly-review",

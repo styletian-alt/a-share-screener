@@ -290,9 +290,39 @@ export function RecommendationCard({
   };
 
   const chg = item.changePct;
+  const isRevokedOrBlocked = Boolean(
+    item.tradePlanRevoked ||
+      item.riskSourceStatus === "risk_vetoed" ||
+      item.riskSourceStatus === "degraded_blocked"
+  );
+  const checkedAtLabel = (() => {
+    if (!item.riskCheckedAt) return "未记录";
+    const d = new Date(item.riskCheckedAt);
+    if (Number.isNaN(d.getTime())) return "未记录";
+    return new Intl.DateTimeFormat("zh-CN", {
+      timeZone: "Asia/Shanghai",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: false,
+    }).format(d);
+  })();
+  const finPeriodLabel =
+    item.financialReportPeriod ||
+    item.financialSnapshot?.reportPeriod ||
+    roeState?.reportPeriod ||
+    null;
 
   return (
-    <article className="rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs transition hover:border-blue-300">
+    <article
+      className={cn(
+        "rounded-2xl border p-5 shadow-2xs transition",
+        isRevokedOrBlocked
+          ? "border-rose-300 bg-rose-50/30"
+          : "border-slate-200 bg-white hover:border-blue-300"
+      )}
+    >
       {/* 1. 头部：股票名称 + 代码 + 所属板块/行业 + 评分 */}
       <div className="flex flex-wrap items-start justify-between gap-3">
         <div>
@@ -466,6 +496,73 @@ export function RecommendationCard({
               </div>
             </div>
           )}
+        </div>
+      </div>
+
+      {/* P1 风控透明化状态条：公告风控核验时间 + 风控源状态 + 同花顺财报报告期 */}
+      <div
+        className={cn(
+          "mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3.5 py-2 text-xs",
+          item.riskSourceStatus === "risk_vetoed" || item.riskSourceStatus === "degraded_blocked"
+            ? "border-rose-300 bg-rose-100/70 text-rose-950"
+            : item.riskSourceStatus === "verified_clean"
+            ? "border-emerald-200 bg-emerald-50/60 text-emerald-950"
+            : "border-amber-200 bg-amber-50/60 text-amber-950"
+        )}
+      >
+        <div className="flex flex-wrap items-center gap-2">
+          <span
+            className={cn(
+              "rounded-full px-2 py-0.5 font-bold",
+              item.riskSourceStatus === "risk_vetoed" ||
+                item.riskSourceStatus === "degraded_blocked"
+                ? "bg-rose-700 text-white"
+                : item.riskSourceStatus === "verified_clean"
+                ? "bg-emerald-700 text-white"
+                : "bg-amber-600 text-white"
+            )}
+          >
+            {item.riskSourceStatus === "risk_vetoed"
+              ? "公告一票否决·已拦截"
+              : item.riskSourceStatus === "degraded_blocked"
+              ? "风控源降级拦截·禁入正式池"
+              : item.riskSourceStatus === "verified_clean"
+              ? "公告风控已核验"
+              : "旧版快照待复检"}
+          </span>
+          <span className="font-medium tabular-nums">
+            核验时间：<strong>{checkedAtLabel}</strong>（北京时间）
+          </span>
+          {item.tradePlanRevoked ? (
+            <span className="rounded bg-rose-700 px-1.5 py-0.5 text-[11px] font-bold text-white">
+              原交易预案已撤销（×0）
+            </span>
+          ) : null}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 tabular-nums">
+          <span>
+            同花顺财报期：<strong>{finPeriodLabel ?? "待按需核验 [G]"}</strong>
+          </span>
+          {item.financialSnapshot?.deductWeightedAvgRoe !== null &&
+          item.financialSnapshot?.deductWeightedAvgRoe !== undefined ? (
+            <span
+              className={cn(
+                "font-semibold",
+                item.financialSnapshot.isDeepLoss ? "text-rose-700" : "text-slate-700"
+              )}
+            >
+              扣非ROE {item.financialSnapshot.deductWeightedAvgRoe.toFixed(1)}%
+              {item.financialSnapshot.netMargin !== null
+                ? ` / 净利率 ${item.financialSnapshot.netMargin.toFixed(1)}%`
+                : ""}
+            </span>
+          ) : null}
+          {item.financialSnapshot?.pcfNegativeWarning ? (
+            <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[11px] font-semibold text-amber-900">
+              季节性PCF为负提示
+            </span>
+          ) : null}
         </div>
       </div>
 

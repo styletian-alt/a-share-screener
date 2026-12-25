@@ -280,12 +280,18 @@ export const SHORT_TERM_MODES: Array<{ id: ShortTermModeId; name: string; focus:
 export const SHORT_TERM_SUB_TAGS = {
   boardTypes: ["10CM主板", "20CM创业板与科创板", "30CM北交所"] as const,
   awarenessLevels: ["明线共识", "暗线潜伏"] as const,
-  capSizes: ["小盘情绪", "大盘容量"] as const,
+  capSizes: [
+    "小盘情绪",
+    "小盘低换手",
+    "中盘活跃",
+    "中大盘低换手",
+    "大盘容量",
+  ] as const,
 };
 
 export const THEME_ROLE_GROUPS = {
   offense: ["空间龙头", "情绪龙头", "题材龙头", "潜在卡位龙头", "补涨龙头"] as ThemeRole[],
-  support: ["换手核心", "容量中军", "趋势核心", "低位先锋"] as ThemeRole[],
+  support: ["换手核心", "容量中军", "趋势核心", "低位先锋", "趋势观察"] as ThemeRole[],
 };
 
 export const THEME_ROLES: ThemeRole[] = [

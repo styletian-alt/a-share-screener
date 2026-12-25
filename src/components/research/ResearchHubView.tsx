@@ -378,6 +378,25 @@ export function ResearchHubView() {
             <span
               className={cn(
                 "rounded-full border px-2 py-0.5 text-[11px] font-semibold",
+                data.riskSourceStatus === "verified_clean"
+                  ? "border-emerald-200 bg-emerald-50 text-emerald-700"
+                  : data.riskSourceStatus === "degraded_blocked" ||
+                    data.riskSourceStatus === "partial_degraded"
+                  ? "border-rose-300 bg-rose-50 text-rose-800"
+                  : "border-amber-200 bg-amber-50 text-amber-800"
+              )}
+            >
+              {data.riskSourceStatus === "verified_clean"
+                ? `公告风控已核验${data.riskCheckedAt ? ` (${new Intl.DateTimeFormat("zh-CN", { timeZone: "Asia/Shanghai", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false }).format(new Date(data.riskCheckedAt))})` : ""}`
+                : data.riskSourceStatus === "degraded_blocked"
+                ? "风控源降级拦截（Fail-Closed）"
+                : data.riskSourceStatus === "partial_degraded"
+                ? "风控源部分降级（未核验股已拦截）"
+                : "待核验公告风控"}
+            </span>
+            <span
+              className={cn(
+                "rounded-full border px-2 py-0.5 text-[11px] font-semibold",
                 data.storageBackend === "supabase"
                   ? "border-emerald-200 bg-emerald-50 text-emerald-700"
                   : "border-slate-200 bg-slate-50 text-slate-600"

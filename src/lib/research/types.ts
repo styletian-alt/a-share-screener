@@ -166,10 +166,16 @@ export type ShortTermWeightRegime = "uptrend" | "divergence_repair";
 /** 正交化主策略模式（M1–M5） */
 export type ShortTermModeId = "M1" | "M2" | "M3" | "M4" | "M5";
 
-/** 正交化子属性标签 */
+/** 正交化子属性标签（P0-3 全覆盖互斥分区） */
 export type ShortTermBoardTag = "10CM主板" | "20CM创业板与科创板" | "30CM北交所";
 export type ShortTermAwarenessTag = "明线共识" | "暗线潜伏";
-export type ShortTermCapTag = "小盘情绪" | "大盘容量";
+export type ShortTermCapTag =
+  | "小盘情绪"
+  | "小盘低换手"
+  | "中盘活跃"
+  | "中大盘低换手"
+  | "大盘容量"
+  | "数据缺失待核验";
 
 export interface ShortTermSubTags {
   boardType: ShortTermBoardTag;
@@ -186,7 +192,8 @@ export type ThemeRole =
   | "换手核心"
   | "容量中军"
   | "趋势核心"
-  | "低位先锋";
+  | "低位先锋"
+  | "趋势观察";
 
 export interface CircuitBreakerInput {
   /** 昨日涨停股今日大面率（跌幅 ≥7% 占比，%）> 25% 触发熔断A */
@@ -355,6 +362,8 @@ export interface ValueCashQualityInput {
   ret5dPct: number | null;
   changePct: number | null;
   marketCapBillion: number | null;
+  deductWeightedAvgRoe?: number | null;
+  netMargin?: number | null;
 }
 
 export type ValueInflectionTag =

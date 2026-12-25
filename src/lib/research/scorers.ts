@@ -29,11 +29,14 @@ import type {
   ScoreBreakdownItem,
   ScoreEvaluationResult,
   SeparatedPerformanceMetrics,
+  ShortTermCapTag,
   ShortTermEliminationFlags,
+  ShortTermModeId,
   ShortTermPositionRiskFlags,
   ShortTermScoreInput,
   ShortTermV11EvaluationResult,
   ShortTermWeightRegime,
+  ThemeRole,
   ValueCashQualityInput,
   ValueEliminationFlags,
   ValueInflectionTag,
@@ -60,6 +63,291 @@ function clamp(val: number | null, min: number, max: number): number | null {
 
 function round2(n: number): number {
   return Math.round(n * 100) / 100;
+}
+
+// ============================================================================
+// P0-3：全覆盖互斥体量标签、宏行业题材聚合、真龙头/M4 严格校验与动态压力位盈亏比
+// ============================================================================
+
+/**
+ * 严格全覆盖互斥 `capTag` 分区（消除 ≤150亿低换手空白与 400亿二元错配；缺失字段绝不默认小盘情绪）：
+ * - 市值 ≤ 150亿 且 换手 ≥ 8%  -> 小盘情绪
+ * - 市值 ≤ 150亿 且 换手 < 8%  -> 小盘低换手（禁止进入小盘情绪策略与普通情绪龙头）
+ * - 150亿 < 市值 < 400亿 且 换手 ≥ 5% -> 中盘活跃
+ * - 150亿 < 市值 < 400亿 且 换手 < 5% -> 中大盘低换手
+ * - 市值 ≥ 400亿 -> 大盘容量
+ */
+export function classifyCapTag(
+  marketCapBillion: number | null,
+  turnoverRatePct: number | null
+): ShortTermCapTag {
+  if (
+    marketCapBillion === null ||
+    !Number.isFinite(marketCapBillion) ||
+    marketCapBillion <= 0
+  ) {
+    return "数据缺失待核验";
+  }
+  if (marketCapBillion >= 400) {
+    return "大盘容量";
+  }
+  if (turnoverRatePct === null || !Number.isFinite(turnoverRatePct)) {
+    return "数据缺失待核验";
+  }
+  if (marketCapBillion <= 150) {
+    return turnoverRatePct >= 8 ? "小盘情绪" : "小盘低换手";
+  }
+  return turnoverRatePct >= 5 ? "中盘活跃" : "中大盘低换手";
+}
+
+/**
+ * 将碎片化子行业前缀聚合为真实大行业/主线题材桶，防止 72 股拆出 60 个“单股桶”制造假主线与假龙头。
+ */
+export function resolveMacroThemeKey(sector: string): string {
+  const s = sector.trim();
+  if (/疫苗|医疗|医药|CRO|创新药|生物制药|诊断/.test(s)) return "医药生物与医疗";
+  if (/光模块|光器件|算力|芯片|半导体|PCB|封装|基板|液冷|服务器|存储|射频|模拟|EDA|GPU|MLCC|碳化硅/.test(s)) {
+    return "AI算力与半导体";
+  }
+  if (/AI办公|多模态|鸿蒙|金融IT|AI Agent|AI安全|AI语料|短剧|影视|AI软件|AI金融/.test(s)) {
+    return "AI软件与应用";
+  }
+  if (/机器人|减速器|空心杯|自动化|执行器|精密结构件|通信终端/.test(s)) {
+    return "人形机器人与智造";
+  }
+  if (/电池|储能|光伏|电网|新能源|汽车玻璃/.test(s)) return "新能源与电力";
+  if (/航天|卫星|军工|航发/.test(s)) return "商业航天与军工";
+  if (/券商|互联网金融|金融科技|股份行|银行/.test(s)) return "大金融与券商";
+  if (/矿产|铜|金|稀土|资源/.test(s)) return "有色稀缺资源";
+  if (/白酒|白电|消费/.test(s)) return "大消费与蓝筹";
+  return s.split("·")[0].trim() || "其他题材";
+}
+
+/**
+ * 严格的板块角色判定（杜绝 1 股成桶白送“情绪龙头”及无条件兜底“换手核心”）：
+ * 情绪龙头硬条件：板块人数 >= 3 且 成交额 >= 5亿，且满足以下二选一：
+ *   (a) 换手率 >= 8% 且 涨幅 >= 7%（20CM >= 10%）且非小盘低换手；
+ *   (b) 当日有效涨停封板（豁免换手率下限，防止误杀缩量加速/T字板真龙头）。
+ */
+export function classifyThemeRole(params: {
+  rankInTheme: number;
+  themeStockCount: number;
+  changePct: number;
+  turnoverRatePct: number | null;
+  turnoverAmountBillion: number | null;
+  marketCapBillion: number | null;
+  is20cm: boolean;
+  isSealedLimitUp: boolean;
+  ret5dPct: number | null;
+  isMaxAmtInTheme: boolean;
+  capTag: ShortTermCapTag;
+}): ThemeRole {
+  const amt = params.turnoverAmountBillion ?? 0;
+  const turn = params.turnoverRatePct ?? 0;
+  const cap = params.marketCapBillion ?? 0;
+  const chg = params.changePct;
+  const hasRealThemeLadder = params.themeStockCount >= 3;
+
+  // 空间龙头：真实梯队前排 + 有效连板空间高度（10CM至少2板级别 >=18%，20CM >=32%）+ 足够成交容量
+  if (
+    hasRealThemeLadder &&
+    params.rankInTheme === 0 &&
+    params.isSealedLimitUp &&
+    amt >= 5 &&
+    (params.ret5dPct ?? 0) >= (params.is20cm ? 32 : 18)
+  ) {
+    return "空间龙头";
+  }
+
+  // 情绪龙头：板块人数 >= 3 且 成交额 >= 5亿，满足 (a) 高换手大涨 或 (b) 有效涨停封板（豁免换手下限）
+  const meetsActiveAttack =
+    params.turnoverRatePct !== null &&
+    turn >= 8 &&
+    chg >= (params.is20cm ? 10 : 7) &&
+    params.capTag !== "小盘低换手";
+  if (
+    hasRealThemeLadder &&
+    amt >= 5 &&
+    (params.isSealedLimitUp || meetsActiveAttack)
+  ) {
+    return "情绪龙头";
+  }
+
+  // 容量中军：大盘容量且大成交额承接
+  if (cap >= 400 && amt >= 15 && (params.isMaxAmtInTheme || hasRealThemeLadder)) {
+    return "容量中军";
+  }
+
+  // 题材龙头：真实板块前排 + 足够强度与成交额（非小盘低换手）
+  if (
+    hasRealThemeLadder &&
+    params.rankInTheme === 0 &&
+    amt >= 5 &&
+    chg >= (params.is20cm ? 7 : 5) &&
+    params.capTag !== "小盘低换手"
+  ) {
+    return "题材龙头";
+  }
+
+  if (cap >= 400 && amt >= 8) {
+    return "趋势核心";
+  }
+
+  if (params.turnoverRatePct !== null && turn >= 6 && amt >= 3) {
+    return "换手核心";
+  }
+
+  if (chg >= 2 && (params.ret5dPct ?? -99) > 0 && turn >= 3 && amt >= 3) {
+    return "低位先锋";
+  }
+
+  return "趋势观察";
+}
+
+/**
+ * 严格正交化主策略 M1–M5 判定（彻底根除把近5日大跌反抽当 M4、以及小盘低换手混入情绪策略）：
+ * 返回 null 表示不满足任何合格交易形态，不得强行归类凑数。
+ */
+export function classifyShortTermMode(params: {
+  changePct: number;
+  amplitude: number;
+  ret5dPct: number | null;
+  pos52wPct: number | null;
+  marketCapBillion: number | null;
+  turnoverRatePct: number | null;
+  turnoverAmountBillion: number | null;
+  volMult5d?: number | null;
+  is20cm: boolean;
+  isSealedLimitUp: boolean;
+  capTag: ShortTermCapTag;
+}): ShortTermModeId | null {
+  const chg = params.changePct;
+  const amp = params.amplitude;
+  const ret5 = params.ret5dPct;
+  const pos52 = params.pos52wPct;
+  const cap = params.marketCapBillion;
+  const turn = params.turnoverRatePct;
+  const amt = params.turnoverAmountBillion;
+  const volMult = params.volMult5d ?? null;
+
+  // M2 连板接力：有效涨停且近5日已有连续涨幅梯队
+  if (params.isSealedLimitUp && ret5 !== null && ret5 >= (params.is20cm ? 25 : 15)) {
+    return "M2";
+  }
+
+  // M1 首板启动：有效涨停（含缩量涨停豁免）或非小盘低换手的强放量进攻
+  if (
+    params.isSealedLimitUp ||
+    (chg >= (params.is20cm ? 12 : 7.5) &&
+      turn !== null &&
+      turn >= 6 &&
+      params.capTag !== "小盘低换手")
+  ) {
+    return "M1";
+  }
+
+  // M3 炸板/断板分歧反包：近5日明确强趋势 + 当日良性分歧换手
+  if (
+    chg <= -0.5 &&
+    ret5 !== null &&
+    ret5 >= 5 &&
+    amp >= 4 &&
+    turn !== null &&
+    turn >= 5 &&
+    params.capTag !== "小盘低换手"
+  ) {
+    return "M3";
+  }
+
+  // M4 低位二次启动（P0-3 严格硬校验）：
+  // 必须满足：52周低中位(<=65% 且非 null) + 市值<500亿(非 null) + 近5日趋势向上(ret5d > 0) +
+  // 当日主动进攻(chg >= 2%) + 非小盘低换手 + 有效放量确认(量比>=1.5 或 换手>=5%且成交>=3亿)
+  const hasVolumeConfirmation =
+    (volMult !== null && volMult >= 1.5) ||
+    (turn !== null && turn >= 5 && amt !== null && amt >= 3);
+  if (
+    pos52 !== null &&
+    pos52 <= 65 &&
+    cap !== null &&
+    cap < 500 &&
+    ret5 !== null &&
+    ret5 > 0 &&
+    chg >= 2.0 &&
+    params.capTag !== "小盘低换手" &&
+    hasVolumeConfirmation
+  ) {
+    return "M4";
+  }
+
+  // M5 非涨停趋势/容量中军：中大盘趋势承接（拒绝近5日明显走弱的低成交弱反抽）
+  if (
+    cap !== null &&
+    cap >= 150 &&
+    amt !== null &&
+    amt >= 5 &&
+    ret5 !== null &&
+    ret5 > -3 &&
+    chg >= -1.5
+  ) {
+    return "M5";
+  }
+
+  return null;
+}
+
+/**
+ * 动态锚定 52 周/前高强压力位的价格预案构造器（激活 `netPayoffRatio < 1.5` 否决门，消灭常数死代码）。
+ */
+export function buildDynamicPlanPrices(params: {
+  close: number;
+  buyLowFactor: number;
+  buyHighFactor: number;
+  maxAcceptFactor: number;
+  tpFactor: number;
+  slFactor: number;
+  high52w: number | null;
+  low52w: number | null;
+  pos52wPct?: number | null;
+  capTpBy52w?: boolean;
+}) {
+  const c = params.close;
+  const buyZoneLow = round2(c * params.buyLowFactor);
+  const buyZoneHigh = round2(c * params.buyHighFactor);
+  const maxAcceptablePrice = round2(c * params.maxAcceptFactor);
+
+  let takeProfitPrice = round2(c * params.tpFactor);
+  const capEnabled = params.capTpBy52w ?? true;
+  if (capEnabled && params.high52w !== null && params.high52w > c * 1.005) {
+    // 若上方存在真实 52 周历史高点压制，将止盈参考位动态锚定至前高强压力区（高分位更保守取 0.99×前高）
+    const overheadFactor =
+      params.pos52wPct !== null && params.pos52wPct !== undefined && params.pos52wPct >= 70
+        ? 0.99
+        : 1.01;
+    const resistanceCap = round2(params.high52w * overheadFactor);
+    if (resistanceCap > buyZoneLow) {
+      takeProfitPrice = Math.min(takeProfitPrice, resistanceCap);
+    }
+  }
+
+  const stopLossPrice = round2(c * params.slFactor);
+  const midBuy = (buyZoneLow + buyZoneHigh) / 2;
+  const expectedUpsidePct =
+    midBuy > 0 ? round2(((takeProfitPrice - midBuy) / midBuy) * 100) : 0;
+  const expectedDownsidePct =
+    midBuy > 0 ? round2(((midBuy - stopLossPrice) / midBuy) * 100) : 5;
+  const payoffRatio =
+    expectedDownsidePct > 0 ? round2(Math.max(0, expectedUpsidePct) / expectedDownsidePct) : 0;
+
+  return {
+    buyZoneLow,
+    buyZoneHigh,
+    maxAcceptablePrice,
+    takeProfitPrice,
+    expectedUpsidePct,
+    stopLossPrice,
+    expectedDownsidePct,
+    payoffRatio,
+  };
 }
 
 // ============================================================================
@@ -426,6 +714,9 @@ export function calculateThreeScenarioValuation(
 /**
  * 体系二 V1.1：硬价值陷阱否决门 + PE/PCF 净现比含金量 + 左右侧拐点识别 + 独立仓位系数
  * 恒等式：PE / PCF = (市值/净利润) / (市值/经营现金流) = 经营现金流 / 净利润（净现比）
+ * P0-2 财务底线修正：
+ * - `pcfTtm < 0` 绝不单独触发一票否决（防止误杀季节性回款的盈利科技成长股），仅记录财务质量提示；
+ * - 仅当 `pcfTtm < 0` 与净利润深度亏损（`peTtm < 0` 或 `deductWeightedAvgRoe < 0 && netMargin < 0`）叠加时升级为硬否决！
  */
 export function evaluateValueTrapAndCashQuality(
   input: ValueCashQualityInput
@@ -444,16 +735,34 @@ export function evaluateValueTrapAndCashQuality(
     cashflowToProfitRatio = round2(input.peTtm / input.pcfTtm);
   }
 
-  // 1. 价值陷阱硬门：经营现金流明显为负或严重纸面盈利
+  const isDeepLoss =
+    (input.peTtm !== null && input.peTtm < 0) ||
+    (input.deductWeightedAvgRoe !== null &&
+      input.deductWeightedAvgRoe !== undefined &&
+      input.deductWeightedAvgRoe < 0 &&
+      input.netMargin !== null &&
+      input.netMargin !== undefined &&
+      input.netMargin < 0);
+
+  // 1. 价值陷阱硬门：净利深度亏损叠加经营现金流为负 -> 强约束一票否决；
+  //    盈利为正但季节性 pcfTtm < 0 -> 不触发一票否决，仅记录财务风险提示（P0-2 修正）
   if (input.pcfTtm !== null && input.pcfTtm < 0) {
-    vetoReasons.push(`市现率 PCF=${input.pcfTtm.toFixed(1)} 为负（经营现金流净流出，防价值陷阱）`);
+    if (isDeepLoss) {
+      vetoReasons.push(
+        `净利润深度亏损叠加市现率 PCF=${input.pcfTtm.toFixed(1)} 为负（盈利与现金流双重恶化，强约束拦截）`
+      );
+    } else {
+      riskNotes.push(
+        `市现率 PCF=${input.pcfTtm.toFixed(1)} 为负（盈利为正，属季节性/项目回款特征，不触发一票否决，请核查季报应收账款）`
+      );
+    }
   } else if (cashflowToProfitRatio !== null && cashflowToProfitRatio < 0.35) {
     vetoReasons.push(
       `净现比 PE/PCF=${cashflowToProfitRatio.toFixed(2)} < 0.35（盈利现金流严重背离，警惕应收账款陷阱）`
     );
   }
 
-  // 2. 高位透支硬门
+  // 2. 高位透支硬门（null 字段不得静默当作低位安全，须降权提示）
   if (input.pos52wPct !== null && input.pos52wPct > 85) {
     vetoReasons.push(`处于 52 周 ${input.pos52wPct.toFixed(0)}% 高位（乐观情景已透支）`);
   }
@@ -478,17 +787,20 @@ export function evaluateValueTrapAndCashQuality(
   if (
     input.pos52wPct !== null &&
     input.pos52wPct <= 58 &&
-    (input.ret5dPct ?? 0) > 0 &&
-    (input.changePct ?? 0) >= -0.5
+    input.ret5dPct !== null &&
+    input.ret5dPct > 0 &&
+    input.changePct !== null &&
+    input.changePct >= -0.5
   ) {
     inflectionTag = "右侧止跌拐点";
   } else if (
     input.pos52wPct !== null &&
     input.pos52wPct <= 50 &&
-    Math.abs(input.ret5dPct ?? 0) <= 3
+    input.ret5dPct !== null &&
+    Math.abs(input.ret5dPct) <= 3
   ) {
     inflectionTag = "低位平稳筑底";
-  } else if ((input.ret5dPct ?? 0) <= -3) {
+  } else if (input.ret5dPct !== null && input.ret5dPct <= -3) {
     inflectionTag = "左侧寻底谨慎";
   }
 
@@ -496,15 +808,21 @@ export function evaluateValueTrapAndCashQuality(
   if (vetoReasons.length > 0) {
     positionRiskFactor = 0;
   } else {
-    if (input.peTtm !== null && input.peTtm <= 0) {
-      positionRiskFactor = round2(positionRiskFactor * 0.6);
-      riskNotes.push(`当前亏损（PE=${input.peTtm.toFixed(1)}），缺乏盈利安全垫，严防纯题材炒作（仓位 ×0.6）`);
+    if (isDeepLoss) {
+      positionRiskFactor = round2(Math.min(positionRiskFactor * 0.5, 0.5));
+      riskNotes.push(
+        `深度亏损红线（PE=${input.peTtm !== null ? input.peTtm.toFixed(1) : "--"}），仓位系数强制封顶 ≤×0.5`
+      );
     } else if (input.pcfTtm === null) {
       positionRiskFactor = round2(positionRiskFactor * 0.8);
-      riskNotes.push("快照缺失市现率 PCF [G]，需点击「查同花顺ROE」并核对财报现金流（仓位 ×0.8）");
+      riskNotes.push("快照缺失市现率 PCF [G]，需核对财报现金流（仓位 ×0.8）");
     } else if (cashflowToProfitRatio !== null && cashflowToProfitRatio < 0.7) {
       positionRiskFactor = round2(positionRiskFactor * 0.75);
       riskNotes.push(`净现比 ${cashflowToProfitRatio.toFixed(2)} 偏弱（<0.7），核查应收与回款（仓位 ×0.75）`);
+    }
+    if (input.pos52wPct === null) {
+      positionRiskFactor = round2(positionRiskFactor * 0.8);
+      riskNotes.push("缺失 52 周历史区间 [G]，无法排除高位透支（仓位 ×0.8）");
     }
     if (inflectionTag === "左侧寻底谨慎") {
       positionRiskFactor = round2(positionRiskFactor * 0.7);

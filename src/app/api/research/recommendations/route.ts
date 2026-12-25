@@ -11,6 +11,11 @@ import {
 import { readLatestFullMarketDiscovery } from "@/lib/research/full-market-scanner";
 import { freezeDailySignalSnapshots } from "@/lib/research/oos-tracker";
 import { generateMultiSystemRecommendations } from "@/lib/research/recommendation-engine";
+import {
+  applyIncrementalRiskRecheckToRecommendations,
+  auditStocksCninfoRisk,
+  isRiskCheckStale,
+} from "@/lib/research/risk-guard";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -39,21 +44,59 @@ export async function GET(request: Request) {
     const isToday = requestedDate === bj.dateStr;
 
     // 1. 查看历史日期或非强制刷新且当日已有落库快照时，优先返回归档快照
+    // P0-2：返回前严格核验 `riskCheckedAt` 时效性——若已过 18:00/21:30/盘前 08:45 且上次核验早于对应节点，
+    // 强制对归档内所有推荐标的执行一次增量巨潮定向公告排雷（命中新增利空或风控源故障则翻红拦截 ×0）
     if (!force) {
       const existingFile = await readDailyScanFile(requestedDate);
       if (existingFile) {
         const picked = getPrimaryDataFromDailyFile(existingFile, requestedSlot);
         if (picked) {
+          let finalData = picked.record.data;
+          let incrementalRechecked = false;
+
+          const staleCheck = isRiskCheckStale(finalData.riskCheckedAt);
+          if (staleCheck.stale) {
+            const allItems = [
+              ...finalData.groups["short-term"].items,
+              ...finalData.groups["value-reval"].items,
+              ...finalData.groups["ai-industry"].items,
+              ...finalData.groups["chinext-20cm"].items,
+            ];
+            const uniqueCodes = Array.from(new Set(allItems.map((it) => it.code.toUpperCase())));
+            if (uniqueCodes.length > 0) {
+              const audit = await auditStocksCninfoRisk(uniqueCodes, {
+                lookbackDays: 30,
+                concurrency: 6,
+                timeoutMs: 5500,
+                retries: 1,
+              });
+              const applied = applyIncrementalRiskRecheckToRecommendations(
+                finalData,
+                audit.results,
+                audit.riskCheckedAt
+              );
+              finalData = applied.updated;
+              incrementalRechecked = true;
+              await saveDailyScanSnapshot({
+                dateStr: existingFile.date,
+                slot: picked.slot,
+                trigger: picked.record.trigger,
+                data: finalData,
+              }).catch(() => null);
+            }
+          }
+
           const availableDates = await listAvailableScanDates();
           return NextResponse.json(
             {
-              ...picked.record.data,
+              ...finalData,
               selectedDate: existingFile.date,
               selectedSlot: picked.slot,
               slotSavedAt: picked.record.savedAt,
               slotsForDate: Object.keys(existingFile.slots) as ScanSlotId[],
               availableDates,
               fromArchive: true,
+              incrementalRechecked,
               storageBackend: existingFile.storageBackend ?? getDailyScanStorageBackend(),
             },
             { headers: { "Cache-Control": "no-store" } }

@@ -8,6 +8,7 @@
     "start": "next start",
     "lint": "eslint .",
     "typecheck": "tsc --noEmit",
+    "test:risk": "node --import ./tests/alias-loader.mjs --test tests/research-risk-regression.test.ts",
     "sync:supabase": "node scripts/supabase/sync-local-to-supabase.mjs"
   },
   "dependencies": {
