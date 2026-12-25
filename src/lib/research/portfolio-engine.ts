@@ -1,5 +1,6 @@
 import { SYSTEM_META } from "./catalog";
 import type { FullMarketDiscoveryReport } from "./full-market-scanner";
+import type { OosClosedLoopReport } from "./oos-tracker";
 import type {
   LiveRecommendationItem,
   MultiSystemRecommendationsResponse,
@@ -75,6 +76,10 @@ export interface PortfolioAllocationReport {
   cashReservePct: number;
   cashReserveYuan: number;
   lookbackTradingDays: number;
+  /** Milestone 3：样本外实盘自动校准状态（积累 >=20 交易日后自动由成分股篮子代理切为实盘 OOS 净值相关性） */
+  calibrationMode: "REALIZED_OOS_PNL" | "CONSTITUENT_BASKET_PROXY";
+  oosResolvedDays: number;
+  calibrationMinDays: number;
   systemsOrder: SystemId[];
   systemMetrics: SystemPortfolioMetrics[];
   /** 4×4 真实 Pearson 相关系数矩阵（行/列顺序与 systemsOrder 一致；无样本时为 null） */
@@ -315,6 +320,7 @@ function evalPortfolioSeries(
 export async function generatePortfolioAllocation(params: {
   recommendations: MultiSystemRecommendationsResponse;
   fullMarket?: FullMarketDiscoveryReport | null;
+  oosReport?: OosClosedLoopReport | null;
   totalCapitalYuan?: number;
   riskProfile?: PortfolioRiskProfile;
 }): Promise<PortfolioAllocationReport> {
@@ -374,7 +380,42 @@ export async function generatePortfolioAllocation(params: {
     return seriesStats(rets);
   });
 
-  // 2. 精确计算 4×4 Pearson 相关系数矩阵
+  // 2. 判断是否已达 Milestone 3 自动校准阈值（>=20 个真实样本外已结算交易日）：
+  // 达标后直接切换为真实实盘 OOS 策略日净收益序列计算 4×4 相关性与经验凯利边际；否则继续用 60 日成分股篮子代理。
+  const oosResolvedDays = params.oosReport?.resolvedTradingDays ?? 0;
+  const calibrationMinDays = params.oosReport?.calibrationMinDays ?? 20;
+  const useRealizedOos =
+    params.oosReport?.kellyCalibrationMode === "REALIZED_OOS_PNL" &&
+    oosResolvedDays >= calibrationMinDays;
+
+  if (useRealizedOos && params.oosReport) {
+    const oosDateSet = new Set<string>();
+    for (const sid of SYSTEM_ORDER) {
+      for (const row of params.oosReport.realizedDailyReturnsBySystem[sid] ?? []) {
+        oosDateSet.add(row.date);
+      }
+    }
+    const oosDates = Array.from(oosDateSet).sort().slice(-60);
+    if (oosDates.length >= calibrationMinDays) {
+      SYSTEM_ORDER.forEach((sid, idx) => {
+        const byDate = new Map(
+          (params.oosReport?.realizedDailyReturnsBySystem[sid] ?? []).map((r) => [
+            r.date,
+            r.netReturn,
+          ])
+        );
+        const realizedSeries = oosDates
+          .map((d) => byDate.get(d))
+          .filter((v): v is number => typeof v === "number");
+        if (realizedSeries.length >= 15) {
+          systemRets[idx] = realizedSeries;
+          systemStatsList[idx] = seriesStats(realizedSeries);
+        }
+      });
+    }
+  }
+
+  // 2b. 精确计算 4×4 Pearson 相关系数矩阵
   const correlationMatrix: Array<Array<number | null>> = SYSTEM_ORDER.map((_, i) =>
     SYSTEM_ORDER.map((__, j) => {
       if (i === j) return systemRets[i].length >= 10 ? 1 : null;
@@ -649,14 +690,21 @@ export async function generatePortfolioAllocation(params: {
     effectiveGrossEquityPct,
     cashReservePct,
     cashReserveYuan,
-    lookbackTradingDays: Math.max(0, alignedDates.length - 1),
+    lookbackTradingDays: useRealizedOos
+      ? oosResolvedDays
+      : Math.max(0, alignedDates.length - 1),
+    calibrationMode: useRealizedOos ? "REALIZED_OOS_PNL" : "CONSTITUENT_BASKET_PROXY",
+    oosResolvedDays,
+    calibrationMinDays,
     systemsOrder: SYSTEM_ORDER,
     systemMetrics,
     correlationMatrix,
     modelComparison,
     allocations,
     dataGaps: [
-      "[C] 4×4 相关性与 60 日波动率基于四大体系当前入选标的近 60 个交易日真实前复权收盘价序列复算；待 Supabase 积累 ≥20 个交易日实盘 T+1 净值后将支持切换真实实盘策略相关性。",
+      useRealizedOos
+        ? `[K]/[C] 已激活 Milestone 3 实盘样本外自动校准（基于 ${oosResolvedDays} 个真实已结算交易日 OOS 净收益序列计算相关性与波动率）。`
+        : `[C] 4×4 相关性与 60 日波动率当前基于四大体系入选标的近 60 日前复权收盘价序列复算（实盘 OOS 进度 ${oosResolvedDays}/${calibrationMinDays} 个交易日，满 20 日自动切换实盘净值校准）。`,
       "[G] 凯利边际先验受实时体制与风险系数保守缩放，并非未来收益保证；100 股一手取整可能导致小资金账户对高价股分配为 0 股（资金自动归入现金储备）。",
     ],
   };

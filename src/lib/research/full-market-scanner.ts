@@ -97,6 +97,8 @@ export interface FullMarketBreadth {
   downCount: number;
   flatCount: number;
   upRatioPct: number;
+  /** 全市场有效非ST标的涨跌幅中位数（%，抗涨停右尾畸变）[K]/[C] */
+  medianReturnPct: number;
   limitUpCount: number;
   blownBoardCount: number;
   blownBoardRatePct: number | null;
@@ -111,6 +113,9 @@ export interface FullMarketBreadth {
   stage: SentimentStage;
   maxPositionLabel: string;
   maxPositionPct: number;
+  /** 0=正常, 1=减半仓警戒, 2=体系一熔断空仓 */
+  circuitBreakerLevel: 0 | 1 | 2;
+  breakerReason: string;
   circuitBreakerTriggered: boolean;
   circuitBreakerReasons: string[];
 }
@@ -160,6 +165,18 @@ let cachedCodes: CompactCodeRecord[] | null = null;
 
 function round2(n: number): number {
   return Math.round(n * 100) / 100;
+}
+
+function round4(n: number): number {
+  return Math.round(n * 10000) / 10000;
+}
+
+function medianOf(values: number[]): number {
+  if (values.length === 0) return 0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  const raw = sorted.length % 2 === 1 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+  return round2(raw);
 }
 
 function roundHalfUp2(value: number): number {
@@ -536,27 +553,61 @@ function computeFullMarketBreadth(
   const avg = (arr: number[]) =>
     arr.length > 0 ? round2(arr.reduce((a, b) => a + b, 0) / arr.length) : 0;
 
+  const medianReturnPct = medianOf(activeNonSt.map((q) => q.changePct));
   const upRatioPct = n > 0 ? round2((upCount / n) * 100) : 0;
   const bigLossRatePct = n > 0 ? round2((bigLossCount / n) * 100) : 0;
   const blownTotal = limitUpCount + blownBoardCount;
   const blownBoardRatePct =
     blownTotal > 0 ? round2((blownBoardCount / blownTotal) * 100) : null;
 
-  // V1.1 全市场真实宽度判定 6 阶段与空仓熔断红线
-  const circuitBreakerReasons: string[] = [];
-  if (limitDownCount >= 15 && bigLossRatePct >= 5) {
-    circuitBreakerReasons.push(`全市场非ST跌停 ${limitDownCount} 家且大面扩散（跌≥7%占比 ${bigLossRatePct}%）`);
+  // V1.1 全市场真实宽度判定 6 阶段与三级熔断（0=正常, 1=减半仓警戒, 2=体系一强制空仓）
+  const level2Reasons: string[] = [];
+  if ((limitDownCount >= 15 && bigLossRatePct >= 5) || limitDownCount >= 20) {
+    level2Reasons.push(
+      `全市场非ST跌停 ${limitDownCount} 家且大面扩散（跌≥7%占比 ${bigLossRatePct}%）`
+    );
   }
   if (blownBoardRatePct !== null && blownBoardRatePct > 45 && limitUpCount < 35) {
-    circuitBreakerReasons.push(`炸板率高达 ${blownBoardRatePct}% 且涨停仅 ${limitUpCount} 家`);
+    level2Reasons.push(`炸板率高达 ${blownBoardRatePct}% 且自然涨停仅 ${limitUpCount} 家`);
   }
-  const circuitBreakerTriggered = circuitBreakerReasons.length > 0;
+  if (medianReturnPct <= -2.5 && upRatioPct < 20) {
+    level2Reasons.push(
+      `全市场涨跌幅中位数 ${medianReturnPct.toFixed(2)}% 且上涨占比仅 ${upRatioPct}%`
+    );
+  }
+
+  const level1Reasons: string[] = [];
+  if (level2Reasons.length === 0) {
+    if (limitDownCount >= 8) {
+      level1Reasons.push(`全市场非ST跌停 ${limitDownCount} 家（≥8 警戒线）`);
+    }
+    if (blownBoardRatePct !== null && blownBoardRatePct > 35) {
+      level1Reasons.push(`全市场炸板率 ${blownBoardRatePct}%（>35% 分歧警戒）`);
+    }
+    if (upRatioPct < 30 || medianReturnPct <= -1.2) {
+      level1Reasons.push(
+        `市场普跌承压（上涨占比 ${upRatioPct}%，中位数 ${medianReturnPct.toFixed(2)}%）`
+      );
+    }
+  }
+
+  const circuitBreakerLevel: 0 | 1 | 2 =
+    level2Reasons.length > 0 ? 2 : level1Reasons.length > 0 ? 1 : 0;
+  const circuitBreakerTriggered = circuitBreakerLevel === 2;
+  const circuitBreakerReasons =
+    circuitBreakerLevel === 2 ? level2Reasons : level1Reasons;
+  const breakerReason =
+    circuitBreakerLevel === 2
+      ? `【2级空仓熔断】${level2Reasons.join("；")}`
+      : circuitBreakerLevel === 1
+      ? `【1级减半仓警戒】${level1Reasons.join("；")}`
+      : `全市场 ${n} 股宽度正常（上涨占比 ${upRatioPct}%，中位数 ${medianReturnPct >= 0 ? "+" : ""}${medianReturnPct.toFixed(2)}%）`;
 
   let stage: SentimentStage = "修复期";
   let maxPositionLabel = "20%–30%";
   let maxPositionPct = 30;
 
-  if (circuitBreakerTriggered || limitDownCount >= 20) {
+  if (circuitBreakerLevel === 2) {
     stage = "退潮期";
     maxPositionLabel = "0%（强制熔断空仓）";
     maxPositionPct = 0;
@@ -582,6 +633,11 @@ function computeFullMarketBreadth(
     maxPositionPct = 30;
   }
 
+  if (circuitBreakerLevel === 1 && maxPositionPct > 15) {
+    maxPositionPct = Math.round(maxPositionPct * 0.5);
+    maxPositionLabel = `≤ ${maxPositionPct}%（1级警戒减半仓）`;
+  }
+
   return {
     totalListedCatalog: totalCatalog,
     totalActiveNonSt: n,
@@ -589,6 +645,7 @@ function computeFullMarketBreadth(
     downCount,
     flatCount,
     upRatioPct,
+    medianReturnPct,
     limitUpCount,
     blownBoardCount,
     blownBoardRatePct,
@@ -603,6 +660,8 @@ function computeFullMarketBreadth(
     stage,
     maxPositionLabel,
     maxPositionPct,
+    circuitBreakerLevel,
+    breakerReason,
     circuitBreakerTriggered,
     circuitBreakerReasons,
   };
@@ -812,24 +871,54 @@ export async function runFullMarketDiscoveryScan(options?: {
   let persistedToCloud = false;
   if (options?.persist !== false) {
     if (isSupabaseServerPersistenceConfigured()) {
-      persistedToCloud = await supabaseRestUpsert(
-        "market_discovery_snapshots",
-        {
-          scan_date: report.scanDate,
-          total_scanned: breadth.totalActiveNonSt,
-          limit_up_count: breadth.limitUpCount,
-          limit_down_count: breadth.limitDownCount,
-          blown_board_rate_pct: breadth.blownBoardRatePct,
-          total_turnover_billion: breadth.totalTurnoverBillion,
-          market_stage: breadth.stage,
-          circuit_breaker_triggered: breadth.circuitBreakerTriggered,
-          announcements_count: events.length,
-          payload_json: report,
-          saved_at: report.generatedAt,
-          updated_at: report.generatedAt,
-        },
-        "scan_date"
-      );
+      const [okSnap] = await Promise.all([
+        supabaseRestUpsert(
+          "market_discovery_snapshots",
+          {
+            scan_date: report.scanDate,
+            total_scanned: breadth.totalActiveNonSt,
+            limit_up_count: breadth.limitUpCount,
+            limit_down_count: breadth.limitDownCount,
+            blown_board_rate_pct: breadth.blownBoardRatePct,
+            total_turnover_billion: breadth.totalTurnoverBillion,
+            market_stage: breadth.stage,
+            circuit_breaker_triggered: breadth.circuitBreakerTriggered,
+            announcements_count: events.length,
+            payload_json: report,
+            saved_at: report.generatedAt,
+            updated_at: report.generatedAt,
+          },
+          "scan_date"
+        ),
+        // 同步写入 Milestone 3 每日 1 行宽度与熔断结构化日志表 market_breadth_daily
+        supabaseRestUpsert(
+          "market_breadth_daily",
+          {
+            scan_date: report.scanDate,
+            total_stocks: breadth.totalActiveNonSt,
+            up_count: breadth.upCount,
+            down_count: breadth.downCount,
+            up_ratio: round4(breadth.upRatioPct / 100),
+            median_return: round4(breadth.medianReturnPct / 100),
+            limit_up_count: breadth.limitUpCount,
+            limit_down_count: breadth.limitDownCount,
+            blown_board_count: breadth.blownBoardCount,
+            blown_board_rate:
+              breadth.blownBoardRatePct !== null
+                ? round4(breadth.blownBoardRatePct / 100)
+                : null,
+            big_loss_count: breadth.bigLossCount,
+            big_loss_rate: round4(breadth.bigLossRatePct / 100),
+            total_turnover_yi: breadth.totalTurnoverBillion,
+            market_stage: breadth.stage,
+            circuit_breaker_level: breadth.circuitBreakerLevel,
+            breaker_reason: breadth.breakerReason,
+            updated_at: report.generatedAt,
+          },
+          "scan_date"
+        ),
+      ]);
+      persistedToCloud = okSnap;
     }
 
     try {
@@ -851,6 +940,98 @@ export async function runFullMarketDiscoveryScan(options?: {
   };
 }
 
+export interface ExternalRadarSeedCandidate {
+  code: string;
+  symbol: string;
+  name: string;
+  radarType: "catalyst_dark_horse" | "short_term_breakout" | "value_inflection";
+  radarLabel: string;
+  reason: string;
+  eventTitle?: string;
+  eventDate?: string;
+  eventUrl?: string;
+  targetSystem: string;
+}
+
+/**
+ * 从全市场雷达报告中提取去重后的「72股池外」动态候选标的（上限默认 24 只，与 72 核心池合计 <= 96，单批适配同花顺 <=100 上限），
+ * 供四大选股引擎同台打分并与核心池做样本外 A/B 对照。
+ */
+export function extractExternalRadarSeedCandidates(
+  report: FullMarketDiscoveryReport | null | undefined,
+  maxCount = 24
+): ExternalRadarSeedCandidate[] {
+  if (!report) return [];
+  const riskCodes = new Set((report.riskMineBlacklist ?? []).map((e) => e.code.toUpperCase()));
+  const seen = new Set<string>();
+  const out: ExternalRadarSeedCandidate[] = [];
+
+  const pushList = (
+    items: FullMarketCandidate[],
+    radarType: ExternalRadarSeedCandidate["radarType"],
+    quota: number
+  ) => {
+    let added = 0;
+    for (const it of items) {
+      if (added >= quota || out.length >= maxCount) break;
+      const code = it.code.toUpperCase();
+      if (!it.isOutside72 || RESEARCH_PROFILE_BY_CODE.has(code)) continue;
+      if (seen.has(code) || riskCodes.has(code)) continue;
+      seen.add(code);
+      out.push({
+        code,
+        symbol: it.symbol,
+        name: it.name,
+        radarType,
+        radarLabel: it.signalLabel,
+        reason: it.reason,
+        eventTitle: it.eventTitle,
+        eventDate: it.eventDate,
+        eventUrl: it.eventUrl,
+        targetSystem: it.targetSystem,
+      });
+      added += 1;
+    }
+  };
+
+  // 均衡分配三路池外雷达配额（催化暗马 10 + 低估值拐点 8 + 异动突破 6 = 24）
+  pushList(report.catalystDarkHorses ?? [], "catalyst_dark_horse", 10);
+  pushList(report.valueInflectionScreen ?? [], "value_inflection", 8);
+  pushList(report.shortTermBreakouts ?? [], "short_term_breakout", 6);
+  // 若有余量，再补齐剩余池外标的
+  pushList(report.catalystDarkHorses ?? [], "catalyst_dark_horse", maxCount);
+  pushList(report.valueInflectionScreen ?? [], "value_inflection", maxCount);
+  pushList(report.shortTermBreakouts ?? [], "short_term_breakout", maxCount);
+
+  return out;
+}
+
+function normalizeLoadedReport(report: FullMarketDiscoveryReport): FullMarketDiscoveryReport {
+  const b = report.breadth;
+  if (!b) return report;
+  const level: 0 | 1 | 2 =
+    b.circuitBreakerLevel === 0 || b.circuitBreakerLevel === 1 || b.circuitBreakerLevel === 2
+      ? b.circuitBreakerLevel
+      : b.circuitBreakerTriggered
+      ? 2
+      : b.limitDownCount >= 8 || b.upRatioPct < 30
+      ? 1
+      : 0;
+  return {
+    ...report,
+    breadth: {
+      ...b,
+      medianReturnPct: typeof b.medianReturnPct === "number" ? b.medianReturnPct : 0,
+      circuitBreakerLevel: level,
+      breakerReason:
+        b.breakerReason ||
+        (b.circuitBreakerReasons?.length > 0
+          ? b.circuitBreakerReasons.join("；")
+          : `全市场 ${b.totalActiveNonSt} 股宽度状态「${b.stage}」`),
+    },
+  };
+}
+
 export async function readLatestFullMarketDiscovery(
   dateStr?: string
 ): Promise<FullMarketDiscoveryReport | null> {
@@ -865,7 +1046,7 @@ export async function readLatestFullMarketDiscovery(
     );
     if (rows && rows.length > 0 && rows[0].payload_json) {
       return {
-        ...rows[0].payload_json,
+        ...normalizeLoadedReport(rows[0].payload_json),
         storageBackend: "supabase",
         persistedToCloud: true,
       };
@@ -876,7 +1057,7 @@ export async function readLatestFullMarketDiscovery(
   try {
     const raw = await readFile(path.join(DISCOVERY_DIR, `${targetDate}.json`), "utf-8");
     const parsed = JSON.parse(raw) as FullMarketDiscoveryReport;
-    return { ...parsed, storageBackend: "local_json" };
+    return { ...normalizeLoadedReport(parsed), storageBackend: "local_json" };
   } catch {
     return null;
   }

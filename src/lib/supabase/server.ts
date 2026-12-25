@@ -24,6 +24,9 @@ export interface SupabaseHealthResult {
     daily_scan_snapshots: boolean;
     period_reviews: boolean;
     market_discovery_snapshots: boolean;
+    market_breadth_daily: boolean;
+    daily_signal_snapshots: boolean;
+    daily_oos_outcomes: boolean;
   };
   error?: string;
 }
@@ -165,7 +168,55 @@ export async function supabaseRestUpsert(
 }
 
 /**
- * 检测 Supabase 连通性以及 daily_scan_snapshots / period_reviews 表是否已建好。
+ * Upsert 写入 Supabase PostgREST 表并返回插入/更新后的行（用于拿到生成的主键 id 等）。
+ */
+export async function supabaseRestUpsertReturning<T>(
+  table: string,
+  rows: Record<string, unknown> | Array<Record<string, unknown>>,
+  onConflict: string,
+  selectColumns = "*",
+  timeoutMs = DEFAULT_TIMEOUT_MS
+): Promise<T[] | null> {
+  const cfg = getSupabaseServerConfig();
+  if (!cfg) return null;
+
+  const url = `${cfg.url}/rest/v1/${encodeURIComponent(table)}?on_conflict=${encodeURIComponent(
+    onConflict
+  )}&select=${encodeURIComponent(selectColumns)}`;
+
+  try {
+    const res = await fetch(url, {
+      method: "POST",
+      headers: buildHeaders(cfg, {
+        "Content-Type": "application/json",
+        Prefer: "resolution=merge-duplicates,return=representation",
+      }),
+      body: JSON.stringify(rows),
+      cache: "no-store",
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+
+    if (!res.ok) {
+      const detail = await res.text().catch(() => "");
+      console.warn(
+        `[supabase] UPSERT RETURNING ${table} failed (${res.status}): ${detail.slice(0, 240)}`
+      );
+      return null;
+    }
+
+    const data = (await res.json()) as unknown;
+    return Array.isArray(data) ? (data as T[]) : null;
+  } catch (err) {
+    console.warn(
+      `[supabase] UPSERT RETURNING ${table} error:`,
+      err instanceof Error ? err.message : String(err)
+    );
+    return null;
+  }
+}
+
+/**
+ * 检测 Supabase 连通性以及全部 6 张云端持久化与 OOS 闭环表是否已建好。
  */
 export async function testSupabasePersistenceTables(): Promise<SupabaseHealthResult> {
   const cfg = getSupabaseServerConfig();
@@ -177,6 +228,9 @@ export async function testSupabasePersistenceTables(): Promise<SupabaseHealthRes
         daily_scan_snapshots: false,
         period_reviews: false,
         market_discovery_snapshots: false,
+        market_breadth_daily: false,
+        daily_signal_snapshots: false,
+        daily_oos_outcomes: false,
       },
       error: "未配置 NEXT_PUBLIC_SUPABASE_URL 或 SUPABASE_SERVICE_ROLE_KEY",
     };
@@ -201,17 +255,29 @@ export async function testSupabasePersistenceTables(): Promise<SupabaseHealthRes
     }
   };
 
-  const [dailyRes, reviewRes, discoveryRes] = await Promise.all([
+  const [dailyRes, reviewRes, discoveryRes, breadthRes, signalRes, oosRes] = await Promise.all([
     checkTable("daily_scan_snapshots"),
     checkTable("period_reviews"),
     checkTable("market_discovery_snapshots"),
+    checkTable("market_breadth_daily"),
+    checkTable("daily_signal_snapshots"),
+    checkTable("daily_oos_outcomes"),
   ]);
 
-  const reachable = dailyRes.ok || reviewRes.ok || discoveryRes.ok;
+  const reachable =
+    dailyRes.ok ||
+    reviewRes.ok ||
+    discoveryRes.ok ||
+    breadthRes.ok ||
+    signalRes.ok ||
+    oosRes.ok;
   const errors = [
     !dailyRes.ok ? `daily_scan_snapshots(${dailyRes.err})` : null,
     !reviewRes.ok ? `period_reviews(${reviewRes.err})` : null,
     !discoveryRes.ok ? `market_discovery_snapshots(${discoveryRes.err})` : null,
+    !breadthRes.ok ? `market_breadth_daily(${breadthRes.err})` : null,
+    !signalRes.ok ? `daily_signal_snapshots(${signalRes.err})` : null,
+    !oosRes.ok ? `daily_oos_outcomes(${oosRes.err})` : null,
   ].filter(Boolean);
 
   return {
@@ -221,6 +287,9 @@ export async function testSupabasePersistenceTables(): Promise<SupabaseHealthRes
       daily_scan_snapshots: dailyRes.ok,
       period_reviews: reviewRes.ok,
       market_discovery_snapshots: discoveryRes.ok,
+      market_breadth_daily: breadthRes.ok,
+      daily_signal_snapshots: signalRes.ok,
+      daily_oos_outcomes: oosRes.ok,
     },
     error: errors.length > 0 ? errors.join("；") : undefined,
   };

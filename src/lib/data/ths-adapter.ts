@@ -192,7 +192,7 @@ async function fetchPublicHistoryStats(
       group.map(async (code) => {
         try {
           const qtSym = toQtSymbol(code);
-          const url = `https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=${qtSym},day,,,250,qfq`;
+          const url = `https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get?param=${qtSym},day,,,250,qfq`;
           const res = await fetch(url, {
             method: "GET",
             cache: "no-store",

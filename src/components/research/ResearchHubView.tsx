@@ -277,6 +277,40 @@ export function ResearchHubView() {
         })}
       </div>
 
+      {/* 全市场 5,028 股真实宽度接管熔断 & 双池闭环状态条 */}
+      {data?.shortTermMarketContext?.breadthSource === "full_market_5200" ? (
+        <section
+          className={cn(
+            "flex flex-wrap items-center justify-between gap-2 rounded-2xl border px-4 py-3 text-xs",
+            data.shortTermMarketContext.circuitBreakerLevel === 2
+              ? "border-rose-300 bg-rose-50 text-rose-950"
+              : data.shortTermMarketContext.circuitBreakerLevel === 1
+              ? "border-amber-300 bg-amber-50 text-amber-950"
+              : "border-emerald-200 bg-emerald-50/50 text-emerald-950"
+          )}
+        >
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="rounded-full bg-slate-900 px-2.5 py-0.5 text-[11px] font-bold text-white">
+              全市场 {data.shortTermMarketContext.fullMarketMetrics?.totalActiveNonSt ?? 5000}+ 股真实宽度接管
+            </span>
+            <span className="font-bold">
+              Level {data.shortTermMarketContext.circuitBreakerLevel ?? 0} · {data.shortTermMarketContext.stage}（短线仓位上限 {data.shortTermMarketContext.maxPositionLabel}）
+            </span>
+            {data.dualPoolSummary ? (
+              <span className="text-slate-700">
+                ｜ 双池同台：核心池 {data.dualPoolSummary.corePoolEvaluated} + 池外雷达 {data.dualPoolSummary.radarExternalEvaluated}（池外入选 {data.dualPoolSummary.radarExternalRecommended} 只，巨潮排雷拦截 {data.dualPoolSummary.cninfoRiskVetoedCount} 只）
+              </span>
+            ) : null}
+          </div>
+          <Link
+            href="/research/discovery"
+            className="font-bold underline underline-offset-2 hover:opacity-80"
+          >
+            查看 OOS 追踪与 A/B 闭环 →
+          </Link>
+        </section>
+      ) : null}
+
       {/* 跨模型共振条 */}
       {data && data.crossSystemResonances.length > 0 ? (
         <section className="rounded-2xl border border-indigo-200 bg-indigo-50/40 p-4">

@@ -311,11 +311,26 @@ export function RecommendationCard({
             </span>
             {showSystemBadge ? <SystemBadge systemId={item.systemId} /> : null}
             <PoolBadge pool={item.pool} />
+            {item.sourceType === "radar_external" ? (
+              <span className="rounded-full bg-emerald-700 px-2.5 py-0.5 text-[11px] font-bold text-white">
+                72股池外雷达新发现
+              </span>
+            ) : null}
           </div>
           <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500">
             <span className="font-medium text-slate-700">
               {item.strategyTag ? `策略标签：${item.strategyTag}` : `命中逻辑：${item.matchedModel}`}
             </span>
+            {item.radarEventUrl ? (
+              <a
+                href={item.radarEventUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="font-semibold text-emerald-700 hover:underline"
+              >
+                核验巨潮公告原件 ↗
+              </a>
+            ) : null}
             {item.themeRole ? (
               <span className="rounded bg-indigo-50 px-2 py-0.5 font-semibold text-indigo-700">
                 角色：{item.themeRole}

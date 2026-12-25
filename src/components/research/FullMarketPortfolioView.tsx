@@ -3,8 +3,11 @@
 import React, { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import {
+  Activity,
   AlertTriangle,
   ArrowLeft,
+  CheckCircle2,
+  Database,
   ExternalLink,
   Layers,
   Loader2,
@@ -18,6 +21,7 @@ import type {
   FullMarketCandidate,
   FullMarketDiscoveryReport,
 } from "@/lib/research/full-market-scanner";
+import type { OosClosedLoopReport } from "@/lib/research/oos-tracker";
 import type {
   PortfolioAllocationReport,
   PortfolioRiskProfile,
@@ -131,7 +135,7 @@ function CandidateTable({
 }
 
 export function FullMarketPortfolioView() {
-  const [activeMainTab, setActiveMainTab] = useState<"radar" | "portfolio">("radar");
+  const [activeMainTab, setActiveMainTab] = useState<"radar" | "portfolio" | "oos">("radar");
   const [radarTab, setRadarTab] = useState<RadarSubTab>("catalyst");
 
   const [discovery, setDiscovery] = useState<FullMarketDiscoveryReport | null>(null);
@@ -143,6 +147,12 @@ export function FullMarketPortfolioView() {
   const [portfolio, setPortfolio] = useState<PortfolioAllocationReport | null>(null);
   const [portfolioLoading, setPortfolioLoading] = useState(true);
   const [portfolioError, setPortfolioError] = useState<string | null>(null);
+
+  const [oosReport, setOosReport] = useState<OosClosedLoopReport | null>(null);
+  const [oosLoading, setOosLoading] = useState(true);
+  const [oosActionLoading, setOosActionLoading] = useState(false);
+  const [oosMessage, setOosMessage] = useState<string | null>(null);
+  const [oosError, setOosError] = useState<string | null>(null);
 
   const handleRefreshDiscovery = useCallback(async () => {
     setDiscoveryLoading(true);
@@ -157,6 +167,80 @@ export function FullMarketPortfolioView() {
     } finally {
       setDiscoveryLoading(false);
     }
+  }, []);
+
+  const handleRunOosAction = useCallback(async (action: "freeze" | "backfill" | "both") => {
+    setOosActionLoading(true);
+    setOosError(null);
+    setOosMessage(null);
+    try {
+      const res = await fetch(`/api/research/oos-tracker?action=${action}`, {
+        method: "POST",
+        cache: "no-store",
+      });
+      const json = (await res.json()) as {
+        ok?: boolean;
+        error?: string;
+        freezeResult?: {
+          scanDate: string;
+          frozenTotal: number;
+          corePoolCount: number;
+          radarExternalCount: number;
+          lockedSkipped: boolean;
+        } | null;
+        backfillResult?: {
+          checkedPendingCount: number;
+          updatedOutcomesCount: number;
+          resolvedT1Count: number;
+          resolvedT5Count: number;
+        } | null;
+        report?: OosClosedLoopReport;
+      };
+      if (!res.ok || !json.ok) throw new Error(json.error || `HTTP ${res.status}`);
+      if (json.report) setOosReport(json.report);
+      const msgs: string[] = [];
+      if (json.freezeResult) {
+        msgs.push(
+          json.freezeResult.lockedSkipped
+            ? `${json.freezeResult.scanDate} 已进入 OOS 追踪期（触发器防篡改保护，跳过覆盖）`
+            : `已冻结 ${json.freezeResult.scanDate} 共 ${json.freezeResult.frozenTotal} 只信号（核心池 ${json.freezeResult.corePoolCount} + 池外雷达 ${json.freezeResult.radarExternalCount}）`
+        );
+      }
+      if (json.backfillResult) {
+        msgs.push(
+          `回填检查 ${json.backfillResult.checkedPendingCount} 笔待结算信号，更新 ${json.backfillResult.updatedOutcomesCount} 笔（T+1 ${json.backfillResult.resolvedT1Count} / T+5 ${json.backfillResult.resolvedT5Count}）`
+        );
+      }
+      setOosMessage(msgs.join("；") || "执行完成");
+    } catch (err) {
+      setOosError(err instanceof Error ? err.message : "样本外闭环执行失败");
+    } finally {
+      setOosActionLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    fetch("/api/research/oos-tracker?days=45", { cache: "no-store" })
+      .then(async (res) => {
+        const json = (await res.json()) as OosClosedLoopReport & { error?: string };
+        if (!res.ok || json.error) throw new Error(json.error || `HTTP ${res.status}`);
+        if (!cancelled) {
+          setOosReport(json);
+          setOosError(null);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setOosError(err instanceof Error ? err.message : "读取 OOS 追踪报告失败");
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setOosLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   useEffect(() => {
@@ -273,6 +357,19 @@ export function FullMarketPortfolioView() {
           <PieChart className="h-4 w-4" />
           组合层 4×4 相关性矩阵 & 动态半凯利资金分配
         </button>
+        <button
+          type="button"
+          onClick={() => setActiveMainTab("oos")}
+          className={cn(
+            "inline-flex items-center gap-2 rounded-xl border px-4 py-2.5 text-sm font-bold transition",
+            activeMainTab === "oos"
+              ? "border-emerald-700 bg-emerald-700 text-white shadow-xs"
+              : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
+          )}
+        >
+          <Activity className="h-4 w-4" />
+          样本外实盘追踪 & 核心池/池外雷达 A/B 闭环
+        </button>
       </div>
 
       {/* =================================================================== */}
@@ -337,12 +434,13 @@ export function FullMarketPortfolioView() {
                   </div>
 
                   <div className="rounded-xl bg-slate-50 p-3">
-                    <div className="text-xs text-slate-500">上涨 / 下跌占比</div>
+                    <div className="text-xs text-slate-500">上涨占比 / 中位数</div>
                     <div className="mt-1 text-xl font-extrabold text-slate-900 tabular-nums">
                       {b.upRatioPct}%
                     </div>
                     <div className="text-[11px] text-slate-500 tabular-nums">
-                      涨 {b.upCount} / 跌 {b.downCount}
+                      涨 {b.upCount} / 跌 {b.downCount} · 中位 {b.medianReturnPct >= 0 ? "+" : ""}
+                      {b.medianReturnPct}%
                     </div>
                   </div>
 
@@ -503,7 +601,7 @@ export function FullMarketPortfolioView() {
             </>
           ) : null}
         </div>
-      ) : (
+      ) : activeMainTab === "portfolio" ? (
         /* ================================================================= */
         /* TAB 2: 组合层 4×4 相关性矩阵 & 动态半凯利资金分配                    */
         /* ================================================================= */
@@ -834,6 +932,315 @@ export function FullMarketPortfolioView() {
 
               <div className="text-xs text-slate-500 space-y-1">
                 {portfolio.dataGaps.map((g, i) => (
+                  <p key={i}>{g}</p>
+                ))}
+              </div>
+            </>
+          ) : null}
+        </div>
+      ) : (
+        /* ================================================================= */
+        /* TAB 3: Milestone 3 样本外实盘追踪 & 核心池 vs 池外雷达 A/B 闭环      */
+        /* ================================================================= */
+        <div className="space-y-5">
+          <section className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-emerald-200 bg-white p-4 shadow-2xs">
+            <div>
+              <h2 className="flex items-center gap-1.5 text-sm font-bold text-slate-900">
+                <Database className="h-4 w-4 text-emerald-700" />
+                Milestone 3 样本外实盘验证与凯利自动校准闭环
+              </h2>
+              <p className="mt-0.5 text-xs text-slate-500">
+                对应云端三表 `market_breadth_daily`、`daily_signal_snapshots`（OOS 写入后触发器防篡改锁定）、`daily_oos_outcomes`（T+1 可成交性 + T+2 合法卖出 + T+5 净收益）。
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={oosActionLoading}
+                onClick={() => void handleRunOosAction("freeze")}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2 text-xs font-bold text-emerald-800 hover:bg-emerald-100 disabled:opacity-50"
+              >
+                {oosActionLoading ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <CheckCircle2 className="h-3.5 w-3.5" />
+                )}
+                冻结今日双池信号
+              </button>
+              <button
+                type="button"
+                disabled={oosActionLoading}
+                onClick={() => void handleRunOosAction("backfill")}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-700 px-3.5 py-2 text-xs font-bold text-white shadow-xs hover:bg-emerald-800 disabled:opacity-50"
+              >
+                <RefreshCw className={cn("h-3.5 w-3.5", oosActionLoading ? "animate-spin" : "")} />
+                回填 T+1/T+5 实盘结果
+              </button>
+            </div>
+          </section>
+
+          {oosMessage ? (
+            <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs font-semibold text-emerald-900">
+              {oosMessage}
+            </div>
+          ) : null}
+
+          {oosLoading ? (
+            <div className="flex items-center justify-center gap-2.5 rounded-2xl border border-slate-200 bg-white py-16 text-base text-slate-600">
+              <Loader2 className="h-5 w-5 animate-spin text-emerald-700" />
+              正在加载 Supabase 样本外实盘追踪与 A/B 对照统计...
+            </div>
+          ) : oosError ? (
+            <div className="rounded-2xl border border-rose-200 bg-rose-50 p-5 text-sm text-rose-800">
+              OOS 报告加载失败：{oosError}
+            </div>
+          ) : oosReport ? (
+            <>
+              {/* 顶部 4 项闭环 KPI */}
+              <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+                <div className="rounded-2xl border border-slate-200 bg-white p-4">
+                  <div className="text-xs text-slate-500">已归档全市场宽度日志</div>
+                  <div className="mt-1 text-2xl font-extrabold text-slate-900 tabular-nums">
+                    {oosReport.totalBreadthDays} 天
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-slate-500">
+                    表 `market_breadth_daily`（每日1行）
+                  </div>
+                </div>
+                <div className="rounded-2xl border border-slate-200 bg-white p-4">
+                  <div className="text-xs text-slate-500">已冻结股票级信号</div>
+                  <div className="mt-1 text-2xl font-extrabold text-slate-900 tabular-nums">
+                    {oosReport.totalFrozenSignals} 条
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-slate-500 tabular-nums">
+                    核心池 {oosReport.abComparison.corePool.frozenCount} · 池外雷达{" "}
+                    {oosReport.abComparison.radarExternal.frozenCount}
+                  </div>
+                </div>
+                <div className="rounded-2xl border border-slate-200 bg-white p-4">
+                  <div className="text-xs text-slate-500">已回填 T+1/T+5 实盘</div>
+                  <div className="mt-1 text-2xl font-extrabold text-emerald-700 tabular-nums">
+                    {oosReport.totalTrackedOutcomes} 条
+                  </div>
+                  <div className="mt-0.5 text-[11px] text-slate-500">
+                    表 `daily_oos_outcomes`（含分级摩擦扣费）
+                  </div>
+                </div>
+                <div className="rounded-2xl border border-indigo-200 bg-indigo-50/40 p-4">
+                  <div className="text-xs text-indigo-800">组合凯利实盘自动校准进度</div>
+                  <div className="mt-1 text-2xl font-extrabold text-indigo-700 tabular-nums">
+                    {oosReport.resolvedTradingDays} / {oosReport.calibrationMinDays} 日
+                  </div>
+                  <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-indigo-100">
+                    <div
+                      className="h-full rounded-full bg-indigo-600"
+                      style={{ width: `${oosReport.calibrationProgressPct}%` }}
+                    />
+                  </div>
+                  <div className="mt-1 text-[11px] text-indigo-700 font-semibold">
+                    {oosReport.kellyCalibrationMode === "REALIZED_OOS_PNL"
+                      ? "已切换实盘 OOS 净值相关性校准"
+                      : "积累满 20 交易日自动切换实盘净值校准"}
+                  </div>
+                </div>
+              </div>
+
+              {/* 核心池 vs 池外雷达 同台 A/B 对照卡片 */}
+              <section className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+                {[oosReport.abComparison.corePool, oosReport.abComparison.radarExternal].map(
+                  (pool) => (
+                    <div
+                      key={pool.sourceType}
+                      className={cn(
+                        "rounded-2xl border p-4 shadow-2xs",
+                        pool.sourceType === "radar_external"
+                          ? "border-emerald-200 bg-emerald-50/30"
+                          : "border-slate-200 bg-white"
+                      )}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <h3 className="text-sm font-bold text-slate-900">{pool.label}</h3>
+                        <span className="rounded-full bg-slate-900 px-2.5 py-0.5 text-[11px] font-bold text-white tabular-nums">
+                          通过率 {pool.passRatePct}%
+                        </span>
+                      </div>
+                      <div className="mt-3 grid grid-cols-2 gap-2.5 text-xs sm:grid-cols-4 tabular-nums">
+                        <div className="rounded-lg bg-white/80 p-2.5 border border-slate-100">
+                          <div className="text-slate-500">冻结 / 入选</div>
+                          <div className="mt-0.5 font-extrabold text-slate-900">
+                            {pool.frozenCount} / {pool.recommendedCount}
+                          </div>
+                        </div>
+                        <div className="rounded-lg bg-white/80 p-2.5 border border-slate-100">
+                          <div className="text-slate-500">T+1 可成交率</div>
+                          <div className="mt-0.5 font-extrabold text-slate-900">
+                            {pool.tradableRatePct !== null ? `${pool.tradableRatePct}%` : "待T+1"}
+                          </div>
+                        </div>
+                        <div className="rounded-lg bg-white/80 p-2.5 border border-slate-100">
+                          <div className="text-slate-500">T+1 / T+2 净收益</div>
+                          <div className="mt-0.5 font-extrabold text-slate-900">
+                            {pool.avgT1NetReturnPct !== null ? `${pool.avgT1NetReturnPct}%` : "--"} /{" "}
+                            {pool.avgT2NetReturnPct !== null ? `${pool.avgT2NetReturnPct}%` : "--"}
+                          </div>
+                        </div>
+                        <div className="rounded-lg bg-white/80 p-2.5 border border-slate-100">
+                          <div className="text-slate-500">T+5 净收益 / 胜率</div>
+                          <div className="mt-0.5 font-extrabold text-slate-900">
+                            {pool.avgT5NetReturnPct !== null ? `${pool.avgT5NetReturnPct}%` : "--"} /{" "}
+                            {pool.winRateT5Pct !== null ? `${pool.winRateT5Pct}%` : "--"}
+                          </div>
+                        </div>
+                      </div>
+                      <div className="mt-2 text-[11px] text-slate-500 tabular-nums">
+                        平均摩擦成本 {pool.avgFrictionBps !== null ? `${pool.avgFrictionBps} bps` : "--"} ·
+                        5日平均 MAE {pool.avgMae5dPct !== null ? `${pool.avgMae5dPct}%` : "--"} ·
+                        5日平均 MFE {pool.avgMfe5dPct !== null ? `${pool.avgMfe5dPct}%` : "--"}
+                      </div>
+                    </div>
+                  )
+                )}
+              </section>
+
+              {/* 全市场每日宽度与三级熔断日志表 */}
+              <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-sm font-bold text-slate-900">
+                    全市场 5,028 股宽度与体系一三级熔断日志（market_breadth_daily）
+                  </h3>
+                  <span className="text-xs text-slate-500">
+                    {oosReport.circuitBreakerAudit.note}
+                  </span>
+                </div>
+                {oosReport.recentBreadth.length === 0 ? (
+                  <p className="mt-3 text-xs text-slate-500">
+                    暂无已归档宽度日志，点击上方「冻结今日双池信号」或重扫全市场后自动落库。
+                  </p>
+                ) : (
+                  <div className="mt-3 overflow-x-auto">
+                    <table className="w-full min-w-[740px] border-collapse text-left text-xs">
+                      <thead>
+                        <tr className="border-b border-slate-200 bg-slate-50 text-slate-600">
+                          <th className="px-3 py-2">日期</th>
+                          <th className="px-3 py-2 text-right">有效股数</th>
+                          <th className="px-3 py-2 text-right">上涨占比</th>
+                          <th className="px-3 py-2 text-right">中位数涨跌</th>
+                          <th className="px-3 py-2 text-right">涨停 / 跌停</th>
+                          <th className="px-3 py-2 text-right">成交额(亿)</th>
+                          <th className="px-3 py-2">熔断等级</th>
+                          <th className="px-3 py-2">触发依据</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100 tabular-nums">
+                        {oosReport.recentBreadth.map((row) => (
+                          <tr key={row.scan_date}>
+                            <td className="px-3 py-2 font-mono font-bold text-slate-900">
+                              {row.scan_date}
+                            </td>
+                            <td className="px-3 py-2 text-right">{row.total_stocks}</td>
+                            <td className="px-3 py-2 text-right">
+                              {(Number(row.up_ratio) * 100).toFixed(2)}%
+                            </td>
+                            <td
+                              className={cn(
+                                "px-3 py-2 text-right font-bold",
+                                Number(row.median_return) > 0
+                                  ? "text-[var(--up)]"
+                                  : Number(row.median_return) < 0
+                                  ? "text-[var(--down)]"
+                                  : "text-slate-600"
+                              )}
+                            >
+                              {Number(row.median_return) >= 0 ? "+" : ""}
+                              {(Number(row.median_return) * 100).toFixed(2)}%
+                            </td>
+                            <td className="px-3 py-2 text-right">
+                              <span className="text-[var(--up)] font-bold">
+                                {row.limit_up_count}
+                              </span>
+                              {" / "}
+                              <span className="text-[var(--down)] font-bold">
+                                {row.limit_down_count}
+                              </span>
+                            </td>
+                            <td className="px-3 py-2 text-right">
+                              {row.total_turnover_yi !== null
+                                ? Number(row.total_turnover_yi).toFixed(0)
+                                : "--"}
+                            </td>
+                            <td className="px-3 py-2">
+                              <span
+                                className={cn(
+                                  "rounded-full px-2 py-0.5 text-[11px] font-bold",
+                                  row.circuit_breaker_level === 2
+                                    ? "bg-rose-100 text-rose-800"
+                                    : row.circuit_breaker_level === 1
+                                    ? "bg-amber-100 text-amber-800"
+                                    : "bg-emerald-100 text-emerald-800"
+                                )}
+                              >
+                                Level {row.circuit_breaker_level}
+                                {row.circuit_breaker_level === 2
+                                  ? " 空仓熔断"
+                                  : row.circuit_breaker_level === 1
+                                  ? " 减半警戒"
+                                  : " 正常"}
+                              </span>
+                            </td>
+                            <td className="px-3 py-2 text-slate-600 max-w-xs truncate">
+                              {row.breaker_reason ?? "--"}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </section>
+
+              {/* 四大体系实盘追踪汇总 */}
+              <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs">
+                <h3 className="text-sm font-bold text-slate-900">
+                  四大体系样本外实盘追踪明细（按可成交信号净收益核算）
+                </h3>
+                <div className="mt-3 overflow-x-auto">
+                  <table className="w-full min-w-[640px] border-collapse text-left text-xs">
+                    <thead>
+                      <tr className="border-b border-slate-200 bg-slate-50 text-slate-600">
+                        <th className="px-3 py-2">体系</th>
+                        <th className="px-3 py-2 text-right">历史入选</th>
+                        <th className="px-3 py-2 text-right">T+1 已验 / 可成交</th>
+                        <th className="px-3 py-2 text-right">T+1 均净收益</th>
+                        <th className="px-3 py-2 text-right">T+5 均净收益</th>
+                        <th className="px-3 py-2 text-right">实盘胜率</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100 tabular-nums">
+                      {oosReport.enginePerformance.map((ep) => (
+                        <tr key={ep.systemId}>
+                          <td className="px-3 py-2 font-bold text-slate-900">{ep.label}</td>
+                          <td className="px-3 py-2 text-right">{ep.recommendedCount}</td>
+                          <td className="px-3 py-2 text-right">
+                            {ep.evaluatedT1Count} / {ep.tradableCount}
+                          </td>
+                          <td className="px-3 py-2 text-right">
+                            {ep.avgT1NetReturnPct !== null ? `${ep.avgT1NetReturnPct}%` : "待T+1"}
+                          </td>
+                          <td className="px-3 py-2 text-right">
+                            {ep.avgT5NetReturnPct !== null ? `${ep.avgT5NetReturnPct}%` : "待T+5"}
+                          </td>
+                          <td className="px-3 py-2 text-right">
+                            {ep.winRatePct !== null ? `${ep.winRatePct}%` : "--"}
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+
+              <div className="text-xs text-slate-500 space-y-1">
+                {oosReport.dataGaps.map((g, i) => (
                   <p key={i}>{g}</p>
                 ))}
               </div>

@@ -5,7 +5,14 @@ import {
   saveDailyScanSnapshot,
   type ScanSlotId,
 } from "@/lib/research/daily-scan-store";
-import { runFullMarketDiscoveryScan } from "@/lib/research/full-market-scanner";
+import {
+  runFullMarketDiscoveryScan,
+  type FullMarketDiscoveryReport,
+} from "@/lib/research/full-market-scanner";
+import {
+  backfillOosOutcomes,
+  freezeDailySignalSnapshots,
+} from "@/lib/research/oos-tracker";
 import { generateMultiSystemRecommendations } from "@/lib/research/recommendation-engine";
 
 export const runtime = "nodejs";
@@ -21,9 +28,10 @@ function isAuthorizedCron(request: Request): boolean {
 
 /**
  * GET /api/cron/daily-scan?slot=18:00|21:00
- * 交易日每天定时执行两次扫描：
- * - 北京时间 18:00（UTC 10:00，周一至周五）：盘后首次完整扫描
- * - 北京时间 21:00（UTC 13:00，周一至周五）：晚间公告/数据复核扫描
+ * Milestone 3 全链路定时闭环：
+ * 1. 先扫沪深 5,225 股真实宽度 + 巨潮近 7 日法定公告，落库 market_discovery_snapshots & market_breadth_daily；
+ * 2. 用全市场 5,028 股真实宽度接管体系一三级熔断，并将池外雷达标的动态喂入四大打分引擎（核心池 vs 池外雷达同台）；
+ * 3. 保存整日场次归档 daily_scan_snapshots + 冻结股票级信号 daily_signal_snapshots + 异步回填历史 T+1/T+2/T+5 OOS 实盘结果。
  */
 export async function GET(request: Request) {
   if (!isAuthorizedCron(request)) {
@@ -50,7 +58,19 @@ export async function GET(request: Request) {
     rawSlot === "18:00" || rawSlot === "21:00" ? rawSlot : bj.suggestedSlot;
 
   try {
-    const data = await generateMultiSystemRecommendations();
+    // 1. 先执行全市场 5,225 股宽度 + 巨潮公告发现扫描并落库（非阻塞兜底）
+    let fullMarket: FullMarketDiscoveryReport | null = null;
+    try {
+      fullMarket = await runFullMarketDiscoveryScan({ lookbackDays: 7, persist: true });
+    } catch {
+      fullMarket = null;
+    }
+
+    // 2. 使用真实全市场宽度与池外雷达运行四大选股体系
+    const data = await generateMultiSystemRecommendations({
+      fullMarket,
+      includeRadarExternal: true,
+    });
     const saved = await saveDailyScanSnapshot({
       dateStr: bj.dateStr,
       slot,
@@ -58,24 +78,15 @@ export async function GET(request: Request) {
       data,
     });
 
-    // 同步执行全市场 5,225 股宽度 + 巨潮公告发现扫描并落库（非阻塞兜底，单次异常不影响主定时任务）
-    let fullMarketSummary: {
-      totalActiveNonSt: number;
-      stage: string;
-      announcementsCount: number;
-      persistedToCloud: boolean;
-    } | null = null;
-    try {
-      const fm = await runFullMarketDiscoveryScan({ lookbackDays: 7, persist: true });
-      fullMarketSummary = {
-        totalActiveNonSt: fm.breadth.totalActiveNonSt,
-        stage: fm.breadth.stage,
-        announcementsCount: fm.announcementsSummary.totalEventsCaptured,
-        persistedToCloud: Boolean(fm.persistedToCloud),
-      };
-    } catch {
-      // 忽略外部公告源临时波动
-    }
+    // 3. 冻结股票级 T0 信号快照 + 异步回填历史待结算样本外结果
+    const [freezeResult, backfillResult] = await Promise.all([
+      freezeDailySignalSnapshots({
+        scanDate: bj.dateStr,
+        recommendations: data,
+        fullMarket,
+      }).catch(() => null),
+      backfillOosOutcomes({ lookbackDays: 21, maxSnapshots: 400 }).catch(() => null),
+    ]);
 
     return NextResponse.json(
       {
@@ -86,6 +97,7 @@ export async function GET(request: Request) {
         storageBackend: saved.storageBackend ?? getDailyScanStorageBackend(),
         persistedToCloud: Boolean(saved.persistedToCloud),
         universeTotal: data.universeTotal,
+        dualPoolSummary: data.dualPoolSummary ?? null,
         counts: {
           shortTerm: data.groups["short-term"].items.length,
           valueReval: data.groups["value-reval"].items.length,
@@ -93,7 +105,18 @@ export async function GET(request: Request) {
           chiNext20cm: data.groups["chinext-20cm"].items.length,
         },
         resonanceCount: data.crossSystemResonances.length,
-        fullMarketDiscovery: fullMarketSummary,
+        fullMarketDiscovery: fullMarket
+          ? {
+              totalActiveNonSt: fullMarket.breadth.totalActiveNonSt,
+              stage: fullMarket.breadth.stage,
+              circuitBreakerLevel: fullMarket.breadth.circuitBreakerLevel,
+              medianReturnPct: fullMarket.breadth.medianReturnPct,
+              announcementsCount: fullMarket.announcementsSummary.totalEventsCaptured,
+              persistedToCloud: Boolean(fullMarket.persistedToCloud),
+            }
+          : null,
+        oosFreeze: freezeResult,
+        oosBackfill: backfillResult,
       },
       { headers: { "Cache-Control": "no-store" } }
     );

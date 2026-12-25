@@ -6,6 +6,7 @@ import {
   readDailyScanFile,
 } from "@/lib/research/daily-scan-store";
 import { readLatestFullMarketDiscovery } from "@/lib/research/full-market-scanner";
+import { getOosClosedLoopReport } from "@/lib/research/oos-tracker";
 import {
   generatePortfolioAllocation,
   type PortfolioRiskProfile,
@@ -18,7 +19,7 @@ export const maxDuration = 60;
 
 /**
  * GET /api/research/portfolio?capital=100000&profile=balanced
- * 计算四大体系当前入选标的近 60 个交易日真实 4×4 相关性矩阵、波动率、
+ * 计算四大体系当前入选标的近 60 个交易日真实 4×4 相关性矩阵（满 20 日自动切换实盘 OOS 净值校准）、
  * 朴素等权 vs 逆波动率风险平价 vs 相关性修正多策略凯利对比及去重 100 股预算表。
  */
 export async function GET(request: Request) {
@@ -32,7 +33,12 @@ export async function GET(request: Request) {
         ? rawProfile
         : "balanced";
 
-    // 读取最新已归档四大体系扫描结果（无归档时实时生成）
+    const [fullMarket, oosReport] = await Promise.all([
+      readLatestFullMarketDiscovery().catch(() => null),
+      getOosClosedLoopReport(60).catch(() => null),
+    ]);
+
+    // 读取最新已归档四大体系扫描结果（无归档时实时生成并注入全市场宽度与池外雷达）
     const bj = getBeijingNowInfo();
     let recData = null;
     const todayFile = await readDailyScanFile(bj.dateStr);
@@ -49,13 +55,16 @@ export async function GET(request: Request) {
       }
     }
     if (!recData) {
-      recData = await generateMultiSystemRecommendations();
+      recData = await generateMultiSystemRecommendations({
+        fullMarket,
+        includeRadarExternal: true,
+      });
     }
 
-    const fullMarket = await readLatestFullMarketDiscovery();
     const report = await generatePortfolioAllocation({
       recommendations: recData,
       fullMarket,
+      oosReport,
       totalCapitalYuan,
       riskProfile,
     });

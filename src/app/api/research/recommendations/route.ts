@@ -8,6 +8,8 @@ import {
   saveDailyScanSnapshot,
   type ScanSlotId,
 } from "@/lib/research/daily-scan-store";
+import { readLatestFullMarketDiscovery } from "@/lib/research/full-market-scanner";
+import { freezeDailySignalSnapshots } from "@/lib/research/oos-tracker";
 import { generateMultiSystemRecommendations } from "@/lib/research/recommendation-engine";
 
 export const runtime = "nodejs";
@@ -73,15 +75,26 @@ export async function GET(request: Request) {
       }
     }
 
-    // 2. 执行今日实时扫描并落盘
-    const liveData = await generateMultiSystemRecommendations();
-    const slotToSave: ScanSlotId = requestedSlot ?? bj.suggestedSlot;
-    const saved = await saveDailyScanSnapshot({
-      dateStr: bj.dateStr,
-      slot: slotToSave,
-      trigger: "manual",
-      data: liveData,
+    // 2. 执行今日实时扫描（自动注入最新全市场 5,225 股宽度与池外雷达候选）并双写归档 + 信号冻结表
+    const fullMarket = await readLatestFullMarketDiscovery().catch(() => null);
+    const liveData = await generateMultiSystemRecommendations({
+      fullMarket,
+      includeRadarExternal: true,
     });
+    const slotToSave: ScanSlotId = requestedSlot ?? bj.suggestedSlot;
+    const [saved] = await Promise.all([
+      saveDailyScanSnapshot({
+        dateStr: bj.dateStr,
+        slot: slotToSave,
+        trigger: "manual",
+        data: liveData,
+      }),
+      freezeDailySignalSnapshots({
+        scanDate: bj.dateStr,
+        recommendations: liveData,
+        fullMarket,
+      }).catch(() => null),
+    ]);
     const availableDates = await listAvailableScanDates();
 
     return NextResponse.json(

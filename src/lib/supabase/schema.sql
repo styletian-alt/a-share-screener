@@ -310,3 +310,143 @@ drop policy if exists "market_discovery_snapshots_read_authenticated" on public.
 create policy "market_discovery_snapshots_read_authenticated"
   on public.market_discovery_snapshots for select to authenticated
   using (true);
+
+-- ============================================================
+-- Milestone 3：全市场宽度熔断日志 + 股票级 T0 信号冻结（核心池 vs 池外雷达）+ 样本外 T+1/T+2/T+5 实盘回填闭环
+-- 注：原第 7 节 `daily_scan_snapshots` 已承载整日 18:00/21:00 场次归档 JSON，
+--     因此股票级冻结表命名为 `daily_signal_snapshots`，实现 100% 向后兼容。
+-- ============================================================
+
+-- 10. 全市场 5,028 股宽度与体系一熔断日志表（每日 1 行）
+create table if not exists public.market_breadth_daily (
+  scan_date date primary key,
+  total_stocks integer not null,
+  up_count integer not null,
+  down_count integer not null,
+  up_ratio numeric(6, 4) not null,
+  median_return numeric(7, 4) not null,
+  limit_up_count integer not null,
+  limit_down_count integer not null,
+  blown_board_count integer not null default 0,
+  blown_board_rate numeric(6, 4),
+  big_loss_count integer not null default 0,
+  big_loss_rate numeric(6, 4),
+  total_turnover_yi numeric(12, 2),
+  market_stage text,
+  circuit_breaker_level smallint not null check (circuit_breaker_level in (0, 1, 2)),
+  breaker_reason text,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+-- 11. T 日股票级信号冻结快照表（支持 core_pool 与 radar_external 同台 A/B 对照）
+create table if not exists public.daily_signal_snapshots (
+  id bigint generated always as identity primary key,
+  scan_date date not null,
+  symbol text not null,
+  stock_name text not null default '',
+  board text not null default '',
+  source_type text not null check (source_type in ('core_pool', 'radar_external')),
+  radar_tag text,
+  passed_hard_filter boolean not null,
+  filter_reject_reason text,
+  engine_1_score numeric(8, 4),
+  engine_2_score numeric(8, 4),
+  engine_3_score numeric(8, 4),
+  engine_4_score numeric(8, 4),
+  recommended_systems text[] not null default '{}'::text[],
+  t0_close numeric(12, 4) not null,
+  t0_adj_factor numeric(16, 6) not null default 1.000000,
+  t0_turnover_wan numeric(14, 2),
+  circuit_breaker_level smallint not null check (circuit_breaker_level in (0, 1, 2)),
+  created_at timestamptz not null default now(),
+  unique (scan_date, symbol)
+);
+
+-- 12. 样本外实盘追踪回填表（T+1 开盘可成交性 + T+2 合法最早卖出 + T+5 净收益）
+create table if not exists public.daily_oos_outcomes (
+  snapshot_id bigint primary key references public.daily_signal_snapshots (id) on delete restrict,
+  scan_date date not null,
+  symbol text not null,
+  t1_trade_date date,
+  t1_open numeric(12, 4),
+  t1_limit_up_price numeric(12, 4),
+  t1_open_gap_pct numeric(7, 4),
+  t1_auction_amount_wan numeric(14, 2),
+  is_suspended boolean not null default false,
+  is_one_word_limit_up boolean not null default false,
+  tradable_flag boolean,
+  untradable_reason text,
+  t1_close numeric(12, 4),
+  t1_adj_factor numeric(16, 6),
+  t2_trade_date date,
+  t2_open numeric(12, 4),
+  t2_close numeric(12, 4),
+  t2_adj_factor numeric(16, 6),
+  t5_trade_date date,
+  t5_close numeric(12, 4),
+  t5_adj_factor numeric(16, 6),
+  friction_bps numeric(6, 2),
+  t1_net_return numeric(8, 5),
+  t2_net_return numeric(8, 5),
+  t5_net_return numeric(8, 5),
+  mae_5d_pct numeric(8, 5),
+  mfe_5d_pct numeric(8, 5),
+  updated_at timestamptz not null default now()
+);
+
+create index if not exists idx_signal_snapshots_date_source
+  on public.daily_signal_snapshots (scan_date desc, source_type);
+
+create index if not exists idx_signal_snapshots_symbol_date
+  on public.daily_signal_snapshots (symbol, scan_date desc);
+
+create index if not exists idx_oos_outcomes_date_tradable
+  on public.daily_oos_outcomes (scan_date desc, tradable_flag);
+
+create index if not exists idx_oos_outcomes_pending_t5
+  on public.daily_oos_outcomes (scan_date)
+  where t5_net_return is null;
+
+create or replace function public.prevent_signal_mutation_after_oos()
+returns trigger
+language plpgsql
+set search_path = ''
+as $$
+begin
+  if exists (
+    select 1 from public.daily_oos_outcomes o where o.snapshot_id = old.id
+  ) then
+    raise exception 'daily_signal_snapshots row % is locked after OOS outcome tracking began (governance rule #9)', old.id;
+  end if;
+  if tg_op = 'DELETE' then
+    return old;
+  end if;
+  return new;
+end;
+$$;
+
+drop trigger if exists trg_daily_signal_snapshots_lock_after_oos on public.daily_signal_snapshots;
+create trigger trg_daily_signal_snapshots_lock_after_oos
+  before update or delete on public.daily_signal_snapshots
+  for each row
+  execute function public.prevent_signal_mutation_after_oos();
+
+alter table public.market_breadth_daily enable row level security;
+alter table public.daily_signal_snapshots enable row level security;
+alter table public.daily_oos_outcomes enable row level security;
+
+drop policy if exists "market_breadth_daily_read_authenticated" on public.market_breadth_daily;
+create policy "market_breadth_daily_read_authenticated"
+  on public.market_breadth_daily for select to authenticated
+  using (true);
+
+drop policy if exists "daily_signal_snapshots_read_authenticated" on public.daily_signal_snapshots;
+create policy "daily_signal_snapshots_read_authenticated"
+  on public.daily_signal_snapshots for select to authenticated
+  using (true);
+
+drop policy if exists "daily_oos_outcomes_read_authenticated" on public.daily_oos_outcomes;
+create policy "daily_oos_outcomes_read_authenticated"
+  on public.daily_oos_outcomes for select to authenticated
+  using (true);
