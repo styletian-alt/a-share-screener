@@ -1,130 +1,148 @@
-# 晴盘 · A股多体系投研与交易验证平台 V1.0 — 项目交接与续接文档
+# 晴盘 · A股多体系投研与交易验证平台 V2.2 — 项目交接与续接文档
 
-> 更新时间：2026-12-25 23:10（北京时间）  
+> 更新时间：2026-12-26 02:30（北京时间）  
 > 本机项目路径：`C:\Users\Administrator\.gemini\antigravity\scratch\a-share-screener`  
-> GitHub 仓库：`https://github.com/styletian-alt/a-share-screener`  
-> 适用场景：在新对话框中上传或引用本文件，即可无缝接续开发、云端持久化与 Vercel 部署。
+> GitHub 仓库：`https://github.com/styletian-alt/a-share-screener`（分支 `main`）  
+> 线上生产地址：`https://a-share-screener-chi.vercel.app`（Vercel 节点 `hkg1`）  
+> 适用场景：在新对话框直接粘贴文末「开场提示词」或引用本文件，即可零信息丢失继续迭代。
 
 ---
 
-## 一、项目定位与当前核心能力
+## 一、已完成的核心里程碑与线上验证状态
 
-已完成从单表选股看板向 **「四大独立投研体系 + 统一研究与交易验证规范 + 定时扫描与周期复盘」** 平台的全面升级，且全站完成**界面简洁化与大字号清晰排版改造**（红涨绿跌、`tabular-nums` 等宽数字、桌面与手机竖屏 5 Tab 导航）：
+截至当前提交（最新功能提交 `cece3ae`，Vercel 生产部署 `dpl_C8PBCfuMyV4TKE7gg2zadx3bTaon` 状态 **`READY`**），以下全部模块均已上线并通过生产环境实测：
 
-1. **行情看板（`/`）、滑动对比（`/compare`）、自选策略（`/watchlist`）**：
-   - 接入 **同花顺官方免费 API（`fuyao.aicubes.cn`）优先 + 免 Key 公开实时行情交叉补全** 双引擎；
-   - 展示实时价、涨跌幅、振幅、成交额、总市值、换手率、PE(TTM)、PB、PS、PCF、同花顺官方 52 周高低点与近 5 日前复权走势（6h 缓存）；
-   - 点击个股详情抽屉可按需懒加载同花顺官方单股财务指标（**ROE、扣非 ROE、销售毛利率、销售净利率**，支持 `{yyyy}-{1|2|3|4}` 报告期自动倒序匹配与 12h 缓存）。
-2. **四大选股体系实时推荐总控台（`/research`）及四个独立子工作台**：
-   - **体系一｜最强交易机会（`/research/short-term`）**：1–5 日短线，资金活跃、量价承接与 10 模式（A–J）；
-   - **体系二｜未定价价值重估（`/research/value`）**：3–12 月 / 2–5 年，优先中小市值（≤180亿）与 52 周中低位、E0–E5 证据链与 Bear/Base/Bull 三情景估值；
-   - **体系三｜AI+新产业认知差（`/research/ai-industry`）**：3–36 月，第一性原理瓶颈定位，仅推 A/B/C 级真实映射（严禁 F 级纯概念），**确定性 / 高赔率 / 交易价值三套独立 100 分榜严禁混分**；
-   - **体系四｜创业板 20CM 正期望（`/research/chinext-20cm`）**：1–5 日创业板专属，联动 Python 240 日真实未复权样本外回测（OOS / 全窗口切换、6×7 差异权重、CLV 与保留率、09:25–10:00 盘中确认与净 EV）。
-   - **每张推荐卡片核心 7 要素直出**：最新收盘价、预期买入价格区间（含最高不追上限）、预期止盈价（含空间与盈亏比）、预期止损价、所属板块与细分行业、推荐理由（引用真实量价/估值）、目前炒作逻辑、预期风险提示，并支持 **「查同花顺ROE」** 与 **「一键冻结入档案」**；高级手工打分/测算器收进下方折叠区。
-3. **日期选择、每日两次定时扫描与周/月复盘**：
-   - **日期选择与场次切换**：支持选择历史已归档日期及当日 `18:00 首扫` / `21:00 复核` 场次（已归档 `2026-12-25` 含 24 条四大体系推荐）；
-   - **定时任务三件套**：
-     - 交易日（周一至周五）北京时间 **18:00**（`0 10 * * 1-5` UTC）与 **21:00**（`0 13 * * 1-5` UTC）→ `GET /api/cron/daily-scan`
-     - 每周六北京时间 **10:00**（`0 2 * * 6` UTC）→ `GET /api/cron/weekly-review`
-     - 已同步写入 `vercel.json`、`.github/workflows/scheduled-research.yml` 与本机 `scripts/schedule/install-windows-tasks.ps1`。
-   - **周六复盘 & 自然月一键「月复盘」**：点击按钮调用 `POST /api/research/review`，汇总区间内所有扫描日推荐，拉取最新实盘收盘价严格按 **T+1 纪律** 核算胜率、触达止盈/止损次数与扣除 `0.25%` 成本后均净收益，自动给出 **复盘结论**、**下阶段操作与策略建议**、四大体系分项统计与逐条标的追踪明细（未到次日 T+1 严禁虚构收益，显式标注「待 T+1 验证」）。
-4. **三池管理与不可篡改预测档案（`/archive`）**：
-   - 遵循《统一研究与交易验证规范》13 条底线：`[K]/[I]/[C]/[G]` 证据分级、正式/条件观察/潜伏三池、防篡改快照指纹、只追加 T+1 实盘验证、5/20/60/120 日分口径绩效（区分信号成功率、模拟成交率、交易胜率与扣费净 EV）、JSON 导出备份。
-
----
-
-## 二、本机环境与已验证状态
-
-| 项目 | 状态 / 版本 | 备注 |
+| 里程碑 / 模块 | 核心路由 / 文件 | 当前状态 |
 | :--- | :--- | :--- |
-| **Node.js / npm** | `v26.15.1` / `11.21.3` | Windows PowerShell 请统一使用 `npm.cmd` / `npx.cmd` |
-| **Git** | `2.56.1.2` | 仓库位于 `C:\Users\Administrator\.gemini\antigravity\scratch\a-share-screener` |
-| **Python 管道** | `Python 3.12.10` + `scripts/pipeline/.venv` | 已装 `akshare`、`pandas`、`numpy`、`requests`、`python-dotenv`（`.venv` 已被 `.gitignore` 忽略） |
-| **本地 `.env.local`** | **已配置且未入库** | 已填好用户真实 `HITHINK_FINANCE_API_KEY`（`THS_DATA_MODE=auto`、`THS_FETCH_52W_HISTORY=true`）；**切勿提交到 Git** |
-| **静态检查与构建** | **全部 0 报错 0 警告** | `npm.cmd run typecheck`、`npm.cmd run lint`、`npm.cmd run build` 全部通过（19 个路由与 API） |
-| **浏览器实机复检** | **已全链路实测通过** | 已实测 `/`（绿色「同花顺实时」+ 52周/5日走势 + 福耀玻璃 `2026三季报` ROE 15.7% / 毛利率 38.6%）、`/research`（四大体系各 6 只实时推荐 + 5 只跨体系共振 + 单卡查 ROE）、`/research/value`、`/research/ai-industry`、`/research/chinext-20cm`（真实 240 日 OOS 回测）、`/archive` 以及「周六复盘」与「2026-12 自然月复盘」弹窗，全程 0 控制台报错 |
+| **1. 行情看板 / 滑动对比 / 自选策略** | `/`, `/compare`, `/watchlist`, `src/lib/data/ths-adapter.ts` | 同花顺官方 API（`fuyao.aicubes.cn`）优先 + 免 Key 公开行情交叉补全；支持 52 周走势与个股单股 ROE/扣非ROE/净利率按需懒加载 |
+| **2. 四大独立投研体系 V1.1** | `/research`, `/research/short-term`, `/research/value`, `/research/ai-industry`, `/research/chinext-20cm` | 体系一（量化情绪周期+三级熔断+动态评分+三情景预案）、体系二（反价值陷阱凸性）、体系三（AI产业瓶颈+动态认知差）、体系四（创业板20CM实时宽度+去偏正期望+Level 2熔断联动） |
+| **3. 全市场 5,225 股雷达 & 组合凯利** | `/research/discovery`, `/api/research/full-market`, `/api/research/portfolio`, `/api/research/oos-tracker` | 扫描沪深全部 5,225 只 A 股实时宽度 + 巨潮法定公告催化/排雷 + 四大体系 60 日 Pearson 相关性与动态半凯利资金分配 + 核心池 vs 池外雷达 A/B 样本外 T+1/T+2/T+5 追踪闭环 |
+| **4. 全链路 P0-1 ~ P1 风控加固（`0ce8a90`）** | `src/lib/research/risk-guard.ts`, `src/app/api/cron/risk-recheck/route.ts`, `tests/research-risk-regression.test.ts` | ① 30日定向双源法定公告排雷（巨潮限流 + 东财6股批量镜像，**严格 Fail-Closed**，命中 `不减持/承诺不减持/终止减持` 利好豁免不误杀）；② `08:45` 盘前 + `21:30` 晚间双节点复检 + `/api/research/recommendations` 读取时过18:00自动增量复检（已实测拦截 `300122.SZ` 智飞生物存货减值警示函并翻红归零）；③ 深度亏损底线（`peTtm < 0` 或 `deductRoe < 0 && netMargin < 0` 禁入体系一正式池，不因季节性 `pcfTtm < 0` 误杀盈利成长股）；④ `capTag` 全覆盖互斥五分区；⑤ `stockCount >= 3` 板块宽度 + `情绪龙头` 缩量封板豁免；⑥ `buildDynamicPlanPrices` 锚定 52 周压力位激活 `netPayoffRatio < 1.5` 否决门；⑦ 卡片透明展示 `riskCheckedAt` / 风控源状态 / 财报报告期 |
+| **5. 独立模块：3/7/10日新高异构选股与 T+1 净期望审计（`cece3ae`）** | `/research/new-high`, `/api/research/new-high`, `src/lib/research/new-high-engine.ts`, `data/research/a-share-industry-map.json`, `tests/new-high-engine.test.ts` | 完整实现方案二（隔夜强势×波动压缩×特质新高）与方案三（二阶新高：首破唤醒→1~3日缩量洗盘→3日新高穿透10日高点），接入 5,225 股官方 128 细分行业 + IPO 上市日期映射表、前复权 105 日 K 线面板、P0-1 Fail-Closed 实时排雷、四口径（`T+1开盘→T+2收盘` vs `T0收盘→T+1收盘` × 不截断 vs `-6%` 截断）精确双侧 Student-t（`t > 2.85`）检验与逐层条件漏斗诊断 |
+| **6. Supabase 云端持久化与防篡改闭环** | `src/lib/supabase/server.ts`, `src/lib/supabase/schema.sql`, `src/lib/research/oos-tracker.ts` | 6 张核心云端表全量上线（启用 RLS，0 安全告警），支持本地 JSON 优雅降级 |
 
-本地启动命令（Windows PowerShell）：
+---
+
+## 二、云端基础设施与定时任务配置（生产实况）
+
+### 1. Vercel 生产环境
+- **生产域名**：`https://a-share-screener-chi.vercel.app`
+- **Project ID**：`prj_X4UZt4LSTL43cSYhwrDHrNeSFcGr`（Team：`team_iuByk7q0vmlMppT0vF8dk1xw`，Region：`hkg1`）
+- **自动化 Cron（[vercel.json](file:///C:/Users/Administrator/.gemini/antigravity/scratch/a-share-screener/vercel.json)）**：
+  - 交易日北京时间 `08:45`（`45 0 * * 1-5` UTC）→ `/api/cron/risk-recheck?slot=08:45`（盘前公告黑天鹅复检）
+  - 交易日北京时间 `18:00`（`0 10 * * 1-5` UTC）→ `/api/cron/daily-scan?slot=18:00`（盘后首扫 + 全市场宽度 + OOS 回填）
+  - 交易日北京时间 `21:00`（`0 13 * * 1-5` UTC）→ `/api/cron/daily-scan?slot=21:00`（晚间复核）
+  - 交易日北京时间 `21:30`（`30 13 * * 1-5` UTC）→ `/api/cron/risk-recheck?slot=21:30`（晚间公告高峰后复检）
+  - 每周六北京时间 `10:00`（`0 2 * * 6` UTC）→ `/api/cron/weekly-review`（周度复盘）
+
+### 2. Supabase 生产数据库
+- **Project Ref**：`dwfpigaqphvgotzjweqx`
+- **线上已验证 6 张核心表**（全部启用 RLS，0 安全告警）：
+  1. `daily_scan_snapshots`（每日 `18:00 / 21:00 / manual` 四大体系完整归档 JSON）
+  2. `period_reviews`（周六周报 & 自然月复盘报告）
+  3. `market_discovery_snapshots`（全市场 5,225 股宽度与巨潮法定公告雷达快照）
+  4. `market_breadth_daily`（每日 1 行全市场宽度 + Level 0/1/2 熔断日志）
+  5. `daily_signal_snapshots`（股票级 T0 冻结信号：`core_pool` vs `radar_external`，含防篡改触发器 `trg_daily_signal_snapshots_lock_after_oos`）
+  6. `daily_oos_outcomes`（严格 A 股 T+1 可成交性 + T+2 最早合法卖出 + T+5 净收益回填表）
+
+---
+
+## 三、开发与运维必备命令（Windows PowerShell 5.1 规范）
+
+> **重要环境约束**：
+> - 本机为 Windows PowerShell 5.1，**禁止使用 `&&`/`||`**（改用 `;` 并检查 `$LASTEXITCODE`）；
+> - npm/npx 请统一用 **`npm.cmd` / `npx.cmd`**；
+> - 若新 shell 找不到 `git`/`node`，先执行：`$env:Path = "C:\Program Files\Git\cmd;C:\Program Files\nodejs;$env:APPDATA\npm;" + $env:Path;`
+> - 本机访问 GitHub / Vercel HTTPS 需走本地代理 `http://127.0.0.1:7890`，`curl.exe` 访问 HTTPS 需加 `--ssl-no-revoke`；
+> - **绝对禁止提交**：`.env.local`（含同花顺 API Key 与 Supabase 密钥）以及本地运行产生的临时缓存文件（`data/research/daily-scans/`、`data/research/market-discovery/`、`data/research/oos-snapshots/`）。
+
 ```powershell
+# 1. 进入项目并运行全量自动化校验（10/10 单测 + 类型检查 + ESLint + 生产构建）
 Set-Location "C:\Users\Administrator\.gemini\antigravity\scratch\a-share-screener"
-npm.cmd run start -- -p 3000   # 或开发模式：npm.cmd run dev
+npm.cmd run test:risk; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+npm.cmd run test:new-high; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+npm.cmd run typecheck; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+npm.cmd run lint; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+npm.cmd run build
+
+# 2. 更新全市场 5,225 股官方 128 行业与 IPO 上市日期静态映射（建议每季度运行一次）
+node scripts/pipeline/refresh_ashare_industry.mjs
+
+# 3. 推送 GitHub 自动触发 Vercel 生产部署（走本地代理）
+git -c http.proxy=http://127.0.0.1:7890 -c https.proxy=http://127.0.0.1:7890 push origin main
+
+# 4. 本地验证线上接口（Windows curl.exe）
+curl.exe -sS --ssl-no-revoke -x http://127.0.0.1:7890 "https://a-share-screener-chi.vercel.app/api/research/new-high"
 ```
 
 ---
 
-## 三、核心目录与关键文件地图
+## 四、关键技术细节与已知边界（供新对话避坑）
+
+1. **巨潮（CNINFO）WAF 限流防护**：单进程并发过多 POST 会被巨潮返回 `403`。`src/lib/research/risk-guard.ts` 已落地双源切换（巨潮低并发 + 东财官方法定公告接口 6 股批量 GET 镜像），双源皆失败时严格 **Fail-Closed** 拦截（`status: "source_unavailable"`）。
+2. **腾讯前复权日线接口**：`proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get?param=${txCode},day,,,105,qfq` **必须带第 6 个参数 `qfq`**（省略会报 `bad params`），且需同时兼容 `qfqday ?? day`（无除权股返回 `day`）。
+3. **Node 26 原生跑 TypeScript 单测**：通过 `tests/alias-loader.mjs`（`module.registerHooks`）解析 `@/*` 路径别名；执行方式见 `package.json` 中的 `test:risk` 与 `test:new-high`。
+4. **React 19 ESLint 规则**：`react-hooks/set-state-in-effect` 禁止在 `useEffect` 同步体内直接调用 `setState`，务必放在异步 `.then/.catch/.finally` 或用户点击事件中。
+5. **新高模块实证发现（重要）**：
+   - 在 `2026-12-25`（全市场中位数 `-3.19%`，69 家跌停，Level 2 熔断）实跑 `277 股 × 115 日 = 29,084` 条真实观测发现：原版方案二模板中 `atr_3 / atr_10 < 0.75` **未做 `.shift(1)`**，导致突破日阳线拉高当日 TR 反而误杀 `98.0%` 候选（1,326 → 26 → 共振 0 笔）；改用突破前 `shift(1)` 后单股命中增至 `12` 笔（行业≥3共振 `7` 笔）。
+   - 当前在线 Serverless 115 日样本下，方案二/方案三均未满 `N >= 30` 且未过 `t > 2.85` 检验，严禁将其宣称为已验证正期望策略。
+
+---
+
+## 五、核心目录地图
 
 ```text
 a-share-screener/
-├── .env.local                          # 本地真实密钥（已被 .gitignore 忽略）
-├── .env.example                        # 环境变量模板
-├── vercel.json                         # 香港节点 hkg1 + 3 项定时 Cron（18:00/21:00/周六）
-├── .github/workflows/scheduled-research.yml  # GitHub Actions 备用定时触发
-├── HANDOFF.md                          # 本交接文档
+├── HANDOFF.md                                  # 本交接文档
+├── vercel.json                                 # hkg1 区域 + 5 项云端定时 Cron
+├── package.json                                # test:risk / test:new-high / typecheck / lint / build
 ├── data/research/
-│   ├── chinext-20cm-latest.json        # 创业板 20CM 真实 240 日样本外回测与扫描结果
-│   ├── daily-scans/2026-12-25.json     # 每日 18:00/21:00 扫描归档快照
-│   └── reviews/                        # 周六复盘与自然月复盘归档 JSON
-├── scripts/
-│   ├── pipeline/chinext_20cm_engine.py # Python 创业板未复权日K扫描与样本外净EV回测引擎
-│   └── schedule/install-windows-tasks.ps1 # Windows 本地计划任务一键注册脚本
+│   ├── a-share-codes.json                      # 全市场 5,225 沪深 A 股基础代码表
+│   ├── a-share-industry-map.json               # 全市场 5,225 股官方 128 细分行业 + IPO 上市日期（已提交）
+│   └── chinext-20cm-latest.json                # 创业板 20CM 240 日回测基线
+├── scripts/pipeline/
+│   ├── refresh_ashare_industry.mjs             # 刷新 5,225 股官方行业与 IPO 日期脚本
+│   └── chinext_20cm_engine.py                  # Python 创业板未复权回测管道
+├── tests/
+│   ├── alias-loader.mjs                        # Node 26 TS @/* 路径加载器
+│   ├── research-risk-regression.test.ts        # 6/6 P0-1~P1 风控回归测试（含智飞生物必败反例）
+│   └── new-high-engine.test.ts                 # 4/4 3/7/10日新高与 T+1 Student-t 审计测试
 └── src/
     ├── app/
-    │   ├── page.tsx / compare / watchlist
-    │   ├── research/                   # /research + short-term / value / ai-industry / chinext-20cm
-    │   ├── archive/page.tsx            # 三池与不可篡改预测档案页
+    │   ├── research/                           # /research, /short-term, /value, /ai-industry, /chinext-20cm, /discovery, /new-high
+    │   ├── archive/ / compare/ / watchlist/
     │   └── api/
-    │       ├── stocks/route.ts & test/route.ts & [code]/financials/route.ts
-    │       ├── research/recommendations/route.ts   # 四大体系按日/实时推荐（自动落盘）
-    │       ├── research/review/route.ts            # 周六复盘 & 自然月复盘计算接口
-    │       ├── research/chinext-20cm/route.ts      # 读取 Python 240 日 OOS 回测结果
-    │       ├── research/archive/route.ts           # 预测档案指纹与云同步状态
-    │       └── cron/daily-scan/route.ts & weekly-review/route.ts
-    ├── components/
-    │   ├── AppShell.tsx / StockTable.tsx / StockDetailSheet.tsx / DataSettingsSheet.tsx
-    │   └── research/
-    │       ├── ResearchCommon.tsx / ResearchHubView.tsx / RecommendationPanel.tsx
-    │       ├── ReviewReportPanel.tsx / ArchiveView.tsx
-    │       └── ShortTermSystemView.tsx / ValueRevalSystemView.tsx / AiIndustrySystemView.tsx / ChiNext20cmSystemView.tsx
+    │       ├── cron/                           # daily-scan, risk-recheck, weekly-review
+    │       └── research/                       # recommendations, review, full-market, portfolio, oos-tracker, new-high, chinext-20cm, archive
+    ├── components/research/                    # ResearchHubView, RecommendationPanel, FullMarketPortfolioView, NewHighSystemView 等
     └── lib/
-        ├── data/ths-adapter.ts         # 同花顺官方优先 + 免Key公开行情交叉补全双引擎
-        ├── research/
-        │   ├── types.ts / catalog.ts / scorers.ts / archive-store.ts
-        │   ├── universe.ts             # 72 只跨行业真实 A 股研究池
-        │   ├── recommendation-engine.ts# 四大体系统一实时推荐与价位测算引擎
-        │   ├── daily-scan-store.ts     # 每日 18:00/21:00 快照归档读写
-        │   └── review-engine.ts        # 周六与自然月 T+1 实盘复盘与建议生成引擎
-        └── supabase/schema.sql         # 完整 Postgres 表结构 + RLS + 防篡改触发器
+        ├── data/                               # ths-adapter, ths-config, screener, types
+        ├── supabase/                           # server.ts, schema.sql
+        └── research/                           # recommendation-engine, risk-guard, full-market-scanner, new-high-engine, oos-tracker, portfolio-engine, daily-scan-store, review-engine
 ```
 
 ---
 
-## 四、下阶段待继续的核心任务
+## 六、后续可选迭代方向
 
-1. **云端持久化改造（Vercel 部署前最重要一步）**：
-   - **关键提醒**：Vercel Serverless 的本地磁盘（`data/research/daily-scans/` 与 `reviews/`）在函数重启后会清空，无法跨天保留每日 18:00 / 21:00 定时扫描结果供周六/月复盘使用。
-   - **方案**：开通免费 **Supabase**，执行 [schema.sql](file:///C:/Users/Administrator/.gemini/antigravity/scratch/a-share-screener/src/lib/supabase/schema.sql)（并补加一张 `daily_scan_snapshots` 和 `period_reviews` 表），让 `daily-scan-store.ts` 与 `review-engine.ts` 在配置了 Supabase 时自动读写云端 Postgres、本地未配置时仍优雅回退本机 JSON 文件。
-2. **推送 GitHub 并部署到 Vercel**：
-   - 将最新本地提交推送到 `https://github.com/styletian-alt/a-share-screener`；
-   - 在 Vercel 环境变量配置 `THS_DATA_MODE=auto`、`HITHINK_FINANCE_API_KEY`、`THS_FETCH_52W_HISTORY=true`、`CRON_SECRET` 及 Supabase 凭证，使每天 18:00 / 21:00 定时扫描与周六自动复盘真正在云端无人值守运行。
-3. **（可选深化）扩大全市场扫描与本地定时**：
-   - 若也在本机跑，可执行 `scripts/schedule/install-windows-tasks.ps1` 注册 Windows 本地定时任务；
-   - 可运行 `scripts/pipeline/chinext_20cm_engine.py --mode run --limit 200`（已修复 AKShare 新浪接口名 `stock_zh_a_spot_sina`）扩大创业板样本外回测覆盖面。
+1. **新高模块参数化与升级**：将方案二正式切换/开放开关支持突破前 `atr_3.shift(1) / atr_10.shift(1) < 0.75` 与可调阈值面板，或接入 3–5 年全市场离线日线库完成 `N >= 30` 样本外定型回测。
+2. **新高模块接入 Supabase OOS 样本外闭环**：将每日 `/research/new-high` 扫描信号同步冻结进 `daily_signal_snapshots` 并由现有 `oos-tracker.ts` 自动回填 T+1/T+2/T+5 实盘收益。
+3. **20 日实盘样本满后凯利自动校准验证**：待 `daily_oos_outcomes` 累计满 20 个交易日后，观察 `/research/discovery` 组合凯利权重自动切换为「实盘驱动校准」。
 
 ---
 
-## 五、新对话框直接复制的开场白
+## 七、新对话框直接复制的开场提示词
 
 ```text
-请先阅读交接文档：
+请先阅读最新交接文档：
 C:\Users\Administrator\.gemini\antigravity\scratch\a-share-screener\HANDOFF.md
 
-项目路径在：C:\Users\Administrator\.gemini\antigravity\scratch\a-share-screener
-注意：Windows PowerShell 下请用 npm.cmd / npx.cmd 执行 npm 命令；本地 .env.local 已填好同花顺免费 API Key，切勿提交到 Git。
+项目路径：C:\Users\Administrator\.gemini\antigravity\scratch\a-share-screener
+线上地址：https://a-share-screener-chi.vercel.app
+注意：Windows PowerShell 5.1 下请用 npm.cmd / npx.cmd，禁止使用 &&；git push 走本地代理 http://127.0.0.1:7890；本地 .env.local 与临时缓存文件严禁提交到 Git。
 
-目前「晴盘 V1.0」四大投研体系实时推荐、同花顺官方 API（含 52 周走势与单股 ROE 懒加载）、日期选择（18:00/21:00 场次）、周六复盘与自然月一键复盘均已跑通并通过构建与浏览器验证。
+目前平台已上线至 V2.2（四大投研 V1.1、全市场 5,225 股雷达与凯利组合、Supabase 6 表样本外闭环、P0-1~P1 Fail-Closed 双源公告风控、独立模块 /research/new-high 3/7/10日新高与 T+1 净期望审计均已通过 10/10 自动化测试并在 Vercel 生产环境运行）。
 
-请帮我继续完成下一步：
-1. 将每日扫描快照（daily-scans）与周期复盘报告（reviews）接入 Supabase 云端持久化（兼容本地 JSON 降级），确保部署到 Vercel 后 18:00/21:00 定时扫描与周六/月复盘数据不丢失；
-2. 协助我将全部代码推送到 GitHub 并部署到 Vercel 生产环境。
+我接下来想继续做的是：
+【在这里填写你的下一个需求】
 ```
