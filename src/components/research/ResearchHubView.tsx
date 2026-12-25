@@ -14,6 +14,7 @@ import {
   RefreshCw,
   ShieldCheck,
   Sparkles,
+  TrendingUp,
 } from "lucide-react";
 import { GOVERNANCE_RULES, SYSTEM_META } from "@/lib/research/catalog";
 import { useResearchArchive } from "@/lib/research/archive-store";
@@ -109,6 +110,14 @@ export function ResearchHubView() {
           >
             <Radar className="h-4 w-4" />
             全市场5200股雷达 & 组合凯利
+          </Link>
+
+          <Link
+            href="/research/new-high"
+            className="inline-flex items-center gap-1.5 rounded-xl bg-violet-700 px-3.5 py-2.5 text-sm font-semibold text-white shadow-xs transition hover:bg-violet-800"
+          >
+            <TrendingUp className="h-4 w-4" />
+            3/7/10日新高异构审计
           </Link>
 
           <button
