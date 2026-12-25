@@ -9,13 +9,32 @@ import {
   Columns2,
   Compass,
   Lock,
+  Radar,
   RefreshCw,
   Settings2,
+  TrendingUp,
 } from "lucide-react";
 import { useAppState } from "./AppStateProvider";
 import { StockDetailSheet } from "./StockDetailSheet";
 import { DataSettingsSheet } from "./DataSettingsSheet";
 import { cn } from "@/lib/utils";
+
+const TOP_QUICK_LINKS = [
+  {
+    href: "/research/discovery",
+    label: "全市场5200股雷达 & 组合凯利",
+    icon: Radar,
+    toneClass: "bg-emerald-700 hover:bg-emerald-800",
+    activeRingClass: "ring-2 ring-emerald-400/80 ring-offset-1 ring-offset-slate-50",
+  },
+  {
+    href: "/research/new-high",
+    label: "3/7/10日新高异构审计",
+    icon: TrendingUp,
+    toneClass: "bg-violet-700 hover:bg-violet-800",
+    activeRingClass: "ring-2 ring-violet-400/80 ring-offset-1 ring-offset-slate-50",
+  },
+] as const;
 
 const NAV_ITEMS = [
   { href: "/", label: "行情看板", shortLabel: "看板", icon: BarChart3 },
@@ -37,6 +56,14 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   } = useAppState();
 
   const isLive = meta.source === "ths" || meta.source === "public_live";
+  const isTopQuickRoute = TOP_QUICK_LINKS.some(
+    (item) => pathname === item.href || pathname.startsWith(`${item.href}/`)
+  );
+  const isNavItemActive = (href: string) => {
+    if (href === "/") return pathname === "/";
+    if (href === "/research" && isTopQuickRoute) return false;
+    return pathname === href || pathname.startsWith(`${href}/`);
+  };
 
   const statusTone =
     meta.source === "ths"
@@ -58,9 +85,39 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   return (
     <div className="min-h-dvh flex flex-col bg-[var(--bg-canvas)]">
-      {/* 顶部吸顶栏（手机紧凑单手可达，桌面端集成导航） */}
+      {/* 顶部吸顶栏（上方独立快捷入口顶栏 + 下方主导航栏） */}
       <header className="sticky top-0 z-30 border-b border-[var(--border-subtle)] bg-white/95 backdrop-blur-md">
-        <div className="mx-auto flex h-15 max-w-7xl items-center justify-between gap-3 px-4 md:h-16 md:px-6">
+        {/* 顶部独立快捷入口栏（位于主导航栏正上方） */}
+        <div className="border-b border-slate-200/80 bg-slate-50/95">
+          <nav
+            aria-label="特色投研快捷入口"
+            className="mx-auto flex max-w-7xl flex-nowrap items-center justify-start gap-1.5 overflow-x-auto no-scrollbar px-2.5 py-1.5 sm:justify-center sm:gap-2 sm:px-6"
+          >
+            {TOP_QUICK_LINKS.map((item) => {
+              const Icon = item.icon;
+              const active =
+                pathname === item.href || pathname.startsWith(`${item.href}/`);
+              return (
+                <Link
+                  key={item.href}
+                  href={item.href}
+                  aria-current={active ? "page" : undefined}
+                  className={cn(
+                    "inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1.5 text-[11px] font-semibold leading-none text-white shadow-xs transition active:scale-[0.98] sm:gap-1.5 sm:px-3 sm:text-[13px]",
+                    item.toneClass,
+                    active ? item.activeRingClass : ""
+                  )}
+                >
+                  <Icon className="h-3 w-3 shrink-0 sm:h-3.5 sm:w-3.5" />
+                  <span>{item.label}</span>
+                </Link>
+              );
+            })}
+          </nav>
+        </div>
+
+        {/* 主导航栏 */}
+        <div className="mx-auto flex h-14 max-w-7xl items-center justify-between gap-3 px-4 md:h-16 md:px-6">
           <div className="flex items-center gap-3 min-w-0">
             <Link href="/" className="flex items-center gap-2 shrink-0">
               <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-[var(--brand)] text-white shadow-xs">
@@ -98,10 +155,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           <nav className="hidden md:flex items-center gap-1.5">
             {NAV_ITEMS.map((item) => {
               const Icon = item.icon;
-              const active =
-                item.href === "/"
-                  ? pathname === "/"
-                  : pathname === item.href || pathname.startsWith(`${item.href}/`);
+              const active = isNavItemActive(item.href);
               return (
                 <Link
                   key={item.href}
@@ -168,10 +222,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         <div className="grid grid-cols-5">
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
-            const active =
-              item.href === "/"
-                ? pathname === "/"
-                : pathname === item.href || pathname.startsWith(`${item.href}/`);
+            const active = isNavItemActive(item.href);
             return (
               <Link
                 key={item.href}
@@ -200,7 +251,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       {toastMessage ? (
         <div
           role="status"
-          className="fixed left-1/2 top-16 z-50 -translate-x-1/2 whitespace-nowrap rounded-full bg-slate-900/92 px-4 py-2 text-xs font-medium text-white shadow-lg"
+          className="fixed left-1/2 top-28 z-50 -translate-x-1/2 whitespace-nowrap rounded-full bg-slate-900/92 px-4 py-2 text-xs font-medium text-white shadow-lg"
         >
           {toastMessage}
         </div>
