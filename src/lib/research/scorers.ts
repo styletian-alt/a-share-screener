@@ -1,4 +1,9 @@
-import { CHINEXT_DIMENSION_LABELS, CHINEXT_PATTERNS } from "./catalog";
+import {
+  CHINEXT_DIMENSION_LABELS,
+  CHINEXT_PATTERNS,
+  SHORT_TERM_DIMENSION_SPECS,
+  SHORT_TERM_DYNAMIC_WEIGHTS,
+} from "./catalog";
 import type {
   AiCertaintyScoreInput,
   AiHighOddsScoreInput,
@@ -9,6 +14,9 @@ import type {
   ChiNextPatternId,
   ChiNextVolumePriceFactors,
   ChiNextVolumePriceInput,
+  CircuitBreakerInput,
+  CircuitBreakerResult,
+  CircuitBreakerRuleHit,
   EvidenceStage,
   MappingTier,
   PredictionSnapshot,
@@ -21,7 +29,10 @@ import type {
   ScoreEvaluationResult,
   SeparatedPerformanceMetrics,
   ShortTermEliminationFlags,
+  ShortTermPositionRiskFlags,
   ShortTermScoreInput,
+  ShortTermV11EvaluationResult,
+  ShortTermWeightRegime,
   ValueEliminationFlags,
   ValueScoreInput,
   VerificationEntry,
@@ -48,52 +59,186 @@ function round2(n: number): number {
 }
 
 // ============================================================================
-// 体系一：最强交易机会 100 分评分与 7 项硬淘汰
+// 体系一 V1.1：空仓熔断红线判定 + 三层筛选架构（一票否决门 × 动态评分 × 独立仓位系数）
 // ============================================================================
 
+export function evaluateShortTermCircuitBreaker(
+  input: CircuitBreakerInput
+): CircuitBreakerResult {
+  const triggeredRules: CircuitBreakerRuleHit[] = [];
+
+  // 熔断A（亏钱效应失控）：昨日涨停股今日大面率 > 25%，或非ST跌停家数 ≥ 15 家且呈扩散态势
+  const hitBigLoss =
+    input.prevLimitUpBigLossRatePct !== null && input.prevLimitUpBigLossRatePct > 25;
+  const hitLimitDownSpread =
+    input.limitDownCount !== null && input.limitDownCount >= 15 && input.limitDownSpreading;
+  if (hitBigLoss || hitLimitDownSpread) {
+    const reasons: string[] = [];
+    if (hitBigLoss) {
+      reasons.push(`昨日涨停今日大面率 ${input.prevLimitUpBigLossRatePct}% > 25%`);
+    }
+    if (hitLimitDownSpread) {
+      reasons.push(`非ST跌停 ${input.limitDownCount} 家且呈扩散态势`);
+    }
+    triggeredRules.push({
+      code: "A",
+      name: "熔断A（亏钱效应失控）",
+      detail: reasons.join("；"),
+    });
+  }
+
+  // 熔断B（接力生态断裂）：连板股整体晋级率 < 20% 且前一日最高空间板出现跌停/核按钮
+  if (
+    input.streakPromotionRatePct !== null &&
+    input.streakPromotionRatePct < 20 &&
+    input.highestBoardNuclear
+  ) {
+    triggeredRules.push({
+      code: "B",
+      name: "熔断B（接力生态断裂）",
+      detail: `连板整体晋级率 ${input.streakPromotionRatePct}% < 20%，且前日最高空间板遭遇跌停/核按钮`,
+    });
+  }
+
+  // 熔断C（流动性骤缩）：全市场成交额单日缩量超 20% 且处于近 20 日地量区间，同时炸板率 > 40%
+  if (
+    input.turnoverDropPct !== null &&
+    input.turnoverDropPct > 20 &&
+    input.is20dLowTurnover &&
+    input.blownBoardRatePct !== null &&
+    input.blownBoardRatePct > 40
+  ) {
+    triggeredRules.push({
+      code: "C",
+      name: "熔断C（流动性骤缩）",
+      detail: `成交额单日缩量 ${input.turnoverDropPct}%（近20日地量）且炸板率 ${input.blownBoardRatePct}% > 40%`,
+    });
+  }
+
+  const triggered = triggeredRules.length > 0;
+  return {
+    triggered,
+    triggeredRules,
+    statusLabel: triggered
+      ? `已触发空仓熔断（${triggeredRules.map((r) => `熔断${r.code}`).join(" + ")}）· 强制 0% 防守`
+      : "未触发熔断红线 · 允许按情绪周期仓位上限执行",
+    forcedMaxPositionPct: triggered ? 0 : null,
+  };
+}
+
+/**
+ * 体系一 V1.1 三层筛选引擎：
+ * - 第一层：6 项一票否决门 + 空仓熔断门（触碰任意一条直接归零淘汰）
+ * - 第二层：6 维度 100 分核心质量评分（按情绪周期动态切换「主升期」vs「分歧/修复期」权重）
+ * - 第三层：反向证据与尾部风险仓位系数（独立调节 ×0.5 / 归零，严禁混入 100 分总分）
+ */
 export function evaluateShortTermScore(
   input: ShortTermScoreInput,
   flags: ShortTermEliminationFlags,
-  threshold = 75
-): ScoreEvaluationResult {
-  const specs: Array<{ key: keyof ShortTermScoreInput; label: string; max: number }> = [
-    { key: "themeContinuity", label: "题材持续性与催化", max: 20 },
-    { key: "leaderAdvantage", label: "龙头地位与竞争优势", max: 20 },
-    { key: "volumePriceSupport", label: "量价结构与分歧承接", max: 15 },
-    { key: "positionAndGap", label: "股价位置与预期差", max: 15 },
-    { key: "sentimentFit", label: "情绪周期适配度", max: 10 },
-    { key: "netPayoffLiquidity", label: "可执行净盈亏比与流动性", max: 15 },
-    { key: "counterEvidenceRisk", label: "反向证据与尾部风险", max: 5 },
-  ];
+  options?: {
+    weightRegime?: ShortTermWeightRegime;
+    riskFlags?: ShortTermPositionRiskFlags;
+    circuitBreakerTriggered?: boolean;
+    threshold?: number;
+  }
+): ShortTermV11EvaluationResult {
+  const weightRegime: ShortTermWeightRegime = options?.weightRegime ?? "uptrend";
+  const threshold = options?.threshold ?? 75;
+  const circuitBreakerTriggered = Boolean(options?.circuitBreakerTriggered);
+  const regimeDef = SHORT_TERM_DYNAMIC_WEIGHTS[weightRegime];
 
-  const breakdown: ScoreBreakdownItem[] = specs.map((s) => ({
-    key: s.key,
-    label: s.label,
-    score: clamp(input[s.key], 0, s.max),
-    maxScore: s.max,
-  }));
-
-  const valid = breakdown.filter((b) => b.score !== null);
-  const factorCoverage = valid.length / breakdown.length;
-  const totalScore =
-    valid.length > 0 ? round2(valid.reduce((acc, b) => acc + (b.score ?? 0), 0)) : null;
-
+  // 第一层：一票否决淘汰门
   const eliminationReasons: string[] = [];
-  if (flags.missingRealDataOrAnnouncement) eliminationReasons.push("缺少真实行情或关键公告证据");
-  if (flags.themeEbbingNoIndependence) eliminationReasons.push("题材明显退潮且个股失去独立性");
-  if (flags.highCrowdedMalignantDivergence) eliminationReasons.push("高位严重拥挤并出现恶性分歧");
-  if (flags.unreasonablePayoffRatio) eliminationReasons.push("无法形成合理的交易盈亏比");
-  if (flags.majorRiskOrDelistingOrIlliquid) eliminationReasons.push("存在重大利空、退市或流动性风险");
-  if (flags.unfillableOneWordLimitUp) eliminationReasons.push("一字涨停等无法合理成交的情形");
-  if (flags.thesisFalsifiedByNewEvidence) eliminationReasons.push("研究逻辑已被新证据推翻");
+  if (flags.missingDataOrFalsified) {
+    eliminationReasons.push("缺少真实行情/公告证据，或原始逻辑已被新证据证伪");
+  }
+  if (flags.complianceOrFundamentalMine) {
+    eliminationReasons.push("ST/*ST、退市风险、重要股东大额减持或监管问询/立案");
+  }
+  if (flags.regulatoryAnomalySuppression) {
+    eliminationReasons.push("已触发或次日大概率触发交易所严重异常波动红线");
+  }
+  if (flags.unfillableOrIlliquid) {
+    eliminationReasons.push("一字涨停无法合理买入、日均成交额过低或预期无量封死");
+  }
+  if (flags.ebbingThemeOrCircuitBreaker || circuitBreakerTriggered) {
+    eliminationReasons.push(
+      circuitBreakerTriggered
+        ? "市场已触发空仓熔断红线，强制停止一切开仓推荐"
+        : "所属题材明确处于退潮期且个股失去独立性"
+    );
+  }
+  if (flags.negativeEvPayoff) {
+    eliminationReasons.push("合理买入上限至强压力位净盈亏比 < 1.5（负期望结构）");
+  }
 
   const passedHardGates = eliminationReasons.length === 0;
-  const passedThreshold = totalScore !== null && totalScore >= threshold && factorCoverage >= 0.7;
+
+  // 第二层：100 分动态权重评分（每维度 0–100 原始分按体制权重折算）
+  let availableWeight = 0;
+  let weightedSum = 0;
+  const breakdown: ScoreBreakdownItem[] = SHORT_TERM_DIMENSION_SPECS.map((spec) => {
+    const weight = regimeDef.weights[spec.key];
+    const raw = clamp(input[spec.key], 0, 100);
+    const contrib = raw !== null ? round2((raw * weight) / 100) : null;
+    if (raw !== null) {
+      availableWeight += weight;
+      weightedSum += (raw * weight) / 100;
+    }
+    return {
+      key: spec.key,
+      label: spec.label,
+      score: contrib,
+      maxScore: weight,
+      weightPct: weight,
+    };
+  });
+
+  const factorCoverage = availableWeight / 100;
+  const rawTotalScore =
+    availableWeight > 0 ? round2((weightedSum / availableWeight) * 100) : null;
+  // 触发一票否决门直接归零淘汰
+  const totalScore = passedHardGates ? rawTotalScore : 0;
+
+  // 第三层：独立反向证据与尾部风险仓位系数（绝不混入 100 分总分）
+  let positionRiskFactor = 1.0;
+  const positionRiskNotes: string[] = [];
+  const rf = options?.riskFlags;
+
+  if (!passedHardGates) {
+    positionRiskFactor = 0;
+    positionRiskNotes.push("触碰一票否决门或空仓熔断红线，单票仓位归零");
+  } else if (rf) {
+    if (rf.crowdedHotSeatOrQuant) {
+      if (rf.abandonDueToCrowding) {
+        positionRiskFactor = 0;
+        positionRiskNotes.push("龙虎榜一日游/量化砸盘或热度榜第一一致加速 → 直接放弃（×0）");
+      } else {
+        positionRiskFactor = round2(positionRiskFactor * 0.5);
+        positionRiskNotes.push("龙虎榜一日游/量化砸盘席位占比高或一致加速 → 仓位系数 ×0.5");
+      }
+    }
+    if (rf.styleHeadwindDrain && positionRiskFactor > 0) {
+      positionRiskFactor = round2(positionRiskFactor * 0.5);
+      positionRiskNotes.push("跨市场风格逆风（微盘/小盘情绪股遭权重抽血）→ 仓位系数 ×0.5");
+    }
+    if (rf.heavyOverheadTrappedZone && positionRiskFactor > 0) {
+      positionRiskFactor = round2(positionRiskFactor * 0.5);
+      positionRiskNotes.push("上方历史巨量套牢区（距前高压力 < 8% 且无显著增量）→ 仓位系数 ×0.5");
+    }
+  }
+
+  const passedThreshold =
+    passedHardGates &&
+    positionRiskFactor > 0 &&
+    totalScore !== null &&
+    totalScore >= threshold &&
+    factorCoverage >= 0.7;
 
   let suggestedPool: ResearchPool = "eliminated";
-  if (passedHardGates) {
+  if (passedHardGates && positionRiskFactor > 0) {
     if (passedThreshold) suggestedPool = "formal";
-    else if (totalScore !== null && totalScore >= 60) suggestedPool = "conditional";
+    else if (totalScore !== null && totalScore >= 62) suggestedPool = "conditional";
     else suggestedPool = "lurking";
   }
 
@@ -106,7 +251,12 @@ export function evaluateShortTermScore(
     eliminationReasons,
     suggestedPool,
     breakdown,
-    calibrationNotice: CALIBRATION_NOTICE,
+    calibrationNotice: `${CALIBRATION_NOTICE}（V1.1 动态权重：${regimeDef.label}；风险仓位系数独立调节不混入总分）`,
+    weightRegime,
+    weightRegimeLabel: regimeDef.label,
+    positionRiskFactor,
+    positionRiskNotes,
+    circuitBreakerTriggered,
   };
 }
 

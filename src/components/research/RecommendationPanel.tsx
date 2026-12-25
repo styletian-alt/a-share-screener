@@ -10,9 +10,11 @@ import {
   Loader2,
   Lock,
   RefreshCw,
+  ShieldAlert,
   Sparkles,
   TrendingUp,
 } from "lucide-react";
+import { SHORT_TERM_MODES } from "@/lib/research/catalog";
 import type {
   DailyScanDateSummary,
   PersistenceBackend,
@@ -21,6 +23,7 @@ import type {
 import type {
   LiveRecommendationItem,
   MultiSystemRecommendationsResponse,
+  ShortTermMarketContext,
 } from "@/lib/research/recommendation-engine";
 import { useResearchArchive } from "@/lib/research/archive-store";
 import type { SystemId } from "@/lib/research/types";
@@ -307,7 +310,14 @@ export function RecommendationCard({
             <PoolBadge pool={item.pool} />
           </div>
           <div className="mt-1.5 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-500">
-            <span className="font-medium text-slate-700">命中逻辑：{item.matchedModel}</span>
+            <span className="font-medium text-slate-700">
+              {item.strategyTag ? `策略标签：${item.strategyTag}` : `命中逻辑：${item.matchedModel}`}
+            </span>
+            {item.themeRole ? (
+              <span className="rounded bg-indigo-50 px-2 py-0.5 font-semibold text-indigo-700">
+                角色：{item.themeRole}
+              </span>
+            ) : null}
             <span>持有周期：{item.holdHorizon}</span>
             {item.marketCapBillion !== null ? (
               <span>总市值 {item.marketCapBillion.toFixed(0)}亿</span>
@@ -317,7 +327,7 @@ export function RecommendationCard({
           </div>
         </div>
 
-        {/* 右侧评分：体系三严格展示三套独立分 */}
+        {/* 右侧评分：体系三严格展示三套独立分；体系一 V1.1 独立展示 100 分与风险仓位系数 */}
         <div className="shrink-0 text-right">
           {item.independentScores ? (
             <div className="flex items-center gap-1.5 text-xs">
@@ -332,10 +342,40 @@ export function RecommendationCard({
               </span>
             </div>
           ) : (
-            <div className="rounded-xl bg-blue-50/80 px-3 py-1.5 text-center">
-              <div className="text-[11px] font-medium text-blue-700">综合研究分</div>
-              <div className="text-lg font-extrabold text-blue-800 tabular-nums leading-tight">
-                {item.score}
+            <div className="flex items-center gap-2">
+              {typeof item.positionRiskFactor === "number" ? (
+                <div
+                  className={cn(
+                    "rounded-xl border px-2.5 py-1.5 text-center",
+                    item.positionRiskFactor >= 1
+                      ? "border-emerald-200 bg-emerald-50/70"
+                      : item.positionRiskFactor >= 0.5
+                      ? "border-amber-200 bg-amber-50/80"
+                      : "border-rose-200 bg-rose-50"
+                  )}
+                >
+                  <div className="text-[11px] font-medium text-slate-600">风险仓位系数</div>
+                  <div
+                    className={cn(
+                      "text-base font-extrabold tabular-nums leading-tight",
+                      item.positionRiskFactor >= 1
+                        ? "text-emerald-700"
+                        : item.positionRiskFactor >= 0.5
+                        ? "text-amber-800"
+                        : "text-rose-700"
+                    )}
+                  >
+                    ×{item.positionRiskFactor}
+                  </div>
+                </div>
+              ) : null}
+              <div className="rounded-xl bg-blue-50/80 px-3 py-1.5 text-center">
+                <div className="text-[11px] font-medium text-blue-700">
+                  {item.weightRegimeLabel ? "动态核心分" : "综合研究分"}
+                </div>
+                <div className="text-lg font-extrabold text-blue-800 tabular-nums leading-tight">
+                  {item.score}
+                </div>
               </div>
             </div>
           )}
@@ -430,6 +470,40 @@ export function RecommendationCard({
           </span>
           <span className="text-amber-950">{item.riskWarning}</span>
         </div>
+
+        {/* 体系一 V1.1：次日 09:15–10:00 竞价与盘中三情景预案（If-Then） */}
+        {item.intradayScenarios ? (
+          <div className="rounded-xl border border-slate-200 bg-slate-50/60 p-3.5 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-bold text-slate-900">
+              <span>次日 09:15–10:00 竞价与盘中三情景预案（If-Then）</span>
+              {item.positionRiskNotes && item.positionRiskNotes.length > 0 ? (
+                <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-semibold text-amber-900">
+                  仓位系数降权：{item.positionRiskNotes[0]}
+                </span>
+              ) : null}
+            </div>
+            <div className="grid grid-cols-1 gap-2 lg:grid-cols-3 text-xs leading-relaxed">
+              <div className="rounded-lg border border-rose-200/80 bg-white p-2.5">
+                <div className="font-bold text-rose-700">① 超预期</div>
+                <p className="mt-1 text-slate-700">{item.intradayScenarios.beatExpectation}</p>
+              </div>
+              <div className="rounded-lg border border-blue-200/80 bg-white p-2.5">
+                <div className="font-bold text-blue-700">② 符合预期</div>
+                <p className="mt-1 text-slate-700">{item.intradayScenarios.meetExpectation}</p>
+              </div>
+              <div className="rounded-lg border border-emerald-200/80 bg-white p-2.5">
+                <div className="font-bold text-emerald-800">③ 不及预期（严禁抄底）</div>
+                <p className="mt-1 text-slate-700">{item.intradayScenarios.missExpectation}</p>
+              </div>
+            </div>
+            {item.intradayScenarios.invalidationSignals.length > 0 ? (
+              <div className="text-xs text-slate-600">
+                <strong className="text-slate-800">核心反证与取消条件：</strong>
+                {item.intradayScenarios.invalidationSignals.join("；")}
+              </div>
+            ) : null}
+          </div>
+        ) : null}
       </div>
 
       {/* 同花顺单股财务指标按需展示条 */}
@@ -493,6 +567,156 @@ export function RecommendationCard({
         </div>
       </div>
     </article>
+  );
+}
+
+/** 体系一 V1.1 专属：市场情绪周期 + 熔断红线 + 最强题材 TOP5 梯队 + M1–M5 独立池 */
+function ShortTermV11ContextBanner({ ctx }: { ctx: ShortTermMarketContext }) {
+  return (
+    <div className="space-y-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs">
+      {/* 1. 情绪周期与空仓熔断总览 */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="rounded-full bg-rose-600 px-2.5 py-0.5 text-xs font-bold text-white">
+            V1.1 情绪诊断
+          </span>
+          <span className="text-base font-bold text-slate-900">
+            当前阶段：{ctx.stage}
+          </span>
+          <span className="rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-0.5 text-xs font-bold text-blue-800">
+            建议总仓位上限：{ctx.maxPositionLabel}
+          </span>
+        </div>
+
+        <span
+          className={cn(
+            "inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-bold",
+            ctx.circuitBreakerTriggered
+              ? "border-rose-300 bg-rose-100 text-rose-800"
+              : "border-emerald-200 bg-emerald-50 text-emerald-700"
+          )}
+        >
+          <ShieldAlert className="h-3.5 w-3.5" />
+          {ctx.circuitBreakerTriggered ? "已触发空仓熔断（0%）" : "未触发熔断红线"}
+        </span>
+      </div>
+
+      <p className="text-xs text-slate-600">
+        <strong>动态评分体制：</strong>
+        {ctx.weightRegimeLabel} · {ctx.circuitBreakerSummary}
+      </p>
+
+      {/* 样本盘面量化监控条 */}
+      <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6 text-xs">
+        <div className="rounded-xl bg-slate-50 p-2.5">
+          <div className="text-[11px] text-slate-500">核心池上涨占比</div>
+          <div className="mt-0.5 text-sm font-extrabold text-slate-900 tabular-nums">
+            {ctx.sampleMetrics.upRatioPct}% ({ctx.sampleMetrics.upCount}/{ctx.sampleMetrics.scannedCount})
+          </div>
+        </div>
+        <div className="rounded-xl bg-slate-50 p-2.5">
+          <div className="text-[11px] text-slate-500">强势大涨 / 大面(≤-7%)</div>
+          <div className="mt-0.5 text-sm font-extrabold tabular-nums">
+            <span className="text-[var(--up)]">{ctx.sampleMetrics.strongUpCount}</span>
+            <span className="mx-1 text-slate-400">/</span>
+            <span className="text-[var(--down)]">
+              {ctx.sampleMetrics.bigLossCount} ({ctx.sampleMetrics.bigLossRatePct}%)
+            </span>
+          </div>
+        </div>
+        <div className="rounded-xl bg-slate-50 p-2.5">
+          <div className="text-[11px] text-slate-500">主板 vs 双创20CM</div>
+          <div className="mt-0.5 text-sm font-extrabold text-slate-900 tabular-nums">
+            {ctx.sampleMetrics.mainBoardAvgPct > 0 ? "+" : ""}
+            {ctx.sampleMetrics.mainBoardAvgPct}% vs{" "}
+            {ctx.sampleMetrics.growth20cmAvgPct > 0 ? "+" : ""}
+            {ctx.sampleMetrics.growth20cmAvgPct}%
+          </div>
+        </div>
+        <div className="rounded-xl bg-slate-50 p-2.5">
+          <div className="text-[11px] text-slate-500">小盘 vs 大盘权重</div>
+          <div className="mt-0.5 text-sm font-extrabold text-slate-900 tabular-nums">
+            {ctx.sampleMetrics.smallCapAvgPct > 0 ? "+" : ""}
+            {ctx.sampleMetrics.smallCapAvgPct}% vs{" "}
+            {ctx.sampleMetrics.largeCapAvgPct > 0 ? "+" : ""}
+            {ctx.sampleMetrics.largeCapAvgPct}%
+          </div>
+        </div>
+        <div className="rounded-xl bg-slate-50 p-2.5">
+          <div className="text-[11px] text-slate-500">样本池总成交额</div>
+          <div className="mt-0.5 text-sm font-extrabold text-slate-900 tabular-nums">
+            {ctx.sampleMetrics.totalTurnoverBillion.toFixed(0)} 亿
+          </div>
+        </div>
+        <div className="rounded-xl bg-slate-50 p-2.5">
+          <div className="text-[11px] text-slate-500">M1–M5 入选池分布</div>
+          <div className="mt-0.5 text-xs font-bold text-blue-800 tabular-nums">
+            {SHORT_TERM_MODES.map((m) => `${m.id}:${ctx.modePoolCounts[m.id] ?? 0}`).join(" ")}
+          </div>
+        </div>
+      </div>
+
+      {/* 2. 最强题材 TOP5 及内部角色梯队 */}
+      {ctx.topThemes.length > 0 ? (
+        <div className="space-y-2 pt-1">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-bold text-slate-800">
+            <span>最强主攻题材 TOP{ctx.topThemes.length}（含内部竞争角色梯队 TOP3）</span>
+            {ctx.ebbingThemes.length > 0 ? (
+              <span className="rounded bg-slate-100 px-2 py-0.5 font-semibold text-slate-600">
+                退潮黑名单（规避）：{ctx.ebbingThemes.join("、")}
+              </span>
+            ) : null}
+          </div>
+          <div className="grid grid-cols-1 gap-2 md:grid-cols-2 xl:grid-cols-5">
+            {ctx.topThemes.map((t, idx) => (
+              <div
+                key={t.themeName}
+                className="rounded-xl border border-slate-200 bg-slate-50/50 p-2.5 text-xs"
+              >
+                <div className="flex items-center justify-between gap-1">
+                  <span className="font-bold text-slate-900 truncate">
+                    #{idx + 1} {t.themeName}
+                  </span>
+                  <span
+                    className={cn(
+                      "font-bold tabular-nums",
+                      t.avgChangePct >= 0 ? "text-[var(--up)]" : "text-[var(--down)]"
+                    )}
+                  >
+                    {t.avgChangePct > 0 ? "+" : ""}
+                    {t.avgChangePct}%
+                  </span>
+                </div>
+                <div className="mt-0.5 text-[10px] text-slate-500 truncate">{t.categoryHint}</div>
+                <div className="mt-1.5 space-y-1">
+                  {t.leaders.map((l) => (
+                    <div key={l.code} className="flex items-center justify-between gap-1 text-[11px]">
+                      <span className="truncate font-medium text-slate-800">
+                        {l.name}
+                        <span className="ml-1 text-[10px] text-indigo-700">[{l.role}]</span>
+                      </span>
+                      <span
+                        className={cn(
+                          "shrink-0 font-mono tabular-nums",
+                          l.changePct >= 0 ? "text-[var(--up)]" : "text-[var(--down)]"
+                        )}
+                      >
+                        {l.changePct > 0 ? "+" : ""}
+                        {l.changePct}%
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : null}
+
+      {ctx.dataGaps.length > 0 ? (
+        <p className="text-[11px] text-slate-500">{ctx.dataGaps.join(" ")}</p>
+      ) : null}
+    </div>
   );
 }
 
@@ -595,6 +819,10 @@ export function SystemRecommendationsSection({ systemId }: { systemId: SystemId 
         </div>
       </div>
 
+      {systemId === "short-term" && data?.shortTermMarketContext ? (
+        <ShortTermV11ContextBanner ctx={data.shortTermMarketContext} />
+      ) : null}
+
       {loading ? (
         <div className="flex items-center justify-center gap-2.5 rounded-2xl border border-slate-200 bg-white py-12 text-base text-slate-600">
           <Loader2 className="h-5 w-5 animate-spin text-blue-700" />
@@ -605,8 +833,15 @@ export function SystemRecommendationsSection({ systemId }: { systemId: SystemId 
           {error}
         </div>
       ) : !group || group.items.length === 0 ? (
-        <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-8 text-center text-sm text-slate-600">
-          当日扫描暂无完全达标的候选标的（严守规范第 11 条：宁缺毋滥，允许空仓观察）。
+        <div className="rounded-2xl border border-dashed border-rose-300 bg-rose-50/40 p-8 text-center text-sm text-slate-700">
+          <div className="font-bold text-rose-800">
+            {systemId === "short-term" && data?.shortTermMarketContext?.circuitBreakerTriggered
+              ? "已触发空仓熔断防守（推荐列表为 0 只）"
+              : "当日扫描暂无完全达标的候选标的（0 只输出）"}
+          </div>
+          <p className="mt-1 text-xs text-slate-600">
+            严守空仓优先原则与规范第 11 条：情绪退潮、触发熔断或信号缺失时允许输出为空，严禁为凑齐 TOP5 强行降低标准。
+          </p>
         </div>
       ) : (
         <div className="space-y-4">

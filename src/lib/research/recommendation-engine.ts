@@ -3,8 +3,19 @@ import path from "node:path";
 import { BOARD_FULL_LABELS } from "@/lib/data/screener";
 import { getStocksSnapshot } from "@/lib/data/ths-adapter";
 import type { DataSourceMeta, StockItem } from "@/lib/data/types";
+import { SENTIMENT_STAGES, SHORT_TERM_MODES } from "./catalog";
+import { evaluateShortTermScore } from "./scorers";
 import { RESEARCH_PROFILE_BY_CODE, RESEARCH_UNIVERSE } from "./universe";
-import type { EvidenceTag, ResearchPool, SystemId } from "./types";
+import type {
+  EvidenceTag,
+  IntradayThreeScenarios,
+  ResearchPool,
+  SentimentStage,
+  ShortTermModeId,
+  ShortTermWeightRegime,
+  SystemId,
+  ThemeRole,
+} from "./types";
 
 /**
  * 统一推荐标的模型（严格包含用户要求的全部核心要素 + 统一规范第 6 条）
@@ -65,6 +76,61 @@ export interface LiveRecommendationItem {
   triggerCondition: string;
   /** 证据标签 */
   evidenceTags: EvidenceTag[];
+  /** 体系一 V1.1：正交化主策略 ID（M1–M5）与完整标签 */
+  strategyModeId?: ShortTermModeId;
+  strategyTag?: string;
+  themeRole?: ThemeRole;
+  /** 体系一 V1.1：动态权重体制说明 */
+  weightRegimeLabel?: string;
+  /** 体系一 V1.1 第三层：独立反向证据与尾部风险仓位系数（0~1.0，不混入100分总分） */
+  positionRiskFactor?: number;
+  positionRiskNotes?: string[];
+  /** 体系一 V1.1：次日 09:15–10:00 三情景预案（If-Then）与核心反证 */
+  intradayScenarios?: IntradayThreeScenarios;
+}
+
+export interface ShortTermThemeLadder {
+  themeName: string;
+  categoryHint: string;
+  avgChangePct: number;
+  totalTurnoverBillion: number;
+  stockCount: number;
+  isEbbing: boolean;
+  leaders: Array<{
+    code: string;
+    name: string;
+    role: ThemeRole;
+    changePct: number;
+    turnoverBillion: number;
+  }>;
+}
+
+export interface ShortTermMarketContext {
+  version: "V1.1";
+  stage: SentimentStage;
+  maxPositionLabel: string;
+  maxPositionPct: number;
+  weightRegime: ShortTermWeightRegime;
+  weightRegimeLabel: string;
+  circuitBreakerTriggered: boolean;
+  circuitBreakerSummary: string;
+  sampleMetrics: {
+    scannedCount: number;
+    upCount: number;
+    upRatioPct: number;
+    strongUpCount: number;
+    bigLossCount: number;
+    bigLossRatePct: number;
+    mainBoardAvgPct: number;
+    growth20cmAvgPct: number;
+    smallCapAvgPct: number;
+    largeCapAvgPct: number;
+    totalTurnoverBillion: number;
+  };
+  topThemes: ShortTermThemeLadder[];
+  ebbingThemes: string[];
+  modePoolCounts: Record<ShortTermModeId, number>;
+  dataGaps: string[];
 }
 
 export interface SystemRecommendationGroup {
@@ -82,6 +148,7 @@ export interface MultiSystemRecommendationsResponse {
   dataSource: DataSourceMeta;
   universeTotal: number;
   groups: Record<SystemId, SystemRecommendationGroup>;
+  shortTermMarketContext?: ShortTermMarketContext;
   crossSystemResonances: Array<{
     code: string;
     name: string;
@@ -202,95 +269,396 @@ export async function generateMultiSystemRecommendations(): Promise<MultiSystemR
   );
 
   // ==========================================================================
-  // 体系一：A股最强交易机会（1–5 个交易日短线：资金活跃度 + 主动进攻 + 合理位置）
+  // 体系一 V1.1：A股最强交易机会（先判市场与熔断 -> 再选题材与梯队 -> 最后三层筛选个股）
   // ==========================================================================
-  const shortTermCandidates: LiveRecommendationItem[] = [];
+  const scannedCount = activeStocks.length;
+  const upCount = activeStocks.filter((s) => (s.changePct ?? 0) > 0).length;
+  const upRatioPct = scannedCount > 0 ? round2((upCount / scannedCount) * 100) : 0;
+  const strongUpCount = activeStocks.filter((s) => (s.changePct ?? 0) >= 7).length;
+  const bigLossCount = activeStocks.filter((s) => (s.changePct ?? 0) <= -7).length;
+  const bigLossRatePct = scannedCount > 0 ? round2((bigLossCount / scannedCount) * 100) : 0;
+
+  const avgOf = (arr: StockItem[]) =>
+    arr.length > 0
+      ? round2(arr.reduce((acc, s) => acc + (s.changePct ?? 0), 0) / arr.length)
+      : 0;
+
+  const mainBoardStocks = activeStocks.filter((s) => s.board === "MAIN_SH" || s.board === "MAIN_SZ");
+  const growth20cmStocks = activeStocks.filter((s) => s.board === "CYB" || s.board === "KCB");
+  const smallCapStocks = activeStocks.filter((s) => s.marketCap !== null && s.marketCap < 300);
+  const largeCapStocks = activeStocks.filter((s) => s.marketCap !== null && s.marketCap >= 800);
+
+  const mainBoardAvgPct = avgOf(mainBoardStocks);
+  const growth20cmAvgPct = avgOf(growth20cmStocks);
+  const smallCapAvgPct = avgOf(smallCapStocks);
+  const largeCapAvgPct = avgOf(largeCapStocks);
+  const totalTurnoverBillion = round2(
+    activeStocks.reduce((acc, s) => acc + (s.turnoverAmount ?? 0), 0)
+  );
+
+  // 第一步：样本情绪周期判定与样本级空仓熔断检测
+  let detectedStage: SentimentStage = "修复期";
+  let sampleCircuitBreaker = false;
+  let circuitBreakerSummary = "样本池未触碰空仓熔断红线 · 允许按情绪周期总仓位上限执行";
+
+  if (bigLossRatePct >= 25 || (bigLossRatePct >= 15 && upRatioPct < 20)) {
+    detectedStage = "退潮期";
+    sampleCircuitBreaker = true;
+    circuitBreakerSummary = `触发样本级退潮熔断（大跌≥7%占比 ${bigLossRatePct}%、上涨占比 ${upRatioPct}%），按空仓优先原则强制 0% 防守、输出 0 只开仓标的。`;
+  } else if (upRatioPct < 28 && strongUpCount === 0) {
+    detectedStage = "冰点期";
+  } else if (upRatioPct >= 75 && strongUpCount >= 8) {
+    detectedStage = "高潮期";
+  } else if (upRatioPct >= 58 && bigLossCount <= 2) {
+    detectedStage = "发酵/主升期";
+  } else if (strongUpCount >= 2 && bigLossCount >= 3) {
+    detectedStage = "分歧期";
+  } else {
+    detectedStage = "修复期";
+  }
+
+  const stageDef =
+    SENTIMENT_STAGES.find((d) => d.stage === detectedStage) ?? SENTIMENT_STAGES[1];
+  const weightRegime: ShortTermWeightRegime = stageDef.weightRegime;
+  const weightRegimeLabel =
+    weightRegime === "uptrend"
+      ? "主升期权重（龙头25/题材20/量价15/位置15/盈亏15/情绪10）"
+      : "分歧/修复期权重（量价25/题材20/位置20/龙头15/情绪10/盈亏10）";
+
+  // 第二步：题材扫描与内部竞争角色梯队定位（TOP5 题材 + 退潮黑名单）
+  const themeBuckets = new Map<string, StockItem[]>();
   for (const s of activeStocks) {
     const prof = RESEARCH_PROFILE_BY_CODE.get(s.code.toUpperCase());
     if (!prof) continue;
-    const chg = s.changePct ?? 0;
-    const amp = s.amplitude ?? 0;
-    const amt = s.turnoverAmount ?? 0;
-    const turn = s.turnoverRate ?? 0;
-    const pos52 = calcPos52w(s);
-    const ret5d = calc5dReturnPct(s);
-
-    // 排除一字涨停（无法成交）与流动性过差（成交额 < 3 亿）
-    if (amt < 3 || (chg >= 9.8 && amp <= 0.5)) continue;
-
-    let score = 50;
-    if (chg >= 1.5 && chg <= 12) score += 16;
-    else if (chg > 0 && chg < 1.5) score += 9;
-    else if (chg > -3 && chg <= 0 && (ret5d ?? 0) > 2) score += 8; // 强势回踩分歧
-
-    if (amt >= 15) score += 12;
-    else if (amt >= 6) score += 8;
-
-    if (turn >= 2 && turn <= 18) score += 10;
-    else if (turn > 0.8) score += 5;
-
-    if (pos52 !== null) {
-      if (pos52 >= 35 && pos52 <= 82) score += 10; // 中位突破/主升区间，避免极端追高
-      else if (pos52 > 88) score -= 6;
-    }
-    if (ret5d !== null && ret5d > 0 && ret5d <= 15) score += 6;
-
-    score = Math.min(95, Math.max(40, Math.round(score)));
-    if (score < 68) continue;
-
-    const is20cm = s.board === "CYB" || s.board === "KCB";
-    const modeLabel =
-      chg >= 7
-        ? is20cm
-          ? "模式F：20CM强势进攻"
-          : "模式A/B：主板主动领涨"
-        : amt >= 20
-        ? "模式J：非涨停容量核心"
-        : chg < 0
-        ? "模式G/H：良性分歧低吸"
-        : "模式H：低位放量二次启动";
-
-    const plan = buildPlanPrices({
-      close: s.latestPrice,
-      buyLowFactor: chg >= 4 ? 0.975 : 0.985,
-      buyHighFactor: chg >= 4 ? 1.015 : 1.01,
-      maxAcceptFactor: is20cm ? 1.04 : 1.03,
-      tpFactor: is20cm ? 1.14 : 1.10,
-      slFactor: is20cm ? 0.935 : 0.95,
-      high52w: s.high52w,
-      low52w: s.low52w,
-    });
-
-    shortTermCandidates.push({
-      id: `ST-${s.code}`,
-      systemId: "short-term",
-      systemTitle: "最强交易机会",
-      code: s.code,
-      symbol: s.symbol,
-      name: s.name,
-      boardLabel: BOARD_FULL_LABELS[s.board],
-      sector: prof.sector,
-      matchedModel: modeLabel,
-      pool: score >= 78 ? "formal" : "conditional",
-      score,
-      latestClose: s.latestPrice,
-      changePct: s.changePct,
-      turnoverAmountBillion: s.turnoverAmount !== null ? round2(s.turnoverAmount) : null,
-      marketCapBillion: s.marketCap !== null ? round2(s.marketCap) : null,
-      turnoverRatePct: s.turnoverRate,
-      peTtm: s.peTtm,
-      pb: s.pb,
-      pos52wPct: pos52,
-      ...plan,
-      holdHorizon: "1–5 个交易日（遵守 T+1）",
-      recommendReason: `当日收报 ¥${s.latestPrice.toFixed(2)}（${chg >= 0 ? "+" : ""}${chg.toFixed(2)}%），成交额 ${amt.toFixed(1)} 亿元、换手 ${turn.toFixed(2)}%${pos52 !== null ? `，处于 52 周 ${pos52.toFixed(0)}% 分位` : ""}${ret5d !== null ? `，近 5 日累计 ${ret5d >= 0 ? "+" : ""}${ret5d.toFixed(1)}%` : ""}；资金承接活跃且未触发不可成交一字加速，具备短线博弈盈亏比（${plan.payoffRatio}:1）。`,
-      hypeLogic: prof.hypeLogic,
-      riskWarning: `${prof.structuralRisks}；短线若次日高开超过 ¥${plan.maxAcceptablePrice.toFixed(2)} 或放量跌破 ¥${plan.stopLossPrice.toFixed(2)} 需果断撤销/止损，注意 A 股 T+1 隔夜跳空风险。`,
-      triggerCondition: `次日 09:25–09:35 竞价不超 ¥${plan.maxAcceptablePrice.toFixed(2)}，开盘承接稳于分时均价线且所属「${prof.sector.split("·")[0].trim()}」前排同步走强。`,
-      evidenceTags: ["K", "C", "I"],
-    });
+    const themeKey = prof.sector.split("·")[0].trim();
+    const list = themeBuckets.get(themeKey) ?? [];
+    list.push(s);
+    themeBuckets.set(themeKey, list);
   }
-  shortTermCandidates.sort((a, b) => b.score - a.score || (b.turnoverAmountBillion ?? 0) - (a.turnoverAmountBillion ?? 0));
+
+  const allThemeLadders: ShortTermThemeLadder[] = Array.from(themeBuckets.entries()).map(
+    ([themeName, stocks]) => {
+      const avgChangePct = avgOf(stocks);
+      const themeTurnover = round2(
+        stocks.reduce((acc, st) => acc + (st.turnoverAmount ?? 0), 0)
+      );
+      const maxChg = Math.max(...stocks.map((st) => st.changePct ?? -99));
+      const isEbbing = avgChangePct <= -2.0 && maxChg < 3;
+
+      const sortedByStrength = [...stocks].sort(
+        (a, b) => (b.changePct ?? -99) - (a.changePct ?? -99)
+      );
+      const maxAmtCode = [...stocks].sort(
+        (a, b) => (b.turnoverAmount ?? 0) - (a.turnoverAmount ?? 0)
+      )[0]?.code;
+
+      const leaders = sortedByStrength.slice(0, 3).map((st, idx) => {
+        const chg = st.changePct ?? 0;
+        const cap = st.marketCap ?? 0;
+        let role: ThemeRole = "低位先锋";
+        if (idx === 0 && chg >= 7) role = "空间龙头";
+        else if (idx === 0 && chg >= 3) role = "情绪龙头";
+        else if (st.code === maxAmtCode && cap >= 400) role = "容量中军";
+        else if (idx === 0) role = "题材龙头";
+        else if (cap >= 400) role = "趋势核心";
+        else if ((st.turnoverRate ?? 0) >= 6) role = "换手核心";
+        else role = "低位先锋";
+
+        return {
+          code: st.code,
+          name: st.name,
+          role,
+          changePct: round2(chg),
+          turnoverBillion: round2(st.turnoverAmount ?? 0),
+        };
+      });
+
+      let categoryHint = "4. 首次分歧后可能回流的题材";
+      if (isEbbing) categoryHint = "退潮黑名单（规避）";
+      else if (avgChangePct >= 2.5 && maxChg >= 5) categoryHint = "1. 当前市场最强主线";
+      else if (avgChangePct >= 1.0) categoryHint = "2. 正在启动的潜在新主线";
+      else if (themeTurnover >= 40) categoryHint = "3. 具有产业催化的暗线题材";
+
+      return {
+        themeName,
+        categoryHint,
+        avgChangePct,
+        totalTurnoverBillion: themeTurnover,
+        stockCount: stocks.length,
+        isEbbing,
+        leaders,
+      };
+    }
+  );
+
+  const ebbingThemeSet = new Set(
+    allThemeLadders.filter((t) => t.isEbbing).map((t) => t.themeName)
+  );
+  const topThemes = allThemeLadders
+    .filter((t) => !t.isEbbing)
+    .sort(
+      (a, b) =>
+        b.avgChangePct * 10 +
+        Math.min(20, b.totalTurnoverBillion / 10) -
+        (a.avgChangePct * 10 + Math.min(20, a.totalTurnoverBillion / 10))
+    )
+    .slice(0, 5);
+  const topThemeRank = new Map(topThemes.map((t, idx) => [t.themeName, idx + 1]));
+  const leaderRoleByCode = new Map<string, ThemeRole>();
+  for (const t of allThemeLadders) {
+    for (const l of t.leaders) {
+      leaderRoleByCode.set(l.code.toUpperCase(), l.role);
+    }
+  }
+
+  // 第三步：三层筛选架构（一票否决门 × 动态权重100分 × 独立风险仓位系数）
+  const shortTermCandidates: LiveRecommendationItem[] = [];
+  const modePoolCounts: Record<ShortTermModeId, number> = {
+    M1: 0,
+    M2: 0,
+    M3: 0,
+    M4: 0,
+    M5: 0,
+  };
+
+  if (!sampleCircuitBreaker && !stageDef.isForcedEmpty) {
+    for (const s of activeStocks) {
+      const prof = RESEARCH_PROFILE_BY_CODE.get(s.code.toUpperCase());
+      if (!prof) continue;
+
+      const themeName = prof.sector.split("·")[0].trim();
+      const chg = s.changePct ?? 0;
+      const amp = s.amplitude ?? 0;
+      const amt = s.turnoverAmount ?? 0;
+      const turn = s.turnoverRate ?? 0;
+      const cap = s.marketCap;
+      const pos52 = calcPos52w(s);
+      const ret5d = calc5dReturnPct(s);
+      const is20cm = s.board === "CYB" || s.board === "KCB";
+      const is30cm = s.board === "BSE";
+      const isOneWordLimitUp = is30cm
+        ? chg >= 29.5 && amp <= 0.5
+        : is20cm
+        ? chg >= 19.5 && amp <= 0.5
+        : chg >= 9.8 && amp <= 0.5;
+      const isThemeEbbing = ebbingThemeSet.has(themeName);
+
+      // 构建价位预案并提前核验净盈亏比（扣除 0.25% 双边成本后 ≥ 1.5）
+      const plan = buildPlanPrices({
+        close: s.latestPrice,
+        buyLowFactor: chg >= 4 ? 0.975 : 0.985,
+        buyHighFactor: chg >= 4 ? 1.012 : 1.008,
+        maxAcceptFactor: is20cm ? 1.038 : 1.028,
+        tpFactor: is20cm ? 1.14 : 1.105,
+        slFactor: is20cm ? 0.94 : 0.952,
+        high52w: s.high52w,
+        low52w: s.low52w,
+      });
+      const netUpside = Math.max(0, plan.expectedUpsidePct - 0.25);
+      const netDownside = plan.expectedDownsidePct + 0.25;
+      const netPayoffRatio = netDownside > 0 ? round2(netUpside / netDownside) : 0;
+
+      // 正交化主策略 M1–M5 归类
+      let modeId: ShortTermModeId = "M5";
+      if (chg >= (is20cm ? 14 : 8.5) && (ret5d ?? 0) >= (is20cm ? 25 : 15)) {
+        modeId = "M2"; // 连板接力
+      } else if (chg >= (is20cm ? 9.5 : 6.5)) {
+        modeId = "M1"; // 首板启动
+      } else if (chg <= -0.5 && (ret5d ?? 0) >= 3 && amp >= 3.5) {
+        modeId = "M3"; // 炸板/断板分歧反包观察
+      } else if (chg >= 0.8 && (pos52 === null || pos52 <= 65) && (cap === null || cap < 500)) {
+        modeId = "M4"; // 低位二次启动
+      } else {
+        modeId = "M5"; // 非涨停趋势/容量中军
+      }
+
+      const modeDef = SHORT_TERM_MODES.find((m) => m.id === modeId)!;
+      const boardTag = is30cm
+        ? "30CM北交所"
+        : is20cm
+        ? "20CM创业板与科创板"
+        : "10CM主板";
+      const awarenessTag = topThemeRank.has(themeName) ? "明线共识" : "暗线潜伏";
+      const capTag = cap !== null && cap >= 400 ? "大盘容量" : "小盘情绪";
+      const strategyTag = `${modeDef.name} | ${boardTag} | ${awarenessTag} | ${capTag}`;
+      const themeRole: ThemeRole =
+        leaderRoleByCode.get(s.code.toUpperCase()) ??
+        (cap !== null && cap >= 400 ? "容量中军" : "换手核心");
+
+      // 第一层：6 项一票否决门
+      const vetoFlags = {
+        missingDataOrFalsified: s.latestPrice <= 0,
+        complianceOrFundamentalMine: s.isSt || s.isSuspended,
+        regulatoryAnomalySuppression: (ret5d ?? 0) >= (is20cm ? 45 : 30),
+        unfillableOrIlliquid: amt < 3 || isOneWordLimitUp,
+        ebbingThemeOrCircuitBreaker: (isThemeEbbing && chg < 3) || sampleCircuitBreaker,
+        negativeEvPayoff: netPayoffRatio < 1.5,
+      };
+
+      // 第二层：6 维度 0–100 原始分（交由 evaluateShortTermScore 按动态权重精确加权）
+      const themeRank = topThemeRank.get(themeName);
+      const themeContinuityRaw = themeRank
+        ? Math.max(68, 94 - (themeRank - 1) * 5)
+        : isThemeEbbing
+        ? 25
+        : 58;
+
+      const leaderAdvantageRaw =
+        themeRole === "空间龙头" || themeRole === "情绪龙头"
+          ? 88
+          : themeRole === "容量中军" || themeRole === "题材龙头"
+          ? 82
+          : themeRole === "趋势核心" || themeRole === "换手核心"
+          ? 74
+          : 66;
+
+      let volumePriceRaw = 60;
+      if (turn >= 2 && turn <= 16) volumePriceRaw += 18;
+      else if (turn > 0.8 && turn <= 22) volumePriceRaw += 10;
+      if (chg >= 1.5 && chg <= 12) volumePriceRaw += 14;
+      else if (chg > -3 && chg < 1.5 && (ret5d ?? 0) > 1.5) volumePriceRaw += 12;
+      if (amt >= 15) volumePriceRaw += 6;
+
+      let positionAndGapRaw = 68;
+      if (pos52 !== null) {
+        if (pos52 >= 25 && pos52 <= 68) positionAndGapRaw = 86;
+        else if (pos52 > 68 && pos52 <= 82) positionAndGapRaw = 74;
+        else if (pos52 < 25) positionAndGapRaw = 78;
+        else positionAndGapRaw = 52;
+      }
+
+      const sentimentFitRaw = stageDef.recommendedModes.includes(modeId) ? 88 : 62;
+
+      let netPayoffLiquidityRaw = 60;
+      if (netPayoffRatio >= 2.0) netPayoffLiquidityRaw += 20;
+      else if (netPayoffRatio >= 1.65) netPayoffLiquidityRaw += 14;
+      else netPayoffLiquidityRaw += 8;
+      if (amt >= 15) netPayoffLiquidityRaw += 14;
+      else if (amt >= 6) netPayoffLiquidityRaw += 9;
+
+      // 第三层：独立反向证据与尾部风险仓位系数（绝不混入 100 分总分）
+      const distTo52wHighPct =
+        s.high52w !== null && s.high52w > s.latestPrice
+          ? round2(((s.high52w - s.latestPrice) / s.latestPrice) * 100)
+          : null;
+      const riskFlags = {
+        crowdedHotSeatOrQuant: turn > 22 && chg > 8 && (pos52 ?? 0) > 82,
+        abandonDueToCrowding: false,
+        styleHeadwindDrain:
+          capTag === "小盘情绪" && largeCapAvgPct - smallCapAvgPct >= 1.5,
+        heavyOverheadTrappedZone:
+          distTo52wHighPct !== null && distTo52wHighPct <= 8 && turn < 3,
+      };
+
+      const evalRes = evaluateShortTermScore(
+        {
+          themeContinuity: Math.min(100, themeContinuityRaw),
+          leaderAdvantage: Math.min(100, leaderAdvantageRaw),
+          volumePriceSupport: Math.min(100, volumePriceRaw),
+          positionAndGap: Math.min(100, positionAndGapRaw),
+          sentimentFit: Math.min(100, sentimentFitRaw),
+          netPayoffLiquidity: Math.min(100, netPayoffLiquidityRaw),
+        },
+        vetoFlags,
+        {
+          weightRegime,
+          riskFlags,
+          circuitBreakerTriggered: sampleCircuitBreaker,
+          threshold: 75,
+        }
+      );
+
+      if (!evalRes.passedHardGates || evalRes.totalScore === null || evalRes.totalScore < 72) {
+        continue;
+      }
+
+      modePoolCounts[modeId] += 1;
+
+      const intradayScenarios: IntradayThreeScenarios = {
+        beatExpectation: `若次日 09:25 竞价高开至 ¥${plan.buyZoneHigh.toFixed(2)}–¥${plan.maxAcceptablePrice.toFixed(2)} 且量比明显放大、所属「${themeName}」前排强助攻，严守最高追价上限 ¥${plan.maxAcceptablePrice.toFixed(2)}，仅在回踩分时均价线（VWAP）承接企稳或换手放量封板时切换介入。`,
+        meetExpectation: `若平开或小幅波动落入条件买入区间 ¥${plan.buyZoneLow.toFixed(2)}–¥${plan.buyZoneHigh.toFixed(2)}，等待 09:30–10:00 分时不破前收/均价线且出现放量主动拐点后分批介入（遵循情绪总仓位上限 ${stageDef.maxPositionLabel} × 单票系数 ${evalRes.positionRiskFactor}）。`,
+        missExpectation: `若低开核按钮、开盘 15 分钟放量跌破 ¥${plan.stopLossPrice.toFixed(2)} 或「${themeName}」同梯队前排掉队形成负反馈，直接放弃买入，严禁主观抄底。`,
+        invalidationSignals: [
+          `次日竞价高开超过最高接受价 ¥${plan.maxAcceptablePrice.toFixed(2)}（盈亏比破坏，自动取消）`,
+          `盘中有效跌破硬止损位 ¥${plan.stopLossPrice.toFixed(2)} 或 3–5 个交易日未脱离成本区（时间止损退出）`,
+        ],
+      };
+
+      shortTermCandidates.push({
+        id: `ST-${s.code}`,
+        systemId: "short-term",
+        systemTitle: "最强交易机会 V1.1",
+        code: s.code,
+        symbol: s.symbol,
+        name: s.name,
+        boardLabel: BOARD_FULL_LABELS[s.board],
+        sector: prof.sector,
+        matchedModel: `${modeDef.name} · ${themeRole}`,
+        strategyModeId: modeId,
+        strategyTag,
+        themeRole,
+        weightRegimeLabel,
+        positionRiskFactor: evalRes.positionRiskFactor,
+        positionRiskNotes: evalRes.positionRiskNotes,
+        pool: evalRes.suggestedPool === "formal" ? "formal" : "conditional",
+        score: Math.round(evalRes.totalScore),
+        latestClose: s.latestPrice,
+        changePct: s.changePct,
+        turnoverAmountBillion: s.turnoverAmount !== null ? round2(s.turnoverAmount) : null,
+        marketCapBillion: cap !== null ? round2(cap) : null,
+        turnoverRatePct: s.turnoverRate,
+        peTtm: s.peTtm,
+        pb: s.pb,
+        pos52wPct: pos52,
+        ...plan,
+        payoffRatio: netPayoffRatio,
+        holdHorizon: "1–5 个交易日（3–5日不脱离成本区时间止损，严守 T+1）",
+        recommendReason: `【${detectedStage} · ${themeRole}】收盘 ¥${s.latestPrice.toFixed(2)}（${chg >= 0 ? "+" : ""}${chg.toFixed(2)}%），成交额 ${amt.toFixed(1)} 亿、换手 ${turn.toFixed(2)}%${pos52 !== null ? `、52周 ${pos52.toFixed(0)}% 分位` : ""}${ret5d !== null ? `、近5日 ${ret5d >= 0 ? "+" : ""}${ret5d.toFixed(1)}%` : ""}；通过全部 6 项一票否决门，动态加权核心分 ${evalRes.totalScore.toFixed(1)}，扣费净盈亏比 ${netPayoffRatio}:1，独立风险仓位系数 ×${evalRes.positionRiskFactor}。`,
+        hypeLogic: prof.hypeLogic,
+        riskWarning: `${prof.structuralRisks}${evalRes.positionRiskNotes.length > 0 ? `；【仓位降权提示】${evalRes.positionRiskNotes.join("；")}` : ""}；高开超 ¥${plan.maxAcceptablePrice.toFixed(2)} 自动放弃，跌破 ¥${plan.stopLossPrice.toFixed(2)} 硬止损。`,
+        triggerCondition: `09:15–10:00 按三情景执行：不超 ¥${plan.maxAcceptablePrice.toFixed(2)}、回踩 VWAP 承接且「${themeName}」无负反馈；不及预期直接放弃。`,
+        evidenceTags: ["K", "C", "I"],
+        intradayScenarios,
+      });
+    }
+  }
+
+  shortTermCandidates.sort(
+    (a, b) =>
+      b.score * (b.positionRiskFactor ?? 1) - a.score * (a.positionRiskFactor ?? 1) ||
+      b.score - a.score ||
+      (b.turnoverAmountBillion ?? 0) - (a.turnoverAmountBillion ?? 0)
+  );
+
+  const shortTermMarketContext: ShortTermMarketContext = {
+    version: "V1.1",
+    stage: detectedStage,
+    maxPositionLabel: sampleCircuitBreaker ? "0%（强制熔断空仓）" : stageDef.maxPositionLabel,
+    maxPositionPct: sampleCircuitBreaker ? 0 : stageDef.maxPositionPct,
+    weightRegime,
+    weightRegimeLabel,
+    circuitBreakerTriggered: sampleCircuitBreaker,
+    circuitBreakerSummary,
+    sampleMetrics: {
+      scannedCount,
+      upCount,
+      upRatioPct,
+      strongUpCount,
+      bigLossCount,
+      bigLossRatePct,
+      mainBoardAvgPct,
+      growth20cmAvgPct,
+      smallCapAvgPct,
+      largeCapAvgPct,
+      totalTurnoverBillion,
+    },
+    topThemes,
+    ebbingThemes: Array.from(ebbingThemeSet),
+    modePoolCounts,
+    dataGaps: [
+      "[G] 全市场涨停/炸板家数、连板晋级率与昨日涨停大面率需结合交易所盘后宽度数据，当前情绪初判基于 72 只跨行业核心样本 [C]，可在体系一工作台录入全市场指标执行精确熔断判定。",
+    ],
+  };
 
   // ==========================================================================
   // 体系二：A股未定价价值重估（3–12 月 / 2–5 年：优先 ≤180–350 亿中小市值预期差 + 非高位透支）
@@ -563,7 +931,18 @@ export async function generateMultiSystemRecommendations(): Promise<MultiSystemR
   }
   chiNextCandidates.sort((a, b) => b.score - a.score || (b.turnoverAmountBillion ?? 0) - (a.turnoverAmountBillion ?? 0));
 
-  const topShortTerm = shortTermCandidates.slice(0, 6);
+  // V1.1 体系一：全市场综合核心 TOP3–TOP5（退潮/熔断强制 0 只；冰点/高潮收紧至 ≤3 只且高门槛，严禁凑数）
+  const shortTermLimit =
+    sampleCircuitBreaker || stageDef.isForcedEmpty
+      ? 0
+      : detectedStage === "冰点期" || detectedStage === "高潮期"
+      ? 3
+      : 5;
+  const shortTermMinScore =
+    detectedStage === "冰点期" || detectedStage === "高潮期" ? 78 : 72;
+  const topShortTerm = shortTermCandidates
+    .filter((item) => item.score >= shortTermMinScore)
+    .slice(0, shortTermLimit);
   const topValue = valueCandidates.slice(0, 6);
   const topAi = aiCandidates.slice(0, 6);
   const topChiNext = chiNextCandidates.slice(0, 6);
@@ -600,12 +979,16 @@ export async function generateMultiSystemRecommendations(): Promise<MultiSystemR
     groups: {
       "short-term": {
         systemId: "short-term",
-        title: "最强交易机会",
+        title: "最强交易机会 V1.1",
         horizon: "1–5 个交易日",
-        focusSummary: "筛选资金成交活跃、量价承接强、处于主升/突破或良性分歧窗口的短线交易标的",
+        focusSummary:
+          sampleCircuitBreaker || stageDef.isForcedEmpty
+            ? `已进入「${detectedStage}」空仓防守状态（建议仓位 0%），严格输出 0 只开仓标的`
+            : `当前判定「${detectedStage}」（建议总仓位上限 ${stageDef.maxPositionLabel}），按三层架构（6项否决 × 动态权重100分 × 独立仓位系数）精选核心 TOP${topShortTerm.length}`,
         scannedCount: activeStocks.length,
         items: topShortTerm,
-        methodologyNote: "基于同花顺实时行情与 52 周/5 日走势筛选，剔除 ST、停牌与无法成交的一字板。",
+        methodologyNote:
+          "V1.1 量化熔断与动态评分版：先判情绪周期与熔断红线，再定位 TOP5 题材梯队与 M1–M5 正交策略，每票附次日 09:15–10:00 三情景预案；不足不凑数、允许空仓。",
       },
       "value-reval": {
         systemId: "value-reval",
@@ -635,6 +1018,7 @@ export async function generateMultiSystemRecommendations(): Promise<MultiSystemR
         methodologyNote: "结合实时创业板行情与本地 240 日样本外回测扫描结果，对负 EV 纯量价形态明确提示风控。",
       },
     },
+    shortTermMarketContext,
     crossSystemResonances,
     disclaimer:
       "以上所有收盘价、涨跌幅、市值、估值与 52 周分位均来自实时行情接口 [K]，买入/止盈/止损为条件研究模型测算 [C]，仅供投研模拟参考，不构成任何实盘投资建议或收益承诺。",

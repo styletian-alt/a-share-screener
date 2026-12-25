@@ -149,67 +149,140 @@ export interface SeparatedPerformanceMetrics {
 }
 
 // ============================================================================
-// 体系一：A股最强交易机会选股体系 V1.0
+// 体系一：A股最强交易机会选股体系 V1.1（量化熔断与动态评分版）
 // ============================================================================
 
 export type SentimentStage =
-  | "冰点"
-  | "修复"
-  | "发酵"
-  | "主升"
-  | "高潮"
-  | "分歧"
-  | "退潮"
-  | "新旧周期切换";
+  | "冰点期"
+  | "修复期"
+  | "发酵/主升期"
+  | "高潮期"
+  | "分歧期"
+  | "退潮期";
 
-export type ShortTermModeId = "A" | "B" | "C" | "D" | "E" | "F" | "G" | "H" | "I" | "J";
+/** 100 分核心质量评分的两套动态权重体制 */
+export type ShortTermWeightRegime = "uptrend" | "divergence_repair";
+
+/** 正交化主策略模式（M1–M5） */
+export type ShortTermModeId = "M1" | "M2" | "M3" | "M4" | "M5";
+
+/** 正交化子属性标签 */
+export type ShortTermBoardTag = "10CM主板" | "20CM创业板与科创板" | "30CM北交所";
+export type ShortTermAwarenessTag = "明线共识" | "暗线潜伏";
+export type ShortTermCapTag = "小盘情绪" | "大盘容量";
+
+export interface ShortTermSubTags {
+  boardType: ShortTermBoardTag;
+  awareness: ShortTermAwarenessTag;
+  capSize: ShortTermCapTag;
+}
 
 export type ThemeRole =
   | "空间龙头"
   | "情绪龙头"
   | "题材龙头"
-  | "低位先锋"
+  | "潜在卡位龙头"
+  | "补涨龙头"
   | "换手核心"
   | "容量中军"
   | "趋势核心"
-  | "补涨龙头"
-  | "潜在卡位龙头";
+  | "低位先锋";
+
+export interface CircuitBreakerInput {
+  /** 昨日涨停股今日大面率（跌幅 ≥7% 占比，%）> 25% 触发熔断A */
+  prevLimitUpBigLossRatePct: number | null;
+  /** 非ST跌停家数（≥15家且呈扩散态势触发熔断A） */
+  limitDownCount: number | null;
+  limitDownSpreading: boolean;
+  /** 连板股整体晋级率（<20% 且最高空间板跌停/核按钮触发熔断B） */
+  streakPromotionRatePct: number | null;
+  highestBoardNuclear: boolean;
+  /** 全市场成交额单日缩量幅度（%），>20% 且处近20日地量且炸板率>40% 触发熔断C */
+  turnoverDropPct: number | null;
+  is20dLowTurnover: boolean;
+  blownBoardRatePct: number | null;
+}
+
+export interface CircuitBreakerRuleHit {
+  code: "A" | "B" | "C";
+  name: string;
+  detail: string;
+}
+
+export interface CircuitBreakerResult {
+  triggered: boolean;
+  triggeredRules: CircuitBreakerRuleHit[];
+  statusLabel: string;
+  forcedMaxPositionPct: number | null; // 触发时强制 0
+}
 
 export interface MarketSentimentMetrics {
   dataDate: string;
   limitUpCount: number | null;
   blownBoardCount: number | null;
+  blownBoardRatePct: number | null;
   limitDownCount: number | null;
   brokenStreakCount: number | null;
+  prevLimitUpBigLossRatePct: number | null;
   highestBoard: number | null;
   promotionRatePct: number | null;
   prevLimitUpOpenPremiumPct: number | null;
   prevLimitUpClosePremiumPct: number | null;
   marketTurnoverBillion: number | null;
-  turnoverDeltaBillion: number | null;
+  turnoverDeltaPct: number | null;
   stage: SentimentStage | null;
   mainVs20cmNote: string;
+  microVsHs300Note?: string;
   provenance: DataProvenance;
 }
 
+/** 第二层：6 维度原始质量分（每项 0–100，按情绪周期动态切换权重折算至 100 分总分） */
 export interface ShortTermScoreInput {
-  themeContinuity: number | null; // 0-20
-  leaderAdvantage: number | null; // 0-20
-  volumePriceSupport: number | null; // 0-15
-  positionAndGap: number | null; // 0-15
-  sentimentFit: number | null; // 0-10
-  netPayoffLiquidity: number | null; // 0-15
-  counterEvidenceRisk: number | null; // 0-5
+  themeContinuity: number | null; // 主升 20 / 分歧修复 20
+  leaderAdvantage: number | null; // 主升 25 / 分歧修复 15
+  volumePriceSupport: number | null; // 主升 15 / 分歧修复 25
+  positionAndGap: number | null; // 主升 15 / 分歧修复 20
+  sentimentFit: number | null; // 主升 10 / 分歧修复 10
+  netPayoffLiquidity: number | null; // 主升 15 / 分歧修复 10
 }
 
+/** 第一层：6 项一票否决淘汰门（布尔值 0/1，任意触发即归零淘汰） */
 export interface ShortTermEliminationFlags {
-  missingRealDataOrAnnouncement: boolean;
-  themeEbbingNoIndependence: boolean;
-  highCrowdedMalignantDivergence: boolean;
-  unreasonablePayoffRatio: boolean;
-  majorRiskOrDelistingOrIlliquid: boolean;
-  unfillableOneWordLimitUp: boolean;
-  thesisFalsifiedByNewEvidence: boolean;
+  missingDataOrFalsified: boolean;
+  complianceOrFundamentalMine: boolean;
+  regulatoryAnomalySuppression: boolean;
+  unfillableOrIlliquid: boolean;
+  ebbingThemeOrCircuitBreaker: boolean;
+  negativeEvPayoff: boolean;
+}
+
+/** 第三层：反向证据与尾部风险仓位系数（独立调节，严禁混入 100 分总分） */
+export interface ShortTermPositionRiskFlags {
+  /** 龙虎榜一日游/量化砸盘席位占比过高或全网热度第一一致加速 -> ×0.5 或放弃 */
+  crowdedHotSeatOrQuant: boolean;
+  /** 是否直接放弃（归零） */
+  abandonDueToCrowding: boolean;
+  /** 跨市场风格逆风：微盘/小盘情绪股遭遇权重抽血日 -> ×0.5 */
+  styleHeadwindDrain: boolean;
+  /** 上方历史巨量套牢区：距前高压力不足 8% 且无增量资金 -> ×0.5 */
+  heavyOverheadTrappedZone: boolean;
+}
+
+export interface ShortTermV11EvaluationResult extends ScoreEvaluationResult {
+  weightRegime: ShortTermWeightRegime;
+  weightRegimeLabel: string;
+  /** 独立第三层：单票风险仓位系数（0 ~ 1.0，不混入 100 分总分） */
+  positionRiskFactor: number;
+  positionRiskNotes: string[];
+  circuitBreakerTriggered: boolean;
+}
+
+/** 次日 09:15–10:00 竞价与盘中三情景预案（If-Then） */
+export interface IntradayThreeScenarios {
+  beatExpectation: string;
+  meetExpectation: string;
+  missExpectation: string;
+  invalidationSignals: string[];
 }
 
 // ============================================================================

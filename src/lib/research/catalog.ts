@@ -32,13 +32,14 @@ export const SYSTEM_META: Record<
 > = {
   "short-term": {
     id: "short-term",
-    shortTitle: "最强交易机会",
-    fullTitle: "A股最强交易机会选股体系 V1.0",
+    shortTitle: "最强交易机会 V1.1",
+    fullTitle: "A股最强交易机会选股体系 V1.1（量化熔断与动态评分版）",
     horizon: "1–5 个交易日",
     href: "/research/short-term",
     badgeTone: "bg-rose-50 text-rose-700 border-rose-200",
-    summary: "先判市场情绪周期，再抓五大资金主攻题材与9类龙头结构，覆盖 A–J 十大模式与 5/20/60/120 日复盘。",
-    primaryOutput: "情绪周期 + 题材TOP5×3 + 模式TOP5 + 综合TOP5/核心TOP3",
+    summary:
+      "先判情绪与空仓熔断红线（允许 0 只输出），再定位五大题材与正交化 M1–M5 策略，执行一票否决门 × 动态权重 100 分 × 独立风险仓位系数及三情景预案。",
+    primaryOutput: "情绪周期与熔断 + 题材TOP5×3 + M1–M5独立池 + 综合TOP3–5（含三情景预案）",
   },
   "value-reval": {
     id: "value-reval",
@@ -148,47 +149,213 @@ export const GOVERNANCE_RULES: Array<{ no: number; title: string; detail: string
   { no: 13, title: "仅投研模拟不代交易", detail: "仅提供投资研究与条件模拟，不自动执行交易，不承诺任何投资收益。" },
 ];
 
-// ---- 体系一：最强交易机会字典 ----
+// ---- 体系一：最强交易机会 V1.1（量化熔断与动态评分版）字典 ----
 
-export const SENTIMENT_STAGES: Array<{
+export interface SentimentStageDef {
   stage: SentimentStage;
+  quantFeatures: string;
+  maxPositionLabel: string;
+  maxPositionPct: number;
+  weightRegime: "uptrend" | "divergence_repair";
   recommendedModes: ShortTermModeId[];
   guidance: string;
-}> = [
-  { stage: "冰点", recommendedModes: ["A", "I"], guidance: "严控仓位，仅观察新题材首板试错与低位独立抗跌先锋。" },
-  { stage: "修复", recommendedModes: ["A", "B", "E", "G"], guidance: "聚焦先于大盘/板块修复的首板1进2、良性炸板反包与断板反包。" },
-  { stage: "发酵", recommendedModes: ["A", "B", "F", "I"], guidance: "主线轮廓初现，优先低位先锋、2进3潜在新龙与20CM弹性机会。" },
-  { stage: "主升", recommendedModes: ["B", "C", "D", "F", "J"], guidance: "龙头强化与容量中军共振，重点参与3进4、空间突破与趋势容量核心。" },
-  { stage: "高潮", recommendedModes: ["J", "H"], guidance: "警惕一致性过强与高位拥挤，禁止盲目接力后排缩量加速。" },
-  { stage: "分歧", recommendedModes: ["C", "E", "G", "H", "J"], guidance: "去弱留强窗口，专注首次良性分歧承接、反包及分歧换手核心。" },
-  { stage: "退潮", recommendedModes: ["I"], guidance: "高位亏钱效应扩散，回避中位跟风，以空仓观察或潜伏新暗线为主。" },
-  { stage: "新旧周期切换", recommendedModes: ["A", "B", "D", "I"], guidance: "老龙头断板阶段，重点捕捉高低切换、潜在卡位龙头与新主线首发。" },
+  isForcedEmpty?: boolean;
+}
+
+export const SENTIMENT_STAGES: SentimentStageDef[] = [
+  {
+    stage: "冰点期",
+    quantFeatures: "涨停 < 35家、昨日涨停溢价率 < -1%、跌停/大面股扩散、连板最高高度压缩",
+    maxPositionLabel: "0%–10%（空仓/极轻仓试错）",
+    maxPositionPct: 10,
+    weightRegime: "divergence_repair",
+    recommendedModes: ["M1", "M4"],
+    guidance: "仅观察独立活口、首板先锋或暗线低位，严控仓位与回撤。",
+  },
+  {
+    stage: "修复期",
+    quantFeatures: "昨日涨停溢价转正、跌停锐减、炸板率回落、出现放量反包或新题材首发",
+    maxPositionLabel: "20%–30%",
+    maxPositionPct: 30,
+    weightRegime: "divergence_repair",
+    recommendedModes: ["M1", "M3", "M4"],
+    guidance: "聚焦首板1进2、低位二次启动与良性炸板/断板反包修复。",
+  },
+  {
+    stage: "发酵/主升期",
+    quantFeatures: "涨停 > 60家、1进2/2进3晋级率抬升、主线梯队完整、成交额温和放大",
+    maxPositionLabel: "50%–80%",
+    maxPositionPct: 80,
+    weightRegime: "uptrend",
+    recommendedModes: ["M1", "M2", "M5"],
+    guidance: "主线连板接力、核心容量中军与 20CM 主升共振，龙头地位权重提升至 25 分。",
+  },
+  {
+    stage: "高潮期",
+    quantFeatures: "涨停 > 90家或核心大面积一字板、情绪指标达近20日极值、全网共识一致",
+    maxPositionLabel: "≤ 30%（只卖不追）",
+    maxPositionPct: 30,
+    weightRegime: "divergence_repair",
+    recommendedModes: ["M4", "M5"],
+    guidance: "严禁追高一致加速板，仅做高标去弱留强或高低切潜伏。",
+  },
+  {
+    stage: "分歧期",
+    quantFeatures: "炸板率 > 35%、中位股掉队/断板增多、核心高位股开板巨震但题材未全线崩塌",
+    maxPositionLabel: "20%–40%",
+    maxPositionPct: 40,
+    weightRegime: "divergence_repair",
+    recommendedModes: ["M3", "M4", "M5"],
+    guidance: "良性分歧换手承接、炸板/断板反包与低位卡位，量价承接权重提升至 25 分。",
+  },
+  {
+    stage: "退潮期",
+    quantFeatures: "昨日涨停开盘溢价 < -1.5% 且收盘持续走弱、跌停家数 ≥ 15家、高标连续核按钮",
+    maxPositionLabel: "0%（强制熔断空仓）",
+    maxPositionPct: 0,
+    weightRegime: "divergence_repair",
+    recommendedModes: [],
+    guidance: "停止一切接力，强制空仓防守；仅记录信号与风险提示，允许 0 只开仓标的。",
+    isForcedEmpty: true,
+  },
 ];
+
+export const CIRCUIT_BREAKER_RULES = [
+  {
+    code: "A" as const,
+    name: "熔断A（亏钱效应失控）",
+    rule: "昨日涨停股今日大面率（跌幅 ≥ 7%）超过 25%，或非ST跌停家数 ≥ 15 家且呈扩散态势",
+  },
+  {
+    code: "B" as const,
+    name: "熔断B（接力生态断裂）",
+    rule: "连板股整体晋级率低于 20%，且前一日最高空间板出现跌停/核按钮（低开超 7% 无承接）",
+  },
+  {
+    code: "C" as const,
+    name: "熔断C（流动性骤缩）",
+    rule: "全市场成交额单日缩量超 20% 且处于近 20 日地量区间，同时炸板率 > 40%",
+  },
+] as const;
+
+export const THEME_POOL_CATEGORIES = [
+  "1. 当前市场最强主线",
+  "2. 正在启动的潜在新主线",
+  "3. 具有产业催化的暗线题材",
+  "4. 首次分歧后可能回流的题材",
+  "5. 未来 1–30 日具有明确催化的题材",
+] as const;
 
 export const SHORT_TERM_MODES: Array<{ id: ShortTermModeId; name: string; focus: string }> = [
-  { id: "A", name: "模式A：首板1进2", focus: "新题材首发、低位主动进攻及具有带动性的个股" },
-  { id: "B", name: "模式B：二板2进3", focus: "同梯队竞争优势明显、具备潜在新龙头属性的个股" },
-  { id: "C", name: "模式C：三板3进4", focus: "题材地位强化、梯队完整、分歧承接较强的个股" },
-  { id: "D", name: "模式D：四板4进5", focus: "市场空间突破、新旧龙头切换及具备超预期表现的个股" },
-  { id: "E", name: "模式E：炸板隔日反包", focus: "良性分歧、收盘承接较强、题材未明显退潮的个股" },
-  { id: "F", name: "模式F：20CM交易机会", focus: "创业板及科创板接力、反包、放量突破与二次启动（与体系四联动）" },
-  { id: "G", name: "模式G：断板反包", focus: "断板后1–3个交易日内具备重新进攻条件的个股" },
-  { id: "H", name: "模式H：低位二次启动", focus: "首次放量启动后经有效整理，再次出现主动进攻迹象" },
-  { id: "I", name: "模式I：明线与暗线低位龙头", focus: "已获资金验证但尚未充分形成市场共识的低位个股" },
-  { id: "J", name: "模式J：非涨停容量核心", focus: "真实产业逻辑、资金承接能力及趋势突破潜力的题材中军" },
+  {
+    id: "M1",
+    name: "M1 首板启动（1进2）",
+    focus: "新题材首发、低位主动进攻且具有板块带动性",
+  },
+  {
+    id: "M2",
+    name: "M2 连板接力（2进3/3进4/4进5）",
+    focus: "同梯队竞争胜出、梯队完整、分歧换手充分且未触发监管异动红线",
+  },
+  {
+    id: "M3",
+    name: "M3 炸板/断板反包",
+    focus: "良性分歧（尾盘承接强、不破关键支撑均线）、断板后 1–3 日具备重新进攻条件且题材未退潮",
+  },
+  {
+    id: "M4",
+    name: "M4 低位二次启动",
+    focus: "首次放量启动后经过有效缩量整理，再次出现放量主动进攻信号",
+  },
+  {
+    id: "M5",
+    name: "M5 非涨停趋势/容量中军",
+    focus: "真实产业逻辑驱动、大资金承接良好、均线多头或临近趋势突破",
+  },
 ];
 
+export const SHORT_TERM_SUB_TAGS = {
+  boardTypes: ["10CM主板", "20CM创业板与科创板", "30CM北交所"] as const,
+  awarenessLevels: ["明线共识", "暗线潜伏"] as const,
+  capSizes: ["小盘情绪", "大盘容量"] as const,
+};
+
+export const THEME_ROLE_GROUPS = {
+  offense: ["空间龙头", "情绪龙头", "题材龙头", "潜在卡位龙头", "补涨龙头"] as ThemeRole[],
+  support: ["换手核心", "容量中军", "趋势核心", "低位先锋"] as ThemeRole[],
+};
+
 export const THEME_ROLES: ThemeRole[] = [
-  "空间龙头",
-  "情绪龙头",
-  "题材龙头",
-  "低位先锋",
-  "换手核心",
-  "容量中军",
-  "趋势核心",
-  "补涨龙头",
-  "潜在卡位龙头",
+  ...THEME_ROLE_GROUPS.offense,
+  ...THEME_ROLE_GROUPS.support,
 ];
+
+export const SHORT_TERM_DYNAMIC_WEIGHTS = {
+  uptrend: {
+    label: "主升期权重（重龙头与进攻）",
+    weights: {
+      themeContinuity: 20,
+      leaderAdvantage: 25,
+      volumePriceSupport: 15,
+      positionAndGap: 15,
+      sentimentFit: 10,
+      netPayoffLiquidity: 15,
+    },
+  },
+  divergence_repair: {
+    label: "分歧/修复期权重（重承接与位置）",
+    weights: {
+      themeContinuity: 20,
+      leaderAdvantage: 15,
+      volumePriceSupport: 25,
+      positionAndGap: 20,
+      sentimentFit: 10,
+      netPayoffLiquidity: 10,
+    },
+  },
+} as const;
+
+export const SHORT_TERM_DIMENSION_SPECS = [
+  {
+    key: "themeContinuity" as const,
+    label: "题材持续性与催化",
+    anchor: "涨停广度、梯队完整性、产业真实性及未来1–30日明确催化",
+  },
+  {
+    key: "leaderAdvantage" as const,
+    label: "龙头地位与竞争优势",
+    anchor: "板块回落时逆势主动性、带动后排能力、卡位辨识度",
+  },
+  {
+    key: "volumePriceSupport" as const,
+    label: "量价结构与分歧承接",
+    anchor: "换手充分度、开板回封速度、分时承接（不破VWAP/前收）、抛压轻重",
+  },
+  {
+    key: "positionAndGap" as const,
+    label: "股价位置与预期差",
+    anchor: "筹码拥挤度（热榜/获利盘压力）、相对空间高度、认知差",
+  },
+  {
+    key: "sentimentFit" as const,
+    label: "情绪周期适配度",
+    anchor: "该个股策略模式是否严格匹配当前市场阶段",
+  },
+  {
+    key: "netPayoffLiquidity" as const,
+    label: "可执行净盈亏比与流动性",
+    anchor: "次日合理成交概率、成交容量、上方强压力位空间与止损距离比",
+  },
+] as const;
+
+export const SHORT_TERM_VETO_GATES = [
+  { key: "missingDataOrFalsified" as const, label: "1. 数据与逻辑缺失：缺少真实行情/公告证据，或原逻辑已被新证据证伪" },
+  { key: "complianceOrFundamentalMine" as const, label: "2. 合规与基本面雷：ST/*ST、退市风险、重要股东大额减持、监管问询/立案" },
+  { key: "regulatoryAnomalySuppression" as const, label: "3. 监管异动压制：已触发或次日大概率触发交易所“严重异常波动”红线" },
+  { key: "unfillableOrIlliquid" as const, label: "4. 不可成交与流动性风险：一字涨停无法合理买入、日均成交额过低或预期无量封死" },
+  { key: "ebbingThemeOrCircuitBreaker" as const, label: "5. 周期与退潮否决：所属题材明确退潮且失去独立性，或市场触发空仓熔断红线" },
+  { key: "negativeEvPayoff" as const, label: "6. 负期望结构：合理买入上限至最近强压力位净盈亏比 < 1.5" },
+] as const;
 
 // ---- 体系二：未定价价值重估字典 ----
 
