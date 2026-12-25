@@ -1,0 +1,97 @@
+@import "tailwindcss";
+
+:root {
+  --bg-canvas: #f3f5f8;
+  --bg-surface: #ffffff;
+  --bg-subtle: #f8fafc;
+  --border-subtle: #e5e9f0;
+  --border-strong: #cbd5e1;
+
+  --text-primary: #0f172a;
+  --text-secondary: #475569;
+  --text-muted: #64748b;
+
+  --brand: #1e40af;
+  --brand-hover: #1d4ed8;
+  --brand-soft: #eff6ff;
+
+  /* A股红涨绿跌配色（户外亮光高对比度） */
+  --stock-up: #dc2626;
+  --stock-up-bg: #fef2f2;
+  --stock-down: #059669;
+  --stock-down-bg: #ecfdf5;
+  --stock-flat: #475569;
+  --stock-flat-bg: #f1f5f9;
+}
+
+@layer base {
+  html {
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    -webkit-tap-highlight-color: transparent;
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB",
+      "Microsoft YaHei", "Noto Sans SC", "Helvetica Neue", Arial, sans-serif;
+  }
+
+  body {
+    min-height: 100dvh;
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    overflow-x: hidden;
+  }
+
+  button,
+  a {
+    touch-action: manipulation;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* 隐藏横向胶囊条滚动条，保留顺滑触摸滑动 */
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+/* 手机端表格首列吸左的微妙分隔阴影 */
+.sticky-col-shadow {
+  box-shadow: 6px 0 12px -6px rgba(15, 23, 42, 0.14);
+}
+
+/* iOS 安全区域适配 */
+.pb-safe {
+  padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+}
+
+.pb-nav-safe {
+  padding-bottom: calc(4.75rem + env(safe-area-inset-bottom));
+}
+
+@media (min-width: 768px) {
+  .pb-nav-safe {
+    padding-bottom: 2.5rem;
+  }
+}
+
+/* 抽屉进场动效 */
+@keyframes sheet-up {
+  from {
+    transform: translateY(28px);
+    opacity: 0;
+  }
+  to {
+    transform: translateY(0);
+    opacity: 1;
+  }
+}
+
+.animate-sheet-up {
+  animation: sheet-up 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+}
