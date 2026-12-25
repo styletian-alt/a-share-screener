@@ -5,6 +5,7 @@ export const FUYAO_DEFAULT_BASE_URL = "https://fuyao.aicubes.cn";
 export const FUYAO_PRICES_SNAPSHOT_PATH = "/api/a-share/prices/snapshot";
 export const FUYAO_VALUATIONS_SNAPSHOT_PATH = "/api/a-share/valuations/snapshot";
 export const FUYAO_HISTORICAL_BATCH_PATH = "/api/a-share/prices/historical-batch";
+export const FUYAO_FINANCIAL_INDICATORS_PATH = "/api/a-share/financials/indicators";
 
 const DEFAULT_ALLOWED_HOST_PATTERNS = [
   "fuyao.aicubes.cn",
@@ -48,7 +49,7 @@ export function parseAuthMode(raw: string | undefined): ThsAuthMode {
 }
 
 export function parseDataMode(raw: string | undefined | null): DataMode {
-  return raw?.trim().toLowerCase() === "auto" ? "auto" : "mock";
+  return raw?.trim().toLowerCase() === "mock" ? "mock" : "auto";
 }
 
 export function readThsServerConfig(): ResolvedThsServerConfig {

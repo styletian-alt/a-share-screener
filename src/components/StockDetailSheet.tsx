@@ -1,7 +1,7 @@
 "use client";
 
-import React, { useEffect } from "react";
-import { Bookmark, Check, Columns2, X } from "lucide-react";
+import React, { useEffect, useState } from "react";
+import { Bookmark, Check, Columns2, Loader2, X } from "lucide-react";
 import {
   BOARD_FULL_LABELS,
   formatAmount,
@@ -19,6 +19,17 @@ import { useAppState } from "./AppStateProvider";
 import { RangeBar52w } from "./RangeBar52w";
 import { Sparkline } from "./Sparkline";
 
+interface LazyFinancialsState {
+  code: string;
+  loading: boolean;
+  reportPeriod: string | null;
+  weightedAvgRoe: number | null;
+  deductWeightedAvgRoe: number | null;
+  grossMargin: number | null;
+  netMargin: number | null;
+  notice: string | null;
+}
+
 export function StockDetailSheet() {
   const {
     selectedStock,
@@ -31,6 +42,8 @@ export function StockDetailSheet() {
     meta,
   } = useAppState();
 
+  const [lazyFin, setLazyFin] = useState<LazyFinancialsState | null>(null);
+
   useEffect(() => {
     if (!selectedStock) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -40,7 +53,69 @@ export function StockDetailSheet() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [selectedStock, closeStockDetail]);
 
+  // 实时模式下按需懒加载单股 ROE / 扣非 ROE / 毛利率 / 净利率（带服务端 12h 缓存）
+  useEffect(() => {
+    if (!selectedStock || meta.source !== "ths" || selectedStock.isDemoPlaceholder) {
+      return;
+    }
+    const targetCode = selectedStock.code;
+    let cancelled = false;
+    const controller = new AbortController();
+
+    async function loadFinancials() {
+      setLazyFin({
+        code: targetCode,
+        loading: true,
+        reportPeriod: null,
+        weightedAvgRoe: null,
+        deductWeightedAvgRoe: null,
+        grossMargin: null,
+        netMargin: null,
+        notice: null,
+      });
+      try {
+        const res = await fetch(`/api/stocks/${encodeURIComponent(targetCode)}/financials`, {
+          signal: controller.signal,
+        });
+        const data = (await res.json()) as {
+          ok?: boolean;
+          reportPeriod?: string | null;
+          weightedAvgRoe?: number | null;
+          deductWeightedAvgRoe?: number | null;
+          grossMargin?: number | null;
+          netMargin?: number | null;
+          notice?: string;
+        };
+        if (cancelled) return;
+        setLazyFin({
+          code: targetCode,
+          loading: false,
+          reportPeriod: data.reportPeriod ?? null,
+          weightedAvgRoe: data.weightedAvgRoe ?? null,
+          deductWeightedAvgRoe: data.deductWeightedAvgRoe ?? null,
+          grossMargin: data.grossMargin ?? null,
+          netMargin: data.netMargin ?? null,
+          notice: data.notice ?? null,
+        });
+      } catch {
+        if (cancelled) return;
+        setLazyFin((prev) =>
+          prev && prev.code === targetCode ? { ...prev, loading: false } : prev
+        );
+      }
+    }
+
+    void loadFinancials();
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [selectedStock, meta.source]);
+
   if (!selectedStock) return null;
+
+  const activeLazyFin = lazyFin && lazyFin.code === selectedStock.code ? lazyFin : null;
+  const resolvedRoe = selectedStock.roe ?? activeLazyFin?.weightedAvgRoe ?? null;
 
   const isWatched = watchlistIds.includes(selectedStock.code);
   const isCompared = compareIds.includes(selectedStock.code);
@@ -59,13 +134,27 @@ export function StockDetailSheet() {
       value: formatPct(selectedStock.dividendYield, false),
     },
     {
-      label: "ROE",
-      value: selectedStock.roe === null ? "--" : `${selectedStock.roe.toFixed(1)}%`,
+      label: activeLazyFin?.reportPeriod ? `ROE (${activeLazyFin.reportPeriod})` : "ROE",
+      value: activeLazyFin?.loading
+        ? "加载中..."
+        : resolvedRoe === null
+        ? "--"
+        : `${resolvedRoe.toFixed(1)}%`,
       tone:
-        selectedStock.roe !== null && selectedStock.roe >= 15
+        resolvedRoe !== null && resolvedRoe >= 15
           ? "text-red-600 font-semibold"
           : undefined,
     },
+    ...(activeLazyFin?.deductWeightedAvgRoe !== null &&
+    activeLazyFin?.deductWeightedAvgRoe !== undefined
+      ? [{ label: "扣非 ROE", value: `${activeLazyFin.deductWeightedAvgRoe.toFixed(1)}%` }]
+      : []),
+    ...(activeLazyFin?.grossMargin !== null && activeLazyFin?.grossMargin !== undefined
+      ? [{ label: "销售毛利率", value: `${activeLazyFin.grossMargin.toFixed(1)}%` }]
+      : []),
+    ...(activeLazyFin?.netMargin !== null && activeLazyFin?.netMargin !== undefined
+      ? [{ label: "销售净利率", value: `${activeLazyFin.netMargin.toFixed(1)}%` }]
+      : []),
     ...(selectedStock.psTtm !== undefined && selectedStock.psTtm !== null
       ? [{ label: "PS (TTM)", value: formatRatio(selectedStock.psTtm) }]
       : []),
@@ -174,12 +263,12 @@ export function StockDetailSheet() {
                 height={48}
                 showEndDot
               />
-              <span className="text-[10px] text-slate-500">
+              <span className="text-xs text-slate-500">
                 {selectedStock.sparkline5d.length >= 2
-                  ? meta.source === "ths"
+                  ? meta.source === "ths" || meta.source === "public_live"
                     ? "近 5 日前复权走势"
                     : "近 5 日模拟走势"
-                  : "未开启历史日 K 补全"}
+                  : "暂无近 5 日走势"}
               </span>
             </div>
           </div>
@@ -209,12 +298,21 @@ export function StockDetailSheet() {
             ))}
           </div>
 
-          <p className="text-[11px] leading-relaxed text-slate-500">
-            数据来源：{meta.source === "ths" ? "同花顺 API 服务端接口" : "内置演示快照（非实时行情）"} ·
-            更新时间：{meta.asOfLabel}
-            {selectedStock.isDemoPlaceholder
-              ? "。该标的为虚构风险/停牌样本，仅用于演示一键过滤功能。"
-              : "。"}
+          <p className="text-xs leading-relaxed text-slate-500">
+            {activeLazyFin?.loading ? (
+              <span className="mr-1 inline-flex items-center gap-1 text-blue-600">
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                正在按需拉取同花顺官方财务指标...
+              </span>
+            ) : null}
+            数据来源：
+            {meta.source === "ths"
+              ? "同花顺官方免费 API + 公开行情补齐"
+              : meta.source === "public_live"
+              ? "公开实时 A 股行情"
+              : "内置演示快照（非实时）"}{" "}
+            · 更新时间：{meta.asOfLabel}
+            {activeLazyFin?.notice ? ` · ${activeLazyFin.notice}` : ""}
           </p>
         </div>
 

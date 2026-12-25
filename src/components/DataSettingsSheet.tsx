@@ -142,8 +142,8 @@ function DataSettingsPanel() {
           {/* 当前运行状态 */}
           <div
             className={cn(
-              "rounded-xl border p-3 text-xs",
-              meta.source === "ths"
+              "rounded-xl border p-3.5 text-sm",
+              meta.source === "ths" || meta.source === "public_live"
                 ? "border-emerald-200 bg-emerald-50/70 text-emerald-900"
                 : meta.fallbackUsed
                 ? "border-amber-200 bg-amber-50/80 text-amber-900"
@@ -152,22 +152,27 @@ function DataSettingsPanel() {
           >
             <div className="flex items-center justify-between gap-2 font-semibold">
               <span className="inline-flex items-center gap-1.5">
-                {meta.source === "ths" ? (
-                  <CheckCircle2 className="h-4 w-4 text-emerald-600" />
+                {meta.source === "ths" || meta.source === "public_live" ? (
+                  <CheckCircle2 className="h-4.5 w-4.5 text-emerald-600" />
                 ) : meta.fallbackUsed ? (
-                  <AlertTriangle className="h-4 w-4 text-amber-600" />
+                  <AlertTriangle className="h-4.5 w-4.5 text-amber-600" />
                 ) : (
-                  <Database className="h-4 w-4 text-blue-600" />
+                  <Database className="h-4.5 w-4.5 text-blue-600" />
                 )}
-                当前来源：{meta.source === "ths" ? "同花顺 API 实时/代理" : "内置演示快照（A 方案）"}
+                当前来源：
+                {meta.source === "ths"
+                  ? "同花顺官方免费 API + 公开行情补齐"
+                  : meta.source === "public_live"
+                  ? "免 Key 公开实时 A 股行情"
+                  : "内置演示快照"}
               </span>
               <span className="tabular-nums opacity-80">{meta.totalCount} 只标的</span>
             </div>
             {meta.fallbackReason ? (
-              <p className="mt-1.5 text-[11px] leading-relaxed">{meta.fallbackReason}</p>
+              <p className="mt-1.5 text-xs leading-relaxed">{meta.fallbackReason}</p>
             ) : (
-              <p className="mt-1 text-[11px] opacity-85">
-                快照时间：{meta.asOfLabel}（{meta.marketStatusLabel}）
+              <p className="mt-1 text-xs opacity-90">
+                更新时间：{meta.asOfLabel}（{meta.marketStatusLabel}）
                 {meta.latencyMs !== undefined ? ` · 耗时 ${meta.latencyMs}ms` : ""}
               </p>
             )}
@@ -351,8 +356,17 @@ function DataSettingsPanel() {
                 </div>
               </div>
 
-              <p className="text-[10px] leading-relaxed text-amber-700 bg-amber-50 rounded-lg px-2.5 py-2 border border-amber-200/70">
-                安全提示：官方 API Key 可在 <code className="font-mono">fuyao.aicubes.cn/admin/</code> 获取；公网默认仅允许访问白名单域名（<code className="font-mono">fuyao.aicubes.cn / *.aicubes.cn / *.10jqka.com.cn / *.51ifind.com</code> 及环境变量域名），切勿在公共设备填写生产密钥。
+              <p className="text-xs leading-relaxed text-amber-900 bg-amber-50 rounded-lg px-3 py-2.5 border border-amber-200/70">
+                免费领取同花顺官方 API Key：前往{" "}
+                <a
+                  href="https://fuyao.aicubes.cn/admin/"
+                  target="_blank"
+                  rel="noreferrer"
+                  className="font-bold text-blue-700 underline underline-offset-2"
+                >
+                  fuyao.aicubes.cn/admin/
+                </a>{" "}
+                免费创建 <code className="font-mono">X-api-key</code> 并填入上方或本地 <code className="font-mono">.env.local</code>，即可激活同花顺官方估值与单股 ROE/毛利率；未填 Key 时系统仍自动展示真实公开实时行情。
               </p>
             </div>
           ) : null}

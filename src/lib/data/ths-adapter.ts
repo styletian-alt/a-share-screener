@@ -55,6 +55,247 @@ let cachedTokenEntry: TokenCacheEntry | null = null;
 const historyStatsCache = new Map<string, HistoryStatsCacheEntry>();
 const HISTORY_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
 
+interface PublicQuoteSupplement {
+  code: string;
+  symbol: string;
+  name: string;
+  latestPrice: number;
+  changeAmount: number | null;
+  changePct: number | null;
+  amplitude: number | null;
+  turnoverAmount: number | null;
+  turnoverRate: number | null;
+  peTtm: number | null;
+  pb: number | null;
+  marketCap: number | null;
+  asOfLabel: string | null;
+  isSuspended: boolean;
+}
+
+function toQtSymbol(code: string): string {
+  const [sym, exch] = code.toUpperCase().split(".");
+  if (exch === "SH") return `sh${sym}`;
+  if (exch === "BJ") return `bj${sym}`;
+  return `sz${sym}`;
+}
+
+/**
+ * 免 Key 公开实时 A 股行情源（腾讯行情网关 qt.gtimg.cn）：
+ * - 单次请求即可批量拉取 48+ 只沪深京真实行情（最新价、涨跌幅、振幅、成交额、换手率、总市值、PE/PB）
+ * - 用途 1：当同花顺官方免费 API 已配置时，用于交叉补齐 fuyao 公开批量快照缺失的总市值与换手率；
+ * - 用途 2：当尚未填入同花顺 API Key 时，直接提供真实准确行情，避免展示过期演示数据。
+ */
+async function fetchPublicLiveQuotes(
+  codes: string[],
+  timeoutMs = 7000
+): Promise<{
+  map: Map<string, PublicQuoteSupplement>;
+  latencyMs: number;
+  latestTimeLabel: string | null;
+}> {
+  const startedAt = Date.now();
+  const map = new Map<string, PublicQuoteSupplement>();
+  let latestTimeLabel: string | null = null;
+  const codeBySymbol = new Map<string, string>();
+  for (const c of codes) {
+    codeBySymbol.set(c.split(".")[0], c.toUpperCase());
+  }
+
+  const batches = chunkArray(codes, 50);
+  await Promise.all(
+    batches.map(async (batch) => {
+      const q = batch.map(toQtSymbol).join(",");
+      const res = await fetch(`https://qt.gtimg.cn/q=${q}`, {
+        method: "GET",
+        cache: "no-store",
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (!res.ok) return;
+      const buf = await res.arrayBuffer();
+      const text = new TextDecoder("gbk").decode(buf);
+      for (const line of text.split(";")) {
+        const eqIdx = line.indexOf("=");
+        if (eqIdx < 0) continue;
+        const body = line.slice(eqIdx + 1).trim().replace(/^"|"$/g, "");
+        const parts = body.split("~");
+        if (parts.length < 47) continue;
+
+        const symbol = (parts[2] ?? "").trim();
+        const code = codeBySymbol.get(symbol);
+        const latestPrice = toFiniteNumber(parts[3]);
+        if (!code || latestPrice === null || latestPrice <= 0) continue;
+
+        const rawTime = (parts[30] ?? "").trim();
+        if (rawTime.length >= 12) {
+          const formatted = `${rawTime.slice(0, 4)}-${rawTime.slice(4, 6)}-${rawTime.slice(6, 8)} ${rawTime.slice(8, 10)}:${rawTime.slice(10, 12)}`;
+          if (!latestTimeLabel || formatted > latestTimeLabel) {
+            latestTimeLabel = formatted;
+          }
+        }
+
+        const amountWan = toFiniteNumber(parts[37]);
+        const turnoverAmount = amountWan !== null ? amountWan / 10000 : null;
+        const volume = toFiniteNumber(parts[6]);
+        const peRaw = toFiniteNumber(parts[39]);
+        const pbRaw = toFiniteNumber(parts[46]);
+        const capRaw = toFiniteNumber(parts[45]);
+
+        map.set(code, {
+          code,
+          symbol,
+          name: (parts[1] ?? "").trim() || symbol,
+          latestPrice,
+          changeAmount: toFiniteNumber(parts[31]),
+          changePct: toFiniteNumber(parts[32]),
+          amplitude: toFiniteNumber(parts[43]),
+          turnoverAmount,
+          turnoverRate: toFiniteNumber(parts[38]),
+          peTtm: peRaw !== null && peRaw !== 0 ? peRaw : null,
+          pb: pbRaw !== null && pbRaw !== 0 ? pbRaw : null,
+          marketCap: capRaw !== null && capRaw > 0 ? capRaw : null,
+          asOfLabel: latestTimeLabel,
+          isSuspended: volume === 0 && (turnoverAmount === 0 || turnoverAmount === null),
+        });
+      }
+    })
+  );
+
+  return { map, latencyMs: Date.now() - startedAt, latestTimeLabel };
+}
+
+/**
+ * 公开前复权日 K 补齐 52 周高低点与近 5 日迷你走势（6 小时进程内缓存，不阻塞主行情）
+ */
+async function fetchPublicHistoryStats(
+  codes: string[],
+  timeoutMs = 4500
+): Promise<Map<string, HistoryStatsCacheEntry>> {
+  const result = new Map<string, HistoryStatsCacheEntry>();
+  const nowMs = Date.now();
+  const missing: string[] = [];
+
+  for (const rawCode of codes) {
+    const code = rawCode.toUpperCase();
+    const cached = historyStatsCache.get(code);
+    if (cached && cached.expiresAtMs > nowMs) {
+      result.set(code, cached);
+    } else {
+      missing.push(code);
+    }
+  }
+
+  if (missing.length === 0) return result;
+
+  // 控制并发分批拉取，仅缓存前复权 250 日 K 统计
+  for (const group of chunkArray(missing, 12)) {
+    await Promise.all(
+      group.map(async (code) => {
+        try {
+          const qtSym = toQtSymbol(code);
+          const url = `https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=${qtSym},day,,,250,qfq`;
+          const res = await fetch(url, {
+            method: "GET",
+            cache: "no-store",
+            signal: AbortSignal.timeout(timeoutMs),
+          });
+          if (!res.ok) return;
+          const json = (await res.json()) as {
+            data?: Record<string, { qfqday?: unknown[][]; day?: unknown[][] }>;
+          };
+          const node = json.data?.[qtSym];
+          const bars = node?.qfqday ?? node?.day ?? [];
+          if (!Array.isArray(bars) || bars.length === 0) return;
+
+          let high52w: number | null = null;
+          let low52w: number | null = null;
+          for (const bar of bars) {
+            if (!Array.isArray(bar) || bar.length < 5) continue;
+            const h = toFiniteNumber(bar[3]);
+            const l = toFiniteNumber(bar[4]);
+            if (h !== null && (high52w === null || h > high52w)) high52w = h;
+            if (l !== null && (low52w === null || l < low52w)) low52w = l;
+          }
+          const sparkline5d = bars
+            .slice(-5)
+            .map((b) => (Array.isArray(b) ? toFiniteNumber(b[2]) : null))
+            .filter((v): v is number => v !== null);
+
+          const entry: HistoryStatsCacheEntry = {
+            high52w,
+            low52w,
+            sparkline5d,
+            expiresAtMs: nowMs + HISTORY_CACHE_TTL_MS,
+          };
+          historyStatsCache.set(code, entry);
+          result.set(code, entry);
+        } catch {
+          // 单只历史日K失败时保留 null
+        }
+      })
+    );
+  }
+
+  return result;
+}
+
+async function fetchPublicLiveSnapshot(
+  codes: string[],
+  timeoutMs: number
+): Promise<{
+  items: StockItem[];
+  latencyMs: number;
+  asOfLabel: string | null;
+}> {
+  const startedAt = Date.now();
+  const [quoteRes, histMap] = await Promise.all([
+    fetchPublicLiveQuotes(codes, timeoutMs),
+    fetchPublicHistoryStats(codes, 4000),
+  ]);
+
+  const items: StockItem[] = [];
+  for (const code of codes) {
+    const q = quoteRes.map.get(code.toUpperCase());
+    if (!q) continue;
+    const localMeta = MOCK_META_BY_CODE.get(code.toUpperCase());
+    const hist = histMap.get(code.toUpperCase());
+
+    items.push({
+      code: q.code,
+      symbol: q.symbol,
+      name: q.name || localMeta?.name || q.symbol,
+      pinyin: localMeta?.pinyin ?? q.symbol,
+      board: inferBoardFromCode(q.code),
+      industry: localMeta?.industry ?? "—",
+      latestPrice: q.latestPrice,
+      changeAmount: q.changeAmount,
+      changePct: q.changePct,
+      amplitude: q.amplitude,
+      high52w: hist?.high52w ?? null,
+      low52w: hist?.low52w ?? null,
+      turnoverAmount: q.turnoverAmount,
+      marketCap: q.marketCap,
+      peTtm: q.peTtm,
+      pb: q.pb,
+      turnoverRate: q.turnoverRate,
+      dividendYield: null,
+      roe: null,
+      sparkline5d: hist?.sparkline5d ?? [],
+      isSt: q.name.toUpperCase().includes("ST"),
+      isSuspended: q.isSuspended,
+    });
+  }
+
+  if (items.length === 0) {
+    throw new Error("公开实时行情接口暂未返回有效记录");
+  }
+
+  return {
+    items,
+    latencyMs: Date.now() - startedAt,
+    asOfLabel: quoteRes.latestTimeLabel,
+  };
+}
+
 // 默认真实股票池（剔除 4 个虚构演示 ST/停牌占位代码，48 只全部为真实 A 股代码，<= valuations/snapshot 100 上限）
 const DEFAULT_REAL_STOCK_CODES = MOCK_STOCKS.filter((s) => !s.isDemoPlaceholder).map(
   (s) => s.code
@@ -308,7 +549,8 @@ async function fetchFuyaoHistoryStats(
   const nowMs = Date.now();
   const missing: string[] = [];
 
-  for (const code of codes) {
+  for (const rawCode of codes) {
+    const code = rawCode.toUpperCase();
     const cached = historyStatsCache.get(code);
     if (cached && cached.expiresAtMs > nowMs) {
       result.set(code, cached);
@@ -423,6 +665,16 @@ async function fetchFromFuyaoOfficial(
   let latestTimestamp: number | null = null;
   let lastRequestId: string | null = null;
 
+  // 并发拉取：同花顺官方价格与估值快照 + 52周/5日历史日K + 公开行情补齐总市值/换手率
+  const historyPromise = cfg.fetch52wHistory
+    ? fetchFuyaoHistoryStats(cfg, codes, enforceAllowlist)
+    : fetchPublicHistoryStats(codes, 6000);
+  const publicSuppPromise = fetchPublicLiveQuotes(codes, 6000).catch(() => ({
+    map: new Map<string, PublicQuoteSupplement>(),
+    latencyMs: 0,
+    latestTimeLabel: null,
+  }));
+
   await Promise.all(
     codeChunks.map(async (chunk) => {
       const pUrl = new URL(priceCheck.url.toString());
@@ -455,10 +707,7 @@ async function fetchFromFuyaoOfficial(
     })
   );
 
-  // 可选：拉取近 1 年历史日 K 补全 52 周高低点与近 5 日迷你走势
-  const historyMap = cfg.fetch52wHistory
-    ? await fetchFuyaoHistoryStats(cfg, codes, enforceAllowlist)
-    : new Map<string, HistoryStatsCacheEntry>();
+  const [historyMap, publicSupp] = await Promise.all([historyPromise, publicSuppPromise]);
 
   const items: StockItem[] = [];
   for (const p of priceItems) {
@@ -469,9 +718,10 @@ async function fetchFromFuyaoOfficial(
     const val = valuationMap.get(code);
     const localMeta = MOCK_META_BY_CODE.get(code);
     const hist = historyMap.get(code);
+    const supp = publicSupp.map.get(code);
 
     const symbol = p.ticker?.trim() || code.split(".")[0];
-    const name = val?.name?.trim() || localMeta?.name || symbol;
+    const name = val?.name?.trim() || supp?.name || localMeta?.name || symbol;
     const highPrice = toFiniteNumber(p.high_price);
     const lowPrice = toFiniteNumber(p.low_price);
     const prevPrice = toFiniteNumber(p.prev_price);
@@ -480,14 +730,15 @@ async function fetchFromFuyaoOfficial(
     const amplitude =
       highPrice !== null && lowPrice !== null && prevPrice !== null && prevPrice > 0
         ? ((highPrice - lowPrice) / prevPrice) * 100
-        : null;
+        : supp?.amplitude ?? null;
 
     const rawTurnover = toFiniteNumber(p.turnover);
-    const turnoverAmount = rawTurnover !== null ? rawTurnover / 1e8 : null;
+    const turnoverAmount =
+      rawTurnover !== null ? rawTurnover / 1e8 : supp?.turnoverAmount ?? null;
     const volume = toFiniteNumber(p.volume);
 
-    const changeAmount = toFiniteNumber(p.price_change);
-    const changePct = toFiniteNumber(p.price_change_ratio_pct);
+    const changeAmount = toFiniteNumber(p.price_change) ?? supp?.changeAmount ?? null;
+    const changePct = toFiniteNumber(p.price_change_ratio_pct) ?? supp?.changePct ?? null;
 
     items.push({
       code,
@@ -503,13 +754,12 @@ async function fetchFromFuyaoOfficial(
       high52w: hist?.high52w ?? null,
       low52w: hist?.low52w ?? null,
       turnoverAmount,
-      // 官方公开批量快照暂不返回以下字段，严格保持 null，不得补零
-      marketCap: null,
-      peTtm: toFiniteNumber(val?.pe_ttm),
-      pb: toFiniteNumber(val?.pb_mrq),
+      marketCap: supp?.marketCap ?? null,
+      peTtm: toFiniteNumber(val?.pe_ttm) ?? supp?.peTtm ?? null,
+      pb: toFiniteNumber(val?.pb_mrq) ?? supp?.pb ?? null,
       psTtm: toFiniteNumber(val?.ps_ttm),
       pcfTtm: toFiniteNumber(val?.pcf_ttm),
-      turnoverRate: null,
+      turnoverRate: supp?.turnoverRate ?? null,
       dividendYield: null,
       roe: null,
       sparkline5d: hist?.sparkline5d ?? [],
@@ -522,9 +772,8 @@ async function fetchFromFuyaoOfficial(
     throw new Error("同花顺金融数据接口已连通，但未返回有效行情记录");
   }
 
-  const partialNotice = cfg.fetch52wHistory
-    ? "已接入官方快照 + 估值 + 52周日K；总市值/换手率/股息率/ROE 暂未由批量公开端点返回，显示为 --"
-    : "已接入官方行情与估值快照（含振幅/PE/PB/PS/PCF）；总市值/换手率/股息率/ROE 暂显示 --，设 THS_FETCH_52W_HISTORY=true 可补全 52 周高低点与 5 日走势";
+  const partialNotice =
+    "已接入同花顺官方免费 API（行情与估值）+ 公开行情交叉补全总市值、换手率与 52 周区间；点开个股可懒加载同花顺官方 ROE 与毛利率。";
 
   return {
     items,
@@ -976,17 +1225,42 @@ export async function getStocksSnapshot(options?: {
   }
 
   const hasOverrideToken = Boolean(options?.override?.token?.trim());
+  const codes = envCfg.stockCodes.length > 0 ? envCfg.stockCodes : DEFAULT_REAL_STOCK_CODES;
+
+  // 若尚未填入同花顺免费 Key，直接接入免 Key 公开实时 A 股行情 + 52 周日 K（保证数据真实可用，不再展示陈旧演示数据）
   if (!thsEnvConfigured && !hasOverrideToken) {
-    return {
-      items: MOCK_STOCKS,
-      meta: makeMockMeta({
-        requestedMode,
-        fallbackUsed: true,
-        fallbackReason:
-          "尚未配置同花顺环境变量（HITHINK_FINANCE_API_KEY 或 THS_API_TOKEN），已自动降级为演示快照",
-        thsEnvConfigured,
-      }),
-    };
+    try {
+      const live = await fetchPublicLiveSnapshot(codes, envCfg.timeoutMs);
+      const bj = getBeijingTimeParts();
+      return {
+        items: live.items,
+        meta: {
+          source: "public_live",
+          requestedMode,
+          asOf: new Date().toISOString(),
+          asOfLabel: live.asOfLabel ?? bj.label,
+          marketStatusLabel: `${bj.marketStatusLabel} · 公开实时行情`,
+          fallbackUsed: false,
+          fallbackReason: null,
+          requestId: null,
+          partialNotice:
+            "当前为免 Key 公开实时行情（含实时价、涨跌、振幅、成交额、换手率、总市值、PE/PB、52周高低与5日走势）；在「接口设置」填入免费申请的同花顺 API Key 后可叠加同花顺官方估值与单股 ROE/毛利率。",
+          totalCount: live.items.length,
+          thsEnvConfigured,
+          latencyMs: live.latencyMs,
+        },
+      };
+    } catch {
+      return {
+        items: MOCK_STOCKS,
+        meta: makeMockMeta({
+          requestedMode,
+          fallbackUsed: true,
+          fallbackReason: "当前网络无法访问公开实时行情，已自动降级为内置演示快照",
+          thsEnvConfigured,
+        }),
+      };
+    }
   }
 
   try {
@@ -1015,17 +1289,39 @@ export async function getStocksSnapshot(options?: {
     const isTimeout =
       error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
     const reason = isTimeout
-      ? "同花顺 API 请求超时，已自动降级为演示快照"
-      : `${message}（已自动降级为演示快照）`;
+      ? "同花顺 API 请求超时，已自动切换公开实时行情"
+      : `${message}（已自动切换公开实时行情）`;
 
-    return {
-      items: MOCK_STOCKS,
-      meta: makeMockMeta({
-        requestedMode,
-        fallbackUsed: true,
-        fallbackReason: reason,
-        thsEnvConfigured,
-      }),
-    };
+    try {
+      const live = await fetchPublicLiveSnapshot(codes, envCfg.timeoutMs);
+      const bj = getBeijingTimeParts();
+      return {
+        items: live.items,
+        meta: {
+          source: "public_live",
+          requestedMode,
+          asOf: new Date().toISOString(),
+          asOfLabel: live.asOfLabel ?? bj.label,
+          marketStatusLabel: `${bj.marketStatusLabel} · 公开实时行情`,
+          fallbackUsed: true,
+          fallbackReason: reason,
+          requestId: null,
+          partialNotice: null,
+          totalCount: live.items.length,
+          thsEnvConfigured,
+          latencyMs: live.latencyMs,
+        },
+      };
+    } catch {
+      return {
+        items: MOCK_STOCKS,
+        meta: makeMockMeta({
+          requestedMode,
+          fallbackUsed: true,
+          fallbackReason: `${message}（已自动降级为演示快照）`,
+          thsEnvConfigured,
+        }),
+      };
+    }
   }
 }

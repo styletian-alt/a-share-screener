@@ -1,0 +1,440 @@
+import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { getStocksSnapshot } from "@/lib/data/ths-adapter";
+import { SYSTEM_META } from "./catalog";
+import {
+  getBeijingNowInfo,
+  getPrimaryDataFromDailyFile,
+  readDailyScansInRange,
+  type DailyScanFile,
+} from "./daily-scan-store";
+import type { LiveRecommendationItem } from "./recommendation-engine";
+import type { SystemId } from "./types";
+
+export type ReviewPeriodKind = "weekly" | "monthly";
+
+export type ReviewItemStatus =
+  | "hit_take_profit"
+  | "hit_stop_loss"
+  | "realized_gain"
+  | "realized_loss"
+  | "pending_t1";
+
+export interface ReviewedPickDetail {
+  scanDate: string;
+  slot: string;
+  systemId: SystemId;
+  systemTitle: string;
+  code: string;
+  name: string;
+  boardLabel: string;
+  sector: string;
+  scanClose: number;
+  takeProfitPrice: number;
+  stopLossPrice: number;
+  latestPrice: number | null;
+  latestMarketDate: string;
+  /** 扣除 0.25% 双边成本后的模拟净收益率(%)，未满 T+1 时严格为 null */
+  netReturnPct: number | null;
+  status: ReviewItemStatus;
+  statusLabel: string;
+}
+
+export interface SystemReviewSummary {
+  systemId: SystemId;
+  title: string;
+  totalPicks: number;
+  verifiedT1Count: number;
+  pendingT1Count: number;
+  winCount: number;
+  hitTpCount: number;
+  hitSlCount: number;
+  winRatePct: number | null;
+  avgNetReturnPct: number | null;
+}
+
+export interface PeriodReviewReport {
+  id: string;
+  periodKind: ReviewPeriodKind;
+  periodLabel: string; // 如 "2026-12 月度复盘" 或 "2026-12-21 ~ 2026-12-26 周六复盘"
+  startDate: string;
+  endDate: string;
+  generatedAt: string;
+  latestMarketDate: string;
+  scannedDaysCount: number;
+  scannedDates: string[];
+  totalPicks: number;
+  verifiedT1Count: number;
+  pendingT1Count: number;
+  overallWinRatePct: number | null;
+  overallAvgNetReturnPct: number | null;
+  hitTakeProfitTotal: number;
+  hitStopLossTotal: number;
+  bySystem: SystemReviewSummary[];
+  topSectorMentions: Array<{ sector: string; count: number }>;
+  conclusions: string[];
+  suggestions: string[];
+  details: ReviewedPickDetail[];
+  dataGaps: string[];
+}
+
+const REVIEWS_DIR = path.join(process.cwd(), "data", "research", "reviews");
+const ROUND_TRIP_COST_PCT = 0.25;
+
+function round2(n: number): number {
+  return Math.round(n * 100) / 100;
+}
+
+function getWeekRangeEndingAt(refDateStr: string): { startDate: string; endDate: string } {
+  const [y, m, d] = refDateStr.split("-").map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  const day = dt.getUTCDay(); // 0 Sun .. 6 Sat
+  const diffToMon = day === 0 ? 6 : day - 1;
+  const monday = new Date(dt.getTime() - diffToMon * 86400_000);
+  const sunday = new Date(monday.getTime() + 6 * 86400_000);
+  return {
+    startDate: monday.toISOString().slice(0, 10),
+    endDate: sunday.toISOString().slice(0, 10),
+  };
+}
+
+function getMonthRange(monthStr: string): { startDate: string; endDate: string } {
+  const [y, m] = monthStr.split("-").map(Number);
+  const lastDay = new Date(Date.UTC(y, m, 0)).getUTCDate();
+  return {
+    startDate: `${monthStr}-01`,
+    endDate: `${monthStr}-${String(lastDay).padStart(2, "0")}`,
+  };
+}
+
+/**
+ * 基于真实已落库每日扫描记录 + 最新真实收盘价，生成周六复盘或自然月复盘报告与策略建议。
+ * 铁律：绝不虚构历史行情；当日刚扫描且尚无次日 T+1 收盘价的记录一律标记为 pending_t1。
+ */
+export async function generatePeriodReview(params: {
+  periodKind: ReviewPeriodKind;
+  month?: string; // YYYY-MM
+  referenceDate?: string; // YYYY-MM-DD
+  persist?: boolean;
+}): Promise<PeriodReviewReport> {
+  const bj = getBeijingNowInfo();
+  const refDate =
+    params.referenceDate && /^\d{4}-\d{2}-\d{2}$/.test(params.referenceDate)
+      ? params.referenceDate
+      : bj.dateStr;
+  const targetMonth =
+    params.month && /^\d{4}-\d{2}$/.test(params.month) ? params.month : refDate.slice(0, 7);
+
+  const range =
+    params.periodKind === "monthly"
+      ? getMonthRange(targetMonth)
+      : getWeekRangeEndingAt(refDate);
+
+  const periodLabel =
+    params.periodKind === "monthly"
+      ? `${targetMonth} 自然月复盘`
+      : `${range.startDate} ~ ${range.endDate} 周六周度复盘`;
+
+  const dailyFiles: DailyScanFile[] = await readDailyScansInRange(range.startDate, range.endDate);
+  const scannedDates = dailyFiles.map((f) => f.date);
+
+  // 收集区间内全部推荐记录
+  const rawEntries: Array<{ scanDate: string; slot: string; item: LiveRecommendationItem }> = [];
+  const allCodes = new Set<string>();
+
+  for (const file of dailyFiles) {
+    const primary = getPrimaryDataFromDailyFile(file);
+    if (!primary) continue;
+    for (const sid of ["short-term", "value-reval", "ai-industry", "chinext-20cm"] as SystemId[]) {
+      for (const item of primary.record.data.groups[sid]?.items ?? []) {
+        rawEntries.push({ scanDate: file.date, slot: primary.slot, item });
+        allCodes.add(item.code.toUpperCase());
+      }
+    }
+  }
+
+  // 拉取当前最新真实行情用于 T+1 实盘核验
+  const latestPriceByCode = new Map<string, number>();
+  let latestMarketDate = bj.dateStr;
+
+  if (allCodes.size > 0) {
+    const origCodes = process.env.THS_API_STOCK_CODES;
+    try {
+      process.env.THS_API_STOCK_CODES = Array.from(allCodes).slice(0, 100).join(",");
+      const snap = await getStocksSnapshot({ mode: "auto" });
+      if (snap.meta.asOfLabel && /^\d{4}-\d{2}-\d{2}/.test(snap.meta.asOfLabel)) {
+        latestMarketDate = snap.meta.asOfLabel.slice(0, 10);
+      }
+      for (const s of snap.items) {
+        latestPriceByCode.set(s.code.toUpperCase(), s.latestPrice);
+      }
+    } finally {
+      if (origCodes === undefined) delete process.env.THS_API_STOCK_CODES;
+      else process.env.THS_API_STOCK_CODES = origCodes;
+    }
+  }
+
+  // 逐条评估（严格遵守 T+1：只有 scanDate < latestMarketDate 才记入已完成 T+1 验证）
+  const details: ReviewedPickDetail[] = [];
+  const sectorCount = new Map<string, number>();
+
+  for (const entry of rawEntries) {
+    const { scanDate, slot, item } = entry;
+    sectorCount.set(item.sector, (sectorCount.get(item.sector) ?? 0) + 1);
+
+    const latestPrice = latestPriceByCode.get(item.code.toUpperCase()) ?? null;
+    const hasT1Market = scanDate < latestMarketDate && latestPrice !== null && item.latestClose > 0;
+
+    let netReturnPct: number | null = null;
+    let status: ReviewItemStatus = "pending_t1";
+    let statusLabel = "待 T+1 验证";
+
+    if (hasT1Market && latestPrice !== null) {
+      const grossPct = ((latestPrice - item.latestClose) / item.latestClose) * 100;
+      netReturnPct = round2(grossPct - ROUND_TRIP_COST_PCT);
+
+      if (latestPrice >= item.takeProfitPrice) {
+        status = "hit_take_profit";
+        statusLabel = "触达预期止盈";
+      } else if (latestPrice <= item.stopLossPrice) {
+        status = "hit_stop_loss";
+        statusLabel = "触发止损风控";
+      } else if (netReturnPct > 0) {
+        status = "realized_gain";
+        statusLabel = "区间浮盈";
+      } else {
+        status = "realized_loss";
+        statusLabel = "区间浮亏";
+      }
+    }
+
+    details.push({
+      scanDate,
+      slot,
+      systemId: item.systemId,
+      systemTitle: item.systemTitle,
+      code: item.code,
+      name: item.name,
+      boardLabel: item.boardLabel,
+      sector: item.sector,
+      scanClose: item.latestClose,
+      takeProfitPrice: item.takeProfitPrice,
+      stopLossPrice: item.stopLossPrice,
+      latestPrice,
+      latestMarketDate,
+      netReturnPct,
+      status,
+      statusLabel,
+    });
+  }
+
+  // 分体系汇总
+  const bySystem: SystemReviewSummary[] = (
+    ["short-term", "value-reval", "ai-industry", "chinext-20cm"] as SystemId[]
+  ).map((sid) => {
+    const rows = details.filter((d) => d.systemId === sid);
+    const verified = rows.filter((d) => d.status !== "pending_t1" && d.netReturnPct !== null);
+    const wins = verified.filter((d) => (d.netReturnPct ?? 0) > 0);
+    const hitTp = verified.filter((d) => d.status === "hit_take_profit").length;
+    const hitSl = verified.filter((d) => d.status === "hit_stop_loss").length;
+
+    return {
+      systemId: sid,
+      title: SYSTEM_META[sid].shortTitle,
+      totalPicks: rows.length,
+      verifiedT1Count: verified.length,
+      pendingT1Count: rows.length - verified.length,
+      winCount: wins.length,
+      hitTpCount: hitTp,
+      hitSlCount: hitSl,
+      winRatePct: verified.length > 0 ? round2((wins.length / verified.length) * 100) : null,
+      avgNetReturnPct:
+        verified.length > 0
+          ? round2(
+              verified.reduce((acc, r) => acc + (r.netReturnPct ?? 0), 0) / verified.length
+            )
+          : null,
+    };
+  });
+
+  const verifiedAll = details.filter((d) => d.status !== "pending_t1" && d.netReturnPct !== null);
+  const winsAll = verifiedAll.filter((d) => (d.netReturnPct ?? 0) > 0);
+  const overallWinRatePct =
+    verifiedAll.length > 0 ? round2((winsAll.length / verifiedAll.length) * 100) : null;
+  const overallAvgNetReturnPct =
+    verifiedAll.length > 0
+      ? round2(
+          verifiedAll.reduce((acc, r) => acc + (r.netReturnPct ?? 0), 0) / verifiedAll.length
+        )
+      : null;
+
+  const hitTakeProfitTotal = verifiedAll.filter((d) => d.status === "hit_take_profit").length;
+  const hitStopLossTotal = verifiedAll.filter((d) => d.status === "hit_stop_loss").length;
+
+  const topSectorMentions = Array.from(sectorCount.entries())
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 6)
+    .map(([sector, count]) => ({ sector, count }));
+
+  // 生成客观、零虚构的复盘结论与下阶段建议
+  const conclusions: string[] = [];
+  const suggestions: string[] = [];
+  const dataGaps: string[] = [];
+
+  if (dailyFiles.length === 0) {
+    conclusions.push(
+      `[G] ${periodLabel} 期间尚未积累任何每日定时扫描归档记录（0 个交易日）。`
+    );
+    suggestions.push(
+      "请先执行一次实时扫描（或等待交易日 18:00 / 21:00 定时任务自动落库），积累真实历史记录后再查看复盘对比。"
+    );
+  } else {
+    conclusions.push(
+      `[K] 本周期共覆盖 ${dailyFiles.length} 个扫描日期（${scannedDates[0]} 至 ${scannedDates[scannedDates.length - 1]}），累计产出四大体系推荐 ${details.length} 条。`
+    );
+
+    if (topSectorMentions.length > 0) {
+      conclusions.push(
+        `[C] 本期资金与逻辑高频聚焦赛道：${topSectorMentions
+          .slice(0, 3)
+          .map((s) => `${s.sector}（${s.count}次）`)
+          .join("、")}。`
+      );
+    }
+
+    if (verifiedAll.length === 0) {
+      conclusions.push(
+        `[G] 截至最新交易日 ${latestMarketDate}，上述 ${details.length} 条记录均处于当日扫描、尚无后续 T+1 收盘价阶段，按规范不虚构盘中或事后收益。`
+      );
+      suggestions.push(
+        "下一交易日收盘（18:00 与 21:00 定时扫描）后，系统将自动以真实次日及后续收盘价回填 T+1 胜率、触达止盈/止损率与扣费后净收益。"
+      );
+      suggestions.push(
+        "当前建议优先关注跨 2–3 套体系共振标的，严格遵守预期买入区间下沿低吸、高开超上限不追的纪律。"
+      );
+      dataGaps.push("尚需至少 1 个后续完整交易日收盘数据方可结算 T+1 实际收益");
+    } else {
+      conclusions.push(
+        `[C] 已完成 T+1 实盘核验 ${verifiedAll.length} 条（另有 ${details.length - verifiedAll.length} 条待次日验证）：整体模拟胜率 ${overallWinRatePct}%，扣除 0.25% 成本后平均净收益 ${overallAvgNetReturnPct !== null && overallAvgNetReturnPct > 0 ? "+" : ""}${overallAvgNetReturnPct}%，触达预期止盈 ${hitTakeProfitTotal} 次、触发止损 ${hitStopLossTotal} 次。`
+      );
+
+      const rankedSystems = [...bySystem]
+        .filter((s) => s.avgNetReturnPct !== null)
+        .sort((a, b) => (b.avgNetReturnPct ?? -999) - (a.avgNetReturnPct ?? -999));
+
+      if (rankedSystems.length > 0) {
+        const best = rankedSystems[0];
+        const worst = rankedSystems[rankedSystems.length - 1];
+        conclusions.push(
+          `[C] 分体系表现：最优为「${best.title}」（均净收益 ${best.avgNetReturnPct! > 0 ? "+" : ""}${best.avgNetReturnPct}%，胜率 ${best.winRatePct}%）；偏弱为「${worst.title}」（均净收益 ${worst.avgNetReturnPct! > 0 ? "+" : ""}${worst.avgNetReturnPct}%）。`
+        );
+
+        if ((best.avgNetReturnPct ?? 0) > 0) {
+          suggestions.push(
+            `下阶段可适度提高「${best.title}」在观察仓中的优先级，并优先筛选同时命中 2 套以上体系的跨模型共振标的。`
+          );
+        }
+        if ((worst.avgNetReturnPct ?? 0) < 0) {
+          suggestions.push(
+            `「${worst.title}」本期净收益为负，建议收紧入选评分线（提高至 ≥78 分）、严控高开追买上限，并复核是否处于题材退潮期。`
+          );
+        }
+      }
+
+      if (hitStopLossTotal > hitTakeProfitTotal) {
+        suggestions.push(
+          "本期触发止损次数多于触达止盈次数，建议下阶段降低单笔仓位试错成本，并在 09:25–09:35 严格执行竞价否决清单。"
+        );
+      } else {
+        suggestions.push(
+          "继续坚持 T+1 客观复盘与不可篡改记录，待累计 ≥20 个交易日样本后再做参数微调，严防过拟合。"
+        );
+      }
+    }
+  }
+
+  const id =
+    params.periodKind === "monthly"
+      ? `monthly-${targetMonth}`
+      : `weekly-${range.endDate}`;
+
+  const report: PeriodReviewReport = {
+    id,
+    periodKind: params.periodKind,
+    periodLabel,
+    startDate: range.startDate,
+    endDate: range.endDate,
+    generatedAt: new Date().toISOString(),
+    latestMarketDate,
+    scannedDaysCount: dailyFiles.length,
+    scannedDates,
+    totalPicks: details.length,
+    verifiedT1Count: verifiedAll.length,
+    pendingT1Count: details.length - verifiedAll.length,
+    overallWinRatePct,
+    overallAvgNetReturnPct,
+    hitTakeProfitTotal,
+    hitStopLossTotal,
+    bySystem,
+    topSectorMentions,
+    conclusions,
+    suggestions,
+    details,
+    dataGaps,
+  };
+
+  if (params.persist !== false) {
+    try {
+      await mkdir(REVIEWS_DIR, { recursive: true });
+      await writeFile(
+        path.join(REVIEWS_DIR, `${id}.json`),
+        JSON.stringify(report, null, 2),
+        "utf-8"
+      );
+    } catch {
+      // 只读文件系统忽略落盘
+    }
+  }
+
+  return report;
+}
+
+export async function listSavedReviews(): Promise<
+  Array<{
+    id: string;
+    periodKind: ReviewPeriodKind;
+    periodLabel: string;
+    generatedAt: string;
+    scannedDaysCount: number;
+    totalPicks: number;
+    verifiedT1Count: number;
+    overallAvgNetReturnPct: number | null;
+  }>
+> {
+  try {
+    const entries = await readdir(REVIEWS_DIR);
+    const files = entries.filter((f) => f.endsWith(".json")).sort().reverse();
+    const out = [];
+    for (const f of files.slice(0, 24)) {
+      try {
+        const raw = await readFile(path.join(REVIEWS_DIR, f), "utf-8");
+        const r = JSON.parse(raw) as PeriodReviewReport;
+        out.push({
+          id: r.id,
+          periodKind: r.periodKind,
+          periodLabel: r.periodLabel,
+          generatedAt: r.generatedAt,
+          scannedDaysCount: r.scannedDaysCount,
+          totalPicks: r.totalPicks,
+          verifiedT1Count: r.verifiedT1Count,
+          overallAvgNetReturnPct: r.overallAvgNetReturnPct,
+        });
+      } catch {
+        continue;
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}

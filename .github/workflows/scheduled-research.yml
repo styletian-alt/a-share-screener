@@ -1,0 +1,50 @@
+name: 晴盘定时扫描与周六自动复盘
+
+on:
+  schedule:
+    # 交易日（周一至周五）北京时间 18:00 = UTC 10:00
+    - cron: "0 10 * * 1-5"
+    # 交易日（周一至周五）北京时间 21:00 = UTC 13:00
+    - cron: "0 13 * * 1-5"
+    # 每周六北京时间 10:00 = UTC 02:00 自动执行周度复盘
+    - cron: "0 2 * * 6"
+  workflow_dispatch:
+    inputs:
+      job_type:
+        description: "手动触发任务类型"
+        required: true
+        default: "daily-18"
+        type: choice
+        options:
+          - daily-18
+          - daily-21
+          - weekly-review
+
+jobs:
+  trigger-research-cron:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 触发线上部署定时端点（需在仓库 Secrets 配置 APP_BASE_URL 与可选 CRON_SECRET）
+        env:
+          APP_BASE_URL: ${{ secrets.APP_BASE_URL }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+        run: |
+          if [ -z "$APP_BASE_URL" ]; then
+            echo "未配置 APP_BASE_URL Secret，跳过云端 HTTP 触发。"
+            exit 0
+          fi
+
+          ENDPOINT="/api/cron/daily-scan?slot=18:00"
+          if [ "${{ github.event.schedule }}" = "0 13 * * 1-5" ] || [ "${{ inputs.job_type }}" = "daily-21" ]; then
+            ENDPOINT="/api/cron/daily-scan?slot=21:00"
+          elif [ "${{ github.event.schedule }}" = "0 2 * * 6" ] || [ "${{ inputs.job_type }}" = "weekly-review" ]; then
+            ENDPOINT="/api/cron/weekly-review"
+          fi
+
+          AUTH_HEADER=""
+          if [ -n "$CRON_SECRET" ]; then
+            AUTH_HEADER="-H Authorization: Bearer ${CRON_SECRET}"
+          fi
+
+          echo "Calling ${APP_BASE_URL}${ENDPOINT}"
+          curl --fail --silent --show-error ${AUTH_HEADER} "${APP_BASE_URL}${ENDPOINT}"

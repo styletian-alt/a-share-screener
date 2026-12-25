@@ -2,6 +2,20 @@
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "framework": "nextjs",
   "regions": ["hkg1"],
+  "crons": [
+    {
+      "path": "/api/cron/daily-scan?slot=18:00",
+      "schedule": "0 10 * * 1-5"
+    },
+    {
+      "path": "/api/cron/daily-scan?slot=21:00",
+      "schedule": "0 13 * * 1-5"
+    },
+    {
+      "path": "/api/cron/weekly-review",
+      "schedule": "0 2 * * 6"
+    }
+  ],
   "headers": [
     {
       "source": "/(.*)",

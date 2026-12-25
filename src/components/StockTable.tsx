@@ -75,8 +75,8 @@ export function StockTable({
       <div className="overflow-x-auto">
         <table className="w-max min-w-full border-collapse text-left">
           <thead>
-            <tr className="border-b border-[var(--border-subtle)] bg-slate-50/90 text-[11px] font-semibold text-slate-600">
-              <th className="sticky left-0 z-20 w-[138px] min-w-[138px] bg-slate-50 px-2.5 py-2.5 sticky-col-shadow sm:w-[168px] sm:min-w-[168px]">
+            <tr className="border-b border-[var(--border-subtle)] bg-slate-50/90 text-[13px] font-semibold text-slate-600">
+              <th className="sticky left-0 z-20 w-[156px] min-w-[156px] bg-slate-50 px-3 py-3 sticky-col-shadow sm:w-[184px] sm:min-w-[184px]">
                 股票 / 代码
               </th>
               {COLUMNS.map((col) => {
@@ -131,20 +131,20 @@ export function StockTable({
                   className="group bg-white transition-colors hover:bg-blue-50/35"
                 >
                   {/* 固定左侧首列：勾选对比 + 股票简称 + 代码 + 板块 */}
-                  <td className="sticky left-0 z-10 bg-white px-2.5 py-2.5 align-middle sticky-col-shadow transition-colors group-hover:bg-[#f4f8ff]">
-                    <div className="flex items-center gap-1.5">
+                  <td className="sticky left-0 z-10 bg-white px-3 py-3.5 align-middle sticky-col-shadow transition-colors group-hover:bg-[#f4f8ff]">
+                    <div className="flex items-center gap-2">
                       <button
                         type="button"
                         onClick={() => onToggleCompare(stock.code)}
                         aria-label={isCompared ? `取消对比 ${stock.name}` : `加入对比 ${stock.name}`}
                         className={cn(
-                          "flex h-6 w-6 shrink-0 items-center justify-center rounded-md border transition active:scale-90",
+                          "flex h-7 w-7 shrink-0 items-center justify-center rounded-md border transition active:scale-90",
                           isCompared
                             ? "border-[var(--brand)] bg-[var(--brand)] text-white"
                             : "border-slate-300 bg-white text-slate-400 hover:border-[var(--brand)] hover:text-[var(--brand)]"
                         )}
                       >
-                        {isCompared ? <Check className="h-3.5 w-3.5" strokeWidth={2.8} /> : <Plus className="h-3.5 w-3.5" />}
+                        {isCompared ? <Check className="h-4 w-4" strokeWidth={2.8} /> : <Plus className="h-4 w-4" />}
                       </button>
 
                       <button
@@ -152,23 +152,23 @@ export function StockTable({
                         onClick={() => onSelectStock(stock)}
                         className="min-w-0 flex-1 text-left"
                       >
-                        <div className="flex items-center gap-1">
-                          <span className="truncate text-[13px] font-bold text-slate-900">
+                        <div className="flex items-center gap-1.5">
+                          <span className="truncate text-[15px] font-bold text-slate-900">
                             {stock.name}
                           </span>
                           {stock.isSt ? (
-                            <span className="shrink-0 rounded bg-rose-100 px-1 text-[9px] font-bold text-rose-700 leading-4">
+                            <span className="shrink-0 rounded bg-rose-100 px-1 text-[10px] font-bold text-rose-700 leading-4">
                               ST
                             </span>
                           ) : null}
                         </div>
-                        <div className="mt-0.5 flex items-center gap-1">
-                          <span className="text-[11px] text-slate-500 tabular-nums">
+                        <div className="mt-0.5 flex items-center gap-1.5">
+                          <span className="text-xs text-slate-500 tabular-nums">
                             {stock.symbol}
                           </span>
                           <span
                             className={cn(
-                              "rounded border px-1 text-[9px] leading-3.5 font-medium",
+                              "rounded border px-1.5 text-[10px] leading-4 font-medium",
                               getBoardBadgeClass(stock.board)
                             )}
                           >
@@ -183,7 +183,7 @@ export function StockTable({
                   <td
                     onClick={() => onSelectStock(stock)}
                     className={cn(
-                      "cursor-pointer px-2.5 py-2.5 text-right text-[13px] font-bold tabular-nums whitespace-nowrap",
+                      "cursor-pointer px-3 py-3.5 text-right text-[15px] font-bold tabular-nums whitespace-nowrap",
                       getPriceColorClass(stock.changePct)
                     )}
                   >
@@ -192,11 +192,11 @@ export function StockTable({
 
                   <td
                     onClick={() => onSelectStock(stock)}
-                    className="cursor-pointer px-2.5 py-2.5 text-right whitespace-nowrap"
+                    className="cursor-pointer px-3 py-3.5 text-right whitespace-nowrap"
                   >
                     <span
                       className={cn(
-                        "inline-block min-w-[66px] rounded-md px-1.5 py-0.5 text-center text-[12px] font-semibold tabular-nums",
+                        "inline-block min-w-[74px] rounded-md px-2 py-1 text-center text-[13px] font-bold tabular-nums",
                         getPriceBadgeClass(stock.changePct)
                       )}
                     >
@@ -206,49 +206,49 @@ export function StockTable({
 
                   <td
                     onClick={() => onSelectStock(stock)}
-                    className="cursor-pointer px-2.5 py-2.5 text-right text-[12px] font-medium text-slate-700 tabular-nums whitespace-nowrap"
+                    className="cursor-pointer px-3 py-3.5 text-right text-[14px] font-medium text-slate-700 tabular-nums whitespace-nowrap"
                   >
                     {formatPct(stock.amplitude, false)}
                   </td>
 
                   <td
                     onClick={() => onSelectStock(stock)}
-                    className="cursor-pointer px-2.5 py-2.5 align-middle"
+                    className="cursor-pointer px-3 py-3.5 align-middle"
                   >
                     <RangeBar52w stock={stock} compact className="mx-auto" />
                   </td>
 
                   <td
                     onClick={() => onSelectStock(stock)}
-                    className="cursor-pointer px-2.5 py-2.5 text-right text-[12px] text-slate-700 tabular-nums whitespace-nowrap"
+                    className="cursor-pointer px-3 py-3.5 text-right text-[14px] text-slate-700 tabular-nums whitespace-nowrap"
                   >
                     {formatAmount(stock.turnoverAmount)}
                   </td>
 
                   <td
                     onClick={() => onSelectStock(stock)}
-                    className="cursor-pointer px-2.5 py-2.5 text-right text-[12px] font-medium text-slate-800 tabular-nums whitespace-nowrap"
+                    className="cursor-pointer px-3 py-3.5 text-right text-[14px] font-medium text-slate-800 tabular-nums whitespace-nowrap"
                   >
                     {formatMarketCap(stock.marketCap)}
                   </td>
 
                   <td
                     onClick={() => onSelectStock(stock)}
-                    className="cursor-pointer px-2.5 py-2.5 text-right text-[12px] text-slate-700 tabular-nums whitespace-nowrap"
+                    className="cursor-pointer px-3 py-3.5 text-right text-[14px] text-slate-700 tabular-nums whitespace-nowrap"
                   >
                     {formatRatio(stock.peTtm)}
                   </td>
 
                   <td
                     onClick={() => onSelectStock(stock)}
-                    className="cursor-pointer px-2.5 py-2.5 text-right text-[12px] text-slate-700 tabular-nums whitespace-nowrap"
+                    className="cursor-pointer px-3 py-3.5 text-right text-[14px] text-slate-700 tabular-nums whitespace-nowrap"
                   >
                     {formatPb(stock.pb)}
                   </td>
 
                   <td
                     onClick={() => onSelectStock(stock)}
-                    className="cursor-pointer px-2.5 py-2.5 text-right text-[12px] text-slate-700 tabular-nums whitespace-nowrap"
+                    className="cursor-pointer px-3 py-3.5 text-right text-[14px] text-slate-700 tabular-nums whitespace-nowrap"
                   >
                     {formatPct(stock.turnoverRate, false)}
                   </td>
@@ -256,7 +256,7 @@ export function StockTable({
                   <td
                     onClick={() => onSelectStock(stock)}
                     className={cn(
-                      "cursor-pointer px-2.5 py-2.5 text-right text-[12px] tabular-nums whitespace-nowrap",
+                      "cursor-pointer px-3 py-3.5 text-right text-[14px] tabular-nums whitespace-nowrap",
                       stock.dividendYield !== null && stock.dividendYield >= 3.5
                         ? "font-semibold text-amber-700"
                         : "text-slate-700"
@@ -268,7 +268,7 @@ export function StockTable({
                   <td
                     onClick={() => onSelectStock(stock)}
                     className={cn(
-                      "cursor-pointer px-2.5 py-2.5 text-right text-[12px] tabular-nums whitespace-nowrap",
+                      "cursor-pointer px-3 py-3.5 text-right text-[14px] tabular-nums whitespace-nowrap",
                       stock.roe !== null && stock.roe >= 20
                         ? "font-semibold text-red-600"
                         : "text-slate-700"

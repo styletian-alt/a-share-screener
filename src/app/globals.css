@@ -22,10 +22,13 @@
   --stock-down-bg: #ecfdf5;
   --stock-flat: #475569;
   --stock-flat-bg: #f1f5f9;
+  --up: var(--stock-up);
+  --down: var(--stock-down);
 }
 
 @layer base {
   html {
+    font-size: 16px;
     background-color: var(--bg-canvas);
     color: var(--text-primary);
     -webkit-tap-highlight-color: transparent;
@@ -35,6 +38,8 @@
 
   body {
     min-height: 100dvh;
+    font-size: 15px;
+    line-height: 1.6;
     background-color: var(--bg-canvas);
     color: var(--text-primary);
     overflow-x: hidden;

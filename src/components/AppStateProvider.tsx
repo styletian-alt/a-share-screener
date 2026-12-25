@@ -214,10 +214,14 @@ export function AppStateProvider({
         const data = (await res.json()) as StockListResponse;
         setStocks(data.items);
         setMeta(data.meta);
-        if (data.meta.fallbackUsed) {
+        if (data.meta.fallbackUsed && data.meta.source === "mock") {
           showToast("已自动降级为演示快照");
+        } else if (data.meta.source === "ths") {
+          showToast("已同步同花顺官方实时行情");
+        } else if (data.meta.source === "public_live") {
+          showToast("已同步最新公开实时行情");
         } else {
-          showToast(data.meta.source === "ths" ? "已同步同花顺行情" : "已刷新演示快照");
+          showToast("已刷新演示快照");
         }
       } catch {
         showToast("刷新失败，已保留当前数据");

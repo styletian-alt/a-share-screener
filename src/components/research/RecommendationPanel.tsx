@@ -1,0 +1,621 @@
+"use client";
+
+import React, { useCallback, useEffect, useState } from "react";
+import {
+  AlertTriangle,
+  Calendar,
+  CheckCircle2,
+  Clock,
+  Flame,
+  Loader2,
+  Lock,
+  RefreshCw,
+  Sparkles,
+  TrendingUp,
+} from "lucide-react";
+import type {
+  DailyScanDateSummary,
+  ScanSlotId,
+} from "@/lib/research/daily-scan-store";
+import type {
+  LiveRecommendationItem,
+  MultiSystemRecommendationsResponse,
+} from "@/lib/research/recommendation-engine";
+import { useResearchArchive } from "@/lib/research/archive-store";
+import type { SystemId } from "@/lib/research/types";
+import { PoolBadge, SystemBadge } from "./ResearchCommon";
+import { useAppState } from "@/components/AppStateProvider";
+import { cn } from "@/lib/utils";
+
+export interface RecommendationsApiPayload extends MultiSystemRecommendationsResponse {
+  selectedDate?: string;
+  selectedSlot?: ScanSlotId;
+  slotSavedAt?: string;
+  slotsForDate?: ScanSlotId[];
+  availableDates?: DailyScanDateSummary[];
+  fromArchive?: boolean;
+}
+
+/** 客户端按 date+slot 缓存，避免切换四大子页面时重复等待拉取 */
+const recsCache = new Map<string, { payload: RecommendationsApiPayload; atMs: number }>();
+const CLIENT_CACHE_TTL_MS = 60_000;
+
+export function useLiveRecommendations(options?: {
+  date?: string;
+  slot?: ScanSlotId | "";
+}) {
+  const dateParam = options?.date?.trim() ?? "";
+  const slotParam = options?.slot ?? "";
+  const cacheKey = `${dateParam || "today"}::${slotParam || "default"}`;
+
+  const [data, setData] = useState<RecommendationsApiPayload | null>(() => {
+    const hit = recsCache.get(cacheKey);
+    return hit && Date.now() - hit.atMs < CLIENT_CACHE_TTL_MS ? hit.payload : null;
+  });
+  const [loading, setLoading] = useState<boolean>(() => {
+    const hit = recsCache.get(cacheKey);
+    return !(hit && Date.now() - hit.atMs < CLIENT_CACHE_TTL_MS);
+  });
+  const [error, setError] = useState<string | null>(null);
+  const [availableDates, setAvailableDates] = useState<DailyScanDateSummary[]>(() => {
+    const hit = recsCache.get(cacheKey);
+    return hit?.payload.availableDates ?? [];
+  });
+
+  const buildUrl = useCallback(
+    (force: boolean) => {
+      const sp = new URLSearchParams();
+      if (dateParam) sp.set("date", dateParam);
+      if (slotParam) sp.set("slot", slotParam);
+      if (force) sp.set("force", "true");
+      const qs = sp.toString();
+      return `/api/research/recommendations${qs ? `?${qs}` : ""}`;
+    },
+    [dateParam, slotParam]
+  );
+
+  useEffect(() => {
+    const hit = recsCache.get(cacheKey);
+    if (hit && Date.now() - hit.atMs < CLIENT_CACHE_TTL_MS) {
+      return;
+    }
+    let cancelled = false;
+    fetch(buildUrl(false), { cache: "no-store" })
+      .then(async (res) => {
+        const json = (await res.json()) as RecommendationsApiPayload & { error?: string };
+        if (json.availableDates) {
+          if (!cancelled) setAvailableDates(json.availableDates);
+        }
+        if (!res.ok || json.error) {
+          throw new Error(json.error || `HTTP ${res.status}`);
+        }
+        recsCache.set(cacheKey, { payload: json, atMs: Date.now() });
+        if (!cancelled) {
+          setData(json);
+          setError(null);
+        }
+      })
+      .catch((err) => {
+        if (!cancelled) {
+          setData(null);
+          setError(err instanceof Error ? err.message : "实时推荐加载失败");
+        }
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [cacheKey, buildUrl]);
+
+  const reload = useCallback(async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await fetch(buildUrl(true), { cache: "no-store" });
+      const json = (await res.json()) as RecommendationsApiPayload & { error?: string };
+      if (json.availableDates) setAvailableDates(json.availableDates);
+      if (!res.ok || json.error) throw new Error(json.error || `HTTP ${res.status}`);
+      recsCache.set(cacheKey, { payload: json, atMs: Date.now() });
+      setData(json);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "实时推荐加载失败");
+    } finally {
+      setLoading(false);
+    }
+  }, [buildUrl, cacheKey]);
+
+  return {
+    data,
+    loading,
+    error,
+    availableDates: data?.availableDates ?? availableDates,
+    reload: () => void reload(),
+  };
+}
+
+interface InlineRoeState {
+  loading: boolean;
+  loaded: boolean;
+  reportPeriod: string | null;
+  roe: number | null;
+  deductRoe: number | null;
+  grossMargin: number | null;
+  netMargin: number | null;
+  notice: string | null;
+}
+
+export function RecommendationCard({
+  item,
+  showSystemBadge = false,
+}: {
+  item: LiveRecommendationItem;
+  showSystemBadge?: boolean;
+}) {
+  const { showToast } = useAppState();
+  const { snapshots, freezeSnapshot } = useResearchArchive();
+  const [roeState, setRoeState] = useState<InlineRoeState | null>(null);
+
+  const alreadyFrozen = snapshots.some(
+    (s) => s.stockCode === item.code && s.systemId === item.systemId
+  );
+
+  const handleFreeze = () => {
+    const today = new Date().toISOString().slice(0, 10);
+    freezeSnapshot({
+      systemId: item.systemId,
+      pool: item.pool,
+      stockCode: item.code,
+      stockName: item.name,
+      modelOrPattern: item.matchedModel,
+      initialScore: item.score,
+      secondaryScores: item.independentScores
+        ? {
+            certainty: item.independentScores.certainty,
+            highOdds: item.independentScores.highOdds,
+            trading: item.independentScores.trading,
+          }
+        : undefined,
+      coreThesis: `${item.recommendReason} 炒作逻辑：${item.hypeLogic}`,
+      catalysts: [item.hypeLogic],
+      counterEvidence: [item.riskWarning],
+      invalidationConditions: [
+        `高开超过 ¥${item.maxAcceptablePrice.toFixed(2)} 取消追高`,
+        `有效跌破止损价 ¥${item.stopLossPrice.toFixed(2)}`,
+      ],
+      evidences: [
+        {
+          id: `EV-LIVE-${Date.now()}`,
+          tag: "K",
+          title: `${item.name} 实时收盘与估值核验`,
+          detail: item.recommendReason,
+          sourceName: "同花顺官方 API + 公开行情交叉核验",
+          observedDate: today,
+        },
+        {
+          id: `EV-RISK-${Date.now()}`,
+          tag: "G",
+          title: "事前风险提示",
+          detail: item.riskWarning,
+          sourceName: "风控与反向验证清单",
+          observedDate: today,
+          isCounterEvidence: true,
+        },
+      ],
+      tradePlan: {
+        latestClose: item.latestClose,
+        dataDate: today,
+        buyZoneLow: item.buyZoneLow,
+        buyZoneHigh: item.buyZoneHigh,
+        maxAcceptablePrice: item.maxAcceptablePrice,
+        intradayTrigger: item.triggerCondition,
+        takeProfit1: item.takeProfitPrice,
+        takeProfit2: null,
+        stopLossTrigger: item.stopLossPrice,
+        expectedHoldDays: item.holdHorizon,
+        planValidUntil: today,
+        cancelConditions: [
+          `高于 ¥${item.maxAcceptablePrice.toFixed(2)} 不追`,
+          `跌破 ¥${item.stopLossPrice.toFixed(2)} 止损`,
+        ],
+        maxRisk: item.riskWarning,
+      },
+      provenance: {
+        sourceLabel: "同花顺官方免费 API + 公开行情补齐",
+        dataDate: today,
+        scope: `${item.systemTitle} · ${item.matchedModel}`,
+        isLiveVerified: true,
+        dataGaps: [],
+      },
+    });
+    showToast(`已将「${item.name}」冻结入不可篡改档案`);
+  };
+
+  const handleLoadRoe = async () => {
+    if (roeState?.loading || roeState?.loaded) return;
+    setRoeState({
+      loading: true,
+      loaded: false,
+      reportPeriod: null,
+      roe: null,
+      deductRoe: null,
+      grossMargin: null,
+      netMargin: null,
+      notice: null,
+    });
+    try {
+      const res = await fetch(`/api/stocks/${encodeURIComponent(item.code)}/financials`);
+      const json = (await res.json()) as {
+        ok?: boolean;
+        reportPeriod?: string | null;
+        weightedAvgRoe?: number | null;
+        deductWeightedAvgRoe?: number | null;
+        grossMargin?: number | null;
+        netMargin?: number | null;
+        notice?: string;
+      };
+      setRoeState({
+        loading: false,
+        loaded: true,
+        reportPeriod: json.reportPeriod ?? null,
+        roe: json.weightedAvgRoe ?? null,
+        deductRoe: json.deductWeightedAvgRoe ?? null,
+        grossMargin: json.grossMargin ?? null,
+        netMargin: json.netMargin ?? null,
+        notice: json.notice ?? null,
+      });
+    } catch {
+      setRoeState({
+        loading: false,
+        loaded: true,
+        reportPeriod: null,
+        roe: null,
+        deductRoe: null,
+        grossMargin: null,
+        netMargin: null,
+        notice: "财务指标拉取失败",
+      });
+    }
+  };
+
+  const chg = item.changePct;
+
+  return (
+    <article className="rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs transition hover:border-blue-300">
+      {/* 1. 头部：股票名称 + 代码 + 所属板块/行业 + 评分 */}
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <div className="flex flex-wrap items-center gap-2">
+            <h3 className="text-xl font-bold tracking-tight text-slate-900">
+              {item.name}
+            </h3>
+            <span className="font-mono text-sm font-medium text-slate-500">
+              {item.code}
+            </span>
+            <span className="rounded-md border border-blue-200 bg-blue-50 px-2.5 py-0.5 text-xs font-semibold text-blue-800">
+              {item.boardLabel}
+            </span>
+            <span className="rounded-md bg-slate-100 px-2.5 py-0.5 text-xs font-medium text-slate-700">
+              {item.sector}
+            </span>
+            {showSystemBadge ? <SystemBadge systemId={item.systemId} /> : null}
+            <PoolBadge pool={item.pool} />
+          </div>
+          <div className="mt-1.5 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-500">
+            <span className="font-medium text-slate-700">命中逻辑：{item.matchedModel}</span>
+            <span>持有周期：{item.holdHorizon}</span>
+            {item.marketCapBillion !== null ? (
+              <span>总市值 {item.marketCapBillion.toFixed(0)}亿</span>
+            ) : null}
+            {item.peTtm !== null ? <span>PE {item.peTtm.toFixed(1)}</span> : null}
+            {item.pos52wPct !== null ? <span>52周分位 {item.pos52wPct.toFixed(0)}%</span> : null}
+          </div>
+        </div>
+
+        {/* 右侧评分：体系三严格展示三套独立分 */}
+        <div className="shrink-0 text-right">
+          {item.independentScores ? (
+            <div className="flex items-center gap-1.5 text-xs">
+              <span className="rounded-lg bg-emerald-50 px-2 py-1 font-bold text-emerald-700 tabular-nums">
+                确定性 {item.independentScores.certainty}
+              </span>
+              <span className="rounded-lg bg-violet-50 px-2 py-1 font-bold text-violet-700 tabular-nums">
+                高赔率 {item.independentScores.highOdds}
+              </span>
+              <span className="rounded-lg bg-amber-50 px-2 py-1 font-bold text-amber-800 tabular-nums">
+                交易 {item.independentScores.trading}
+              </span>
+            </div>
+          ) : (
+            <div className="rounded-xl bg-blue-50/80 px-3 py-1.5 text-center">
+              <div className="text-[11px] font-medium text-blue-700">综合研究分</div>
+              <div className="text-lg font-extrabold text-blue-800 tabular-nums leading-tight">
+                {item.score}
+              </div>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* 2. 四大核心价格大字高亮条：收盘价 / 预期买入 / 预期止盈 / 预期止损 */}
+      <div className="mt-4 grid grid-cols-2 gap-3 lg:grid-cols-4">
+        <div className="rounded-xl border border-slate-200 bg-slate-50/80 p-3.5">
+          <div className="text-xs font-medium text-slate-500">最新收盘价</div>
+          <div className="mt-1 flex items-baseline gap-2 tabular-nums">
+            <span className="text-2xl font-extrabold text-slate-900">
+              ¥{item.latestClose.toFixed(2)}
+            </span>
+            {chg !== null ? (
+              <span
+                className={cn(
+                  "text-sm font-bold",
+                  chg > 0 ? "text-[var(--up)]" : chg < 0 ? "text-[var(--down)]" : "text-slate-600"
+                )}
+              >
+                {chg > 0 ? "+" : ""}
+                {chg.toFixed(2)}%
+              </span>
+            ) : null}
+          </div>
+        </div>
+
+        <div className="rounded-xl border border-blue-200 bg-blue-50/50 p-3.5">
+          <div className="text-xs font-medium text-blue-700">预期买入区间</div>
+          <div className="mt-1 text-xl font-extrabold text-blue-900 tabular-nums">
+            ¥{item.buyZoneLow.toFixed(2)} ~ {item.buyZoneHigh.toFixed(2)}
+          </div>
+          <div className="mt-0.5 text-xs text-blue-700/80 tabular-nums">
+            最高不追超 ¥{item.maxAcceptablePrice.toFixed(2)}
+          </div>
+        </div>
+
+        <div className="rounded-xl border border-rose-200 bg-rose-50/50 p-3.5">
+          <div className="text-xs font-medium text-rose-700">预期止盈价</div>
+          <div className="mt-1 flex items-baseline gap-2 tabular-nums">
+            <span className="text-2xl font-extrabold text-[var(--up)]">
+              ¥{item.takeProfitPrice.toFixed(2)}
+            </span>
+            <span className="text-sm font-bold text-[var(--up)]">
+              +{item.expectedUpsidePct.toFixed(1)}%
+            </span>
+          </div>
+          <div className="mt-0.5 text-xs text-rose-700/80 tabular-nums">
+            模拟盈亏比 {item.payoffRatio}:1
+          </div>
+        </div>
+
+        <div className="rounded-xl border border-emerald-200 bg-emerald-50/50 p-3.5">
+          <div className="text-xs font-medium text-emerald-800">预期止损价</div>
+          <div className="mt-1 flex items-baseline gap-2 tabular-nums">
+            <span className="text-2xl font-extrabold text-[var(--down)]">
+              ¥{item.stopLossPrice.toFixed(2)}
+            </span>
+            <span className="text-sm font-bold text-[var(--down)]">
+              -{item.expectedDownsidePct.toFixed(1)}%
+            </span>
+          </div>
+          <div className="mt-0.5 text-xs text-emerald-800/80">
+            跌破触发风控止损
+          </div>
+        </div>
+      </div>
+
+      {/* 3. 三大清晰阅读区块：推荐理由 / 目前炒作逻辑 / 预期风险提示 */}
+      <div className="mt-4 space-y-2.5 text-[15px] leading-relaxed">
+        <div className="rounded-xl bg-slate-50 px-4 py-3">
+          <span className="inline-flex items-center gap-1.5 font-bold text-slate-900">
+            <TrendingUp className="h-4 w-4 text-blue-700" />
+            推荐理由：
+          </span>
+          <span className="text-slate-700">{item.recommendReason}</span>
+        </div>
+
+        <div className="rounded-xl bg-indigo-50/50 px-4 py-3">
+          <span className="inline-flex items-center gap-1.5 font-bold text-indigo-950">
+            <Flame className="h-4 w-4 text-rose-600" />
+            目前炒作逻辑：
+          </span>
+          <span className="text-slate-800">{item.hypeLogic}</span>
+        </div>
+
+        <div className="rounded-xl border border-amber-200/80 bg-amber-50/60 px-4 py-3">
+          <span className="inline-flex items-center gap-1.5 font-bold text-amber-900">
+            <AlertTriangle className="h-4 w-4 text-amber-600" />
+            预期风险提示：
+          </span>
+          <span className="text-amber-950">{item.riskWarning}</span>
+        </div>
+      </div>
+
+      {/* 同花顺单股财务指标按需展示条 */}
+      {roeState?.loaded ? (
+        <div className="mt-3 flex flex-wrap items-center gap-x-5 gap-y-1 rounded-xl border border-emerald-200 bg-emerald-50/50 px-4 py-2.5 text-sm text-emerald-950">
+          <span className="font-bold">
+            同花顺官方财报（{roeState.reportPeriod ?? "--"}）：
+          </span>
+          <span>ROE <strong>{roeState.roe !== null ? `${roeState.roe.toFixed(1)}%` : "--"}</strong></span>
+          <span>扣非ROE <strong>{roeState.deductRoe !== null ? `${roeState.deductRoe.toFixed(1)}%` : "--"}</strong></span>
+          <span>毛利率 <strong>{roeState.grossMargin !== null ? `${roeState.grossMargin.toFixed(1)}%` : "--"}</strong></span>
+          <span>净利率 <strong>{roeState.netMargin !== null ? `${roeState.netMargin.toFixed(1)}%` : "--"}</strong></span>
+        </div>
+      ) : null}
+
+      {/* 4. 底部触发条件与快捷操作 */}
+      <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-3">
+        <div className="text-xs text-slate-600">
+          <strong className="text-slate-800">条件确认：</strong>
+          {item.triggerCondition}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <button
+            type="button"
+            onClick={() => void handleLoadRoe()}
+            disabled={roeState?.loading || roeState?.loaded}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-50 disabled:opacity-60"
+          >
+            {roeState?.loading ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Sparkles className="h-3.5 w-3.5 text-blue-600" />
+            )}
+            {roeState?.loaded ? "已查官方ROE" : "查同花顺ROE"}
+          </button>
+
+          <button
+            type="button"
+            onClick={handleFreeze}
+            disabled={alreadyFrozen}
+            className={cn(
+              "inline-flex items-center gap-1.5 rounded-xl px-3.5 py-1.5 text-xs font-semibold transition",
+              alreadyFrozen
+                ? "border border-emerald-200 bg-emerald-50 text-emerald-700"
+                : "bg-blue-700 text-white hover:bg-blue-800 active:scale-95"
+            )}
+          >
+            {alreadyFrozen ? (
+              <>
+                <CheckCircle2 className="h-3.5 w-3.5" />
+                已冻结入档案
+              </>
+            ) : (
+              <>
+                <Lock className="h-3.5 w-3.5" />
+                一键冻结入档案
+              </>
+            )}
+          </button>
+        </div>
+      </div>
+    </article>
+  );
+}
+
+/** 单个体系子页直接嵌入的「按日查询与实时扫描推荐列表」 */
+export function SystemRecommendationsSection({ systemId }: { systemId: SystemId }) {
+  const [selectedDate, setSelectedDate] = useState<string>("");
+  const [selectedSlot, setSelectedSlot] = useState<ScanSlotId | "">("");
+  const { data, loading, error, availableDates, reload } = useLiveRecommendations({
+    date: selectedDate,
+    slot: selectedSlot,
+  });
+  const group = data?.groups[systemId];
+  const slotsForDate = data?.slotsForDate ?? [];
+
+  return (
+    <section className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-blue-200 bg-white p-4 shadow-2xs">
+        <div>
+          <div className="flex flex-wrap items-center gap-2">
+            <h2 className="text-lg font-bold text-slate-900">
+              {selectedDate ? `${selectedDate} 推荐标的` : "今日实时推荐标的"}（
+              {group ? group.items.length : "--"} 只）
+            </h2>
+            {data ? (
+              <span className="rounded-full bg-emerald-50 px-2.5 py-0.5 text-xs font-semibold text-emerald-700 border border-emerald-200">
+                {data.dataSource.source === "ths" ? "同花顺官方实时" : "实时公开行情"} ·{" "}
+                {data.selectedDate ?? data.dataSource.asOfLabel.slice(0, 10)}
+                {data.selectedSlot ? ` (${data.selectedSlot})` : ""}
+              </span>
+            ) : null}
+          </div>
+          <p className="mt-1 text-sm text-slate-600">
+            {group?.focusSummary ?? "正在基于同花顺实时行情扫描本体系符合条件标的..."}
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-sm">
+            <Calendar className="h-4 w-4 text-blue-700 shrink-0" />
+            <input
+              type="date"
+              aria-label="选择扫描日期"
+              value={selectedDate || data?.selectedDate || ""}
+              onChange={(e) => {
+                setSelectedDate(e.target.value);
+                setSelectedSlot("");
+              }}
+              className="bg-transparent text-sm font-medium text-slate-800 focus:outline-none"
+            />
+          </div>
+
+          {availableDates.length > 0 ? (
+            <select
+              aria-label="快速切换已归档日期"
+              value={selectedDate || data?.selectedDate || ""}
+              onChange={(e) => {
+                setSelectedDate(e.target.value);
+                setSelectedSlot("");
+              }}
+              className="rounded-xl border border-slate-200 bg-white px-2.5 py-2 text-xs font-medium text-slate-700"
+            >
+              {availableDates.map((d) => (
+                <option key={d.date} value={d.date}>
+                  {d.date}（{d.slots.join("/")}）
+                </option>
+              ))}
+            </select>
+          ) : null}
+
+          {slotsForDate.length > 1 ? (
+            <div className="inline-flex items-center gap-1 rounded-xl bg-slate-100 p-1 text-xs">
+              <Clock className="ml-1 h-3.5 w-3.5 text-slate-500" />
+              {slotsForDate.map((s) => (
+                <button
+                  key={s}
+                  type="button"
+                  onClick={() => setSelectedSlot(s)}
+                  className={cn(
+                    "rounded-lg px-2 py-0.5 font-semibold",
+                    (selectedSlot || data?.selectedSlot) === s
+                      ? "bg-white text-blue-700 shadow-2xs"
+                      : "text-slate-600"
+                  )}
+                >
+                  {s}
+                </button>
+              ))}
+            </div>
+          ) : null}
+
+          <button
+            type="button"
+            onClick={reload}
+            disabled={loading}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+          >
+            <RefreshCw className={cn("h-4 w-4", loading ? "animate-spin" : "")} />
+            重新扫描
+          </button>
+        </div>
+      </div>
+
+      {loading ? (
+        <div className="flex items-center justify-center gap-2.5 rounded-2xl border border-slate-200 bg-white py-12 text-base text-slate-600">
+          <Loader2 className="h-5 w-5 animate-spin text-blue-700" />
+          正在加载扫描标的并测算买入/止盈/止损价位...
+        </div>
+      ) : error ? (
+        <div className="rounded-2xl border border-amber-200 bg-amber-50 p-5 text-sm text-amber-900">
+          {error}
+        </div>
+      ) : !group || group.items.length === 0 ? (
+        <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-8 text-center text-sm text-slate-600">
+          当日扫描暂无完全达标的候选标的（严守规范第 11 条：宁缺毋滥，允许空仓观察）。
+        </div>
+      ) : (
+        <div className="space-y-4">
+          {group.items.map((item) => (
+            <RecommendationCard key={item.id} item={item} />
+          ))}
+        </div>
+      )}
+
+      {data ? (
+        <p className="text-xs text-slate-500">{data.disclaimer}</p>
+      ) : null}
+    </section>
+  );
+}

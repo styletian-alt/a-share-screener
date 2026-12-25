@@ -36,6 +36,11 @@ credentials.json
 *.sqlite3-shm
 /data/local/
 
+# Python pipeline virtualenv & caches
+scripts/pipeline/.venv/
+**/__pycache__/
+*.pyc
+
 # TypeScript & tooling caches
 *.tsbuildinfo
 next-env.d.ts

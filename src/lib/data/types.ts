@@ -1,6 +1,6 @@
 export type BoardType = "MAIN_SH" | "MAIN_SZ" | "CYB" | "KCB" | "BSE";
 
-export type DataSourceKind = "mock" | "ths";
+export type DataSourceKind = "mock" | "ths" | "public_live";
 
 export type DataMode = "mock" | "auto";
 
