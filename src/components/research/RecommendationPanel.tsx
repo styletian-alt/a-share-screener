@@ -15,6 +15,7 @@ import {
 } from "lucide-react";
 import type {
   DailyScanDateSummary,
+  PersistenceBackend,
   ScanSlotId,
 } from "@/lib/research/daily-scan-store";
 import type {
@@ -34,6 +35,8 @@ export interface RecommendationsApiPayload extends MultiSystemRecommendationsRes
   slotsForDate?: ScanSlotId[];
   availableDates?: DailyScanDateSummary[];
   fromArchive?: boolean;
+  storageBackend?: PersistenceBackend;
+  persistedToCloud?: boolean;
 }
 
 /** 客户端按 date+slot 缓存，避免切换四大子页面时重复等待拉取 */

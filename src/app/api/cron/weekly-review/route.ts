@@ -1,9 +1,13 @@
 import { NextResponse } from "next/server";
-import { getBeijingNowInfo } from "@/lib/research/daily-scan-store";
+import {
+  getBeijingNowInfo,
+  getDailyScanStorageBackend,
+} from "@/lib/research/daily-scan-store";
 import { generatePeriodReview } from "@/lib/research/review-engine";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+export const maxDuration = 60;
 
 function isAuthorizedCron(request: Request): boolean {
   const secret = (process.env.CRON_SECRET ?? "").trim();
@@ -34,6 +38,8 @@ export async function GET(request: Request) {
         ok: true,
         id: report.id,
         periodLabel: report.periodLabel,
+        storageBackend: report.storageBackend ?? getDailyScanStorageBackend(),
+        persistedToCloud: Boolean(report.persistedToCloud),
         scannedDaysCount: report.scannedDaysCount,
         totalPicks: report.totalPicks,
         verifiedT1Count: report.verifiedT1Count,

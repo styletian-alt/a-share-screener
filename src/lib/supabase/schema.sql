@@ -227,3 +227,60 @@ alter table public.backtest_runs enable row level security;
 create policy "backtest_runs_read_authenticated"
   on public.backtest_runs for select to authenticated
   using (true);
+
+-- 7. 每日 18:00 / 21:00 定时扫描快照表（供 Vercel 无服务器云端持久化）
+-- 按 (scan_date, slot) 唯一键存储，避免不同场次并发写入互相覆盖；
+-- 列表查询仅取元数据列，不拉取 payload_json，极大节省云端流量。
+create table if not exists public.daily_scan_snapshots (
+  id uuid primary key default gen_random_uuid(),
+  scan_date date not null,
+  slot text not null check (slot in ('18:00', '21:00', 'manual')),
+  trigger_type text not null default 'manual' check (trigger_type in ('scheduled', 'manual')),
+  source_kind text not null default 'public',
+  total_recommended integer not null default 0,
+  payload_json jsonb not null,
+  saved_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  unique (scan_date, slot)
+);
+
+create index if not exists daily_scan_snapshots_date_idx
+  on public.daily_scan_snapshots (scan_date desc, saved_at desc);
+
+alter table public.daily_scan_snapshots enable row level security;
+
+drop policy if exists "daily_scan_snapshots_read_authenticated" on public.daily_scan_snapshots;
+create policy "daily_scan_snapshots_read_authenticated"
+  on public.daily_scan_snapshots for select to authenticated
+  using (true);
+
+-- 8. 周期复盘报告表（周六周度复盘 + 自然月复盘云端持久化）
+create table if not exists public.period_reviews (
+  review_id text primary key,
+  period_kind text not null check (period_kind in ('weekly', 'monthly')),
+  period_label text not null,
+  start_date date not null,
+  end_date date not null,
+  generated_at timestamptz not null default now(),
+  latest_market_date date,
+  scanned_days_count integer not null default 0,
+  total_picks integer not null default 0,
+  verified_t1_count integer not null default 0,
+  overall_win_rate_pct numeric(6, 2),
+  overall_avg_net_return_pct numeric(8, 2),
+  report_json jsonb not null,
+  updated_at timestamptz not null default now()
+);
+
+create index if not exists period_reviews_generated_idx
+  on public.period_reviews (generated_at desc);
+
+create index if not exists period_reviews_kind_end_idx
+  on public.period_reviews (period_kind, end_date desc);
+
+alter table public.period_reviews enable row level security;
+
+drop policy if exists "period_reviews_read_authenticated" on public.period_reviews;
+create policy "period_reviews_read_authenticated"
+  on public.period_reviews for select to authenticated
+  using (true);

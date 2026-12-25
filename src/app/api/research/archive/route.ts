@@ -1,5 +1,8 @@
 import { NextResponse } from "next/server";
-import { getSupabaseServerStatus } from "@/lib/supabase/server";
+import {
+  getSupabaseServerStatus,
+  testSupabasePersistenceTables,
+} from "@/lib/supabase/server";
 import { createSnapshotFingerprint } from "@/lib/research/scorers";
 
 export const runtime = "nodejs";
@@ -7,18 +10,29 @@ export const dynamic = "force-dynamic";
 
 /**
  * GET /api/research/archive
- * 返回云端归档存储状态（Supabase 是否已配置）与统一规范提醒，绝不返回虚构样本。
+ * 返回云端归档存储状态（Supabase 是否已配置，传 ?verify=true 时实测云端建表连通性）与统一规范提醒，绝不返回虚构样本。
  */
-export async function GET() {
+export async function GET(request: Request) {
+  const { searchParams } = new URL(request.url);
+  const shouldVerify = searchParams.get("verify") === "true";
   const supabase = getSupabaseServerStatus();
+  const persistenceCheck = shouldVerify ? await testSupabasePersistenceTables() : undefined;
+
   return NextResponse.json(
     {
-      storageMode: supabase.readyForCloudSync ? "supabase_ready" : "local_browser_immutable",
+      storageMode: supabase.readyForServerPersistence
+        ? "supabase_cloud_persistence"
+        : supabase.readyForCloudSync
+        ? "supabase_ready"
+        : "local_browser_immutable",
       supabase,
+      persistenceCheck,
       immutableEnforced: true,
-      note: supabase.readyForCloudSync
-        ? "已检测到 Supabase 环境变量，可在执行 schema.sql 后切换至云端不可篡改预测档案库。"
-        : "当前未配置 Supabase，预测档案采用本机浏览器只追加（Append-Only）冻结存储；配置 Supabase 后可同步云端。",
+      note: supabase.readyForServerPersistence
+        ? "已启用 Supabase 云端服务端持久化（每日扫描快照 daily_scan_snapshots 与周期复盘 period_reviews 自动落库，本地 JSON 作为降级备份）。"
+        : supabase.readyForCloudSync
+        ? "已配置 Supabase URL 与 Anon Key；补充 SUPABASE_SERVICE_ROLE_KEY 并执行 schema.sql 后即可启用每日扫描与复盘云端持久化。"
+        : "当前未配置 Supabase，预测档案采用本机浏览器只追加存储，每日扫描与复盘使用本地 JSON 降级；配置 Supabase 后可自动切换云端持久化。",
     },
     { headers: { "Cache-Control": "no-store" } }
   );

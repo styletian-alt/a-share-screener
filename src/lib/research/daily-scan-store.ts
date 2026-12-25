@@ -1,8 +1,14 @@
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
+import {
+  isSupabaseServerPersistenceConfigured,
+  supabaseRestSelect,
+  supabaseRestUpsert,
+} from "@/lib/supabase/server";
 import type { MultiSystemRecommendationsResponse } from "./recommendation-engine";
 
 export type ScanSlotId = "18:00" | "21:00" | "manual";
+export type PersistenceBackend = "supabase" | "local_json";
 
 export interface DailyScanSlotRecord {
   slot: ScanSlotId;
@@ -16,6 +22,8 @@ export interface DailyScanFile {
   updatedAt: string;
   latestSlot: ScanSlotId;
   slots: Partial<Record<ScanSlotId, DailyScanSlotRecord>>;
+  storageBackend?: PersistenceBackend;
+  persistedToCloud?: boolean;
 }
 
 export interface DailyScanDateSummary {
@@ -27,7 +35,30 @@ export interface DailyScanDateSummary {
   sourceKind: string;
 }
 
+interface SupabaseDailyScanRow {
+  scan_date: string;
+  slot: ScanSlotId;
+  trigger_type: "scheduled" | "manual";
+  source_kind?: string;
+  total_recommended?: number;
+  payload_json: MultiSystemRecommendationsResponse;
+  saved_at: string;
+}
+
+interface SupabaseDailyScanSummaryRow {
+  scan_date: string;
+  slot: ScanSlotId;
+  saved_at: string;
+  total_recommended: number;
+  source_kind: string;
+}
+
 const DAILY_SCANS_DIR = path.join(process.cwd(), "data", "research", "daily-scans");
+const VALID_SLOTS = new Set<ScanSlotId>(["18:00", "21:00", "manual"]);
+
+export function getDailyScanStorageBackend(): PersistenceBackend {
+  return isSupabaseServerPersistenceConfigured() ? "supabase" : "local_json";
+}
 
 export function getBeijingNowInfo(date = new Date()) {
   const formatter = new Intl.DateTimeFormat("en-CA", {
@@ -96,52 +127,59 @@ function countTotalRecommended(data: MultiSystemRecommendationsResponse): number
   );
 }
 
-export async function readDailyScanFile(dateStr: string): Promise<DailyScanFile | null> {
+function normalizeDateKey(raw: string): string {
+  return raw.slice(0, 10);
+}
+
+function assembleDailyScanFileFromRows(
+  dateStr: string,
+  rows: SupabaseDailyScanRow[]
+): DailyScanFile | null {
+  const slots: Partial<Record<ScanSlotId, DailyScanSlotRecord>> = {};
+  let latestSlot: ScanSlotId = "manual";
+  let updatedAt = "";
+
+  for (const row of rows) {
+    if (!VALID_SLOTS.has(row.slot) || !row.payload_json) continue;
+    slots[row.slot] = {
+      slot: row.slot,
+      savedAt: row.saved_at,
+      trigger: row.trigger_type === "scheduled" ? "scheduled" : "manual",
+      data: row.payload_json,
+    };
+    if (!updatedAt || row.saved_at >= updatedAt) {
+      updatedAt = row.saved_at;
+      latestSlot = row.slot;
+    }
+  }
+
+  if (Object.keys(slots).length === 0) return null;
+
+  return {
+    date: dateStr,
+    updatedAt: updatedAt || new Date().toISOString(),
+    latestSlot,
+    slots,
+    storageBackend: "supabase",
+    persistedToCloud: true,
+  };
+}
+
+async function readLocalDailyScanFile(dateStr: string): Promise<DailyScanFile | null> {
   if (!isValidDateStr(dateStr)) return null;
   try {
     const raw = await readFile(getFilePathForDate(dateStr), "utf-8");
-    return JSON.parse(raw) as DailyScanFile;
+    const parsed = JSON.parse(raw) as DailyScanFile;
+    return {
+      ...parsed,
+      storageBackend: "local_json",
+    };
   } catch {
     return null;
   }
 }
 
-export async function saveDailyScanSnapshot(params: {
-  dateStr?: string;
-  slot: ScanSlotId;
-  trigger: "scheduled" | "manual";
-  data: MultiSystemRecommendationsResponse;
-}): Promise<DailyScanFile> {
-  const bj = getBeijingNowInfo();
-  const dateStr = params.dateStr && isValidDateStr(params.dateStr) ? params.dateStr : bj.dateStr;
-  const nowIso = new Date().toISOString();
-
-  const existing = await readDailyScanFile(dateStr);
-  const next: DailyScanFile = {
-    date: dateStr,
-    updatedAt: nowIso,
-    latestSlot: params.slot,
-    slots: {
-      ...(existing?.slots ?? {}),
-      [params.slot]: {
-        slot: params.slot,
-        savedAt: nowIso,
-        trigger: params.trigger,
-        data: params.data,
-      },
-    },
-  };
-
-  try {
-    await mkdir(DAILY_SCANS_DIR, { recursive: true });
-    await writeFile(getFilePathForDate(dateStr), JSON.stringify(next, null, 2), "utf-8");
-  } catch {
-    // 只读云端 Serverless 文件系统时静默忽略本地写盘，不阻断接口响应
-  }
-  return next;
-}
-
-export async function listAvailableScanDates(): Promise<DailyScanDateSummary[]> {
+async function listLocalScanDates(): Promise<DailyScanDateSummary[]> {
   try {
     const entries = await readdir(DAILY_SCANS_DIR);
     const jsonFiles = entries
@@ -175,22 +213,184 @@ export async function listAvailableScanDates(): Promise<DailyScanDateSummary[]> 
   }
 }
 
+export async function readDailyScanFile(dateStr: string): Promise<DailyScanFile | null> {
+  if (!isValidDateStr(dateStr)) return null;
+
+  // 1. 优先从 Supabase 读取云端归档
+  if (isSupabaseServerPersistenceConfigured()) {
+    const rows = await supabaseRestSelect<SupabaseDailyScanRow>(
+      "daily_scan_snapshots",
+      `select=scan_date,slot,trigger_type,saved_at,payload_json&scan_date=eq.${encodeURIComponent(
+        dateStr
+      )}&order=saved_at.asc`
+    );
+    if (rows && rows.length > 0) {
+      const assembled = assembleDailyScanFileFromRows(dateStr, rows);
+      if (assembled) return assembled;
+    }
+  }
+
+  // 2. 降级读取本地 JSON（本地开发或云端尚未迁移的历史快照）
+  return readLocalDailyScanFile(dateStr);
+}
+
+export async function saveDailyScanSnapshot(params: {
+  dateStr?: string;
+  slot: ScanSlotId;
+  trigger: "scheduled" | "manual";
+  data: MultiSystemRecommendationsResponse;
+}): Promise<DailyScanFile> {
+  const bj = getBeijingNowInfo();
+  const dateStr = params.dateStr && isValidDateStr(params.dateStr) ? params.dateStr : bj.dateStr;
+  const nowIso = new Date().toISOString();
+
+  const existing = await readDailyScanFile(dateStr);
+  const next: DailyScanFile = {
+    date: dateStr,
+    updatedAt: nowIso,
+    latestSlot: params.slot,
+    slots: {
+      ...(existing?.slots ?? {}),
+      [params.slot]: {
+        slot: params.slot,
+        savedAt: nowIso,
+        trigger: params.trigger,
+        data: params.data,
+      },
+    },
+  };
+
+  // 1. 若已配置 Supabase，优先 upsert 到云端 daily_scan_snapshots 表（按 scan_date + slot 隔离）
+  let persistedToCloud = false;
+  if (isSupabaseServerPersistenceConfigured()) {
+    persistedToCloud = await supabaseRestUpsert(
+      "daily_scan_snapshots",
+      {
+        scan_date: dateStr,
+        slot: params.slot,
+        trigger_type: params.trigger,
+        source_kind: params.data.dataSource.source,
+        total_recommended: countTotalRecommended(params.data),
+        payload_json: params.data,
+        saved_at: nowIso,
+        updated_at: nowIso,
+      },
+      "scan_date,slot"
+    );
+  }
+
+  // 2. 同时尽力落盘本地 JSON（Vercel 只读文件系统下静默忽略，本地开发实时同步）
+  try {
+    await mkdir(DAILY_SCANS_DIR, { recursive: true });
+    await writeFile(getFilePathForDate(dateStr), JSON.stringify(next, null, 2), "utf-8");
+  } catch {
+    // 只读云端 Serverless 文件系统时静默忽略本地写盘，不阻断接口响应
+  }
+
+  return {
+    ...next,
+    storageBackend: persistedToCloud ? "supabase" : "local_json",
+    persistedToCloud,
+  };
+}
+
+export async function listAvailableScanDates(): Promise<DailyScanDateSummary[]> {
+  const localSummaries = await listLocalScanDates();
+
+  if (!isSupabaseServerPersistenceConfigured()) {
+    return localSummaries;
+  }
+
+  const rows = await supabaseRestSelect<SupabaseDailyScanSummaryRow>(
+    "daily_scan_snapshots",
+    "select=scan_date,slot,saved_at,total_recommended,source_kind&order=scan_date.desc,saved_at.desc&limit=500"
+  );
+
+  if (!rows) {
+    return localSummaries;
+  }
+
+  const byDate = new Map<string, DailyScanDateSummary>();
+
+  for (const row of rows) {
+    if (!VALID_SLOTS.has(row.slot)) continue;
+    const d = normalizeDateKey(row.scan_date);
+    const existing = byDate.get(d);
+    if (!existing) {
+      byDate.set(d, {
+        date: d,
+        slots: [row.slot],
+        latestSlot: row.slot,
+        updatedAt: row.saved_at,
+        totalRecommended: Number(row.total_recommended ?? 0),
+        sourceKind: row.source_kind || "public",
+      });
+    } else {
+      if (!existing.slots.includes(row.slot)) {
+        existing.slots.push(row.slot);
+      }
+      if (row.saved_at > existing.updatedAt) {
+        existing.updatedAt = row.saved_at;
+        existing.latestSlot = row.slot;
+        existing.totalRecommended = Number(row.total_recommended ?? existing.totalRecommended);
+        existing.sourceKind = row.source_kind || existing.sourceKind;
+      }
+    }
+  }
+
+  // 合并本地尚未迁移的历史日期（云端同日优先）
+  for (const local of localSummaries) {
+    if (!byDate.has(local.date)) {
+      byDate.set(local.date, local);
+    }
+  }
+
+  return Array.from(byDate.values()).sort((a, b) => (a.date < b.date ? 1 : -1));
+}
+
 export async function readDailyScansInRange(
   startDate: string,
   endDate: string
 ): Promise<DailyScanFile[]> {
-  const all = await listAvailableScanDates();
-  const matchedDates = all
+  const byDate = new Map<string, DailyScanFile>();
+
+  // 1. 优先批量读取 Supabase 区间快照（单次 HTTP 请求，无需逐天 N+1 查询）
+  if (isSupabaseServerPersistenceConfigured()) {
+    const rows = await supabaseRestSelect<SupabaseDailyScanRow>(
+      "daily_scan_snapshots",
+      `select=scan_date,slot,trigger_type,saved_at,payload_json&and=(scan_date.gte.${encodeURIComponent(
+        startDate
+      )},scan_date.lte.${encodeURIComponent(endDate)})&order=scan_date.asc,saved_at.asc`
+    );
+
+    if (rows && rows.length > 0) {
+      const grouped = new Map<string, SupabaseDailyScanRow[]>();
+      for (const row of rows) {
+        const d = normalizeDateKey(row.scan_date);
+        const list = grouped.get(d) ?? [];
+        list.push(row);
+        grouped.set(d, list);
+      }
+      for (const [d, dateRows] of grouped.entries()) {
+        const assembled = assembleDailyScanFileFromRows(d, dateRows);
+        if (assembled) byDate.set(d, assembled);
+      }
+    }
+  }
+
+  // 2. 补齐本地目录中尚未同步到云端的同区间历史快照
+  const localDates = await listLocalScanDates();
+  const matchedLocalDates = localDates
     .map((d) => d.date)
-    .filter((d) => d >= startDate && d <= endDate)
+    .filter((d) => d >= startDate && d <= endDate && !byDate.has(d))
     .sort();
 
-  const records: DailyScanFile[] = [];
-  for (const d of matchedDates) {
-    const f = await readDailyScanFile(d);
-    if (f) records.push(f);
+  for (const d of matchedLocalDates) {
+    const f = await readLocalDailyScanFile(d);
+    if (f) byDate.set(d, f);
   }
-  return records;
+
+  return Array.from(byDate.values()).sort((a, b) => (a.date > b.date ? 1 : -1));
 }
 
 export function getPrimaryDataFromDailyFile(

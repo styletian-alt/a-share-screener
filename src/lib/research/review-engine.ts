@@ -1,12 +1,18 @@
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { getStocksSnapshot } from "@/lib/data/ths-adapter";
+import {
+  isSupabaseServerPersistenceConfigured,
+  supabaseRestSelect,
+  supabaseRestUpsert,
+} from "@/lib/supabase/server";
 import { SYSTEM_META } from "./catalog";
 import {
   getBeijingNowInfo,
   getPrimaryDataFromDailyFile,
   readDailyScansInRange,
   type DailyScanFile,
+  type PersistenceBackend,
 } from "./daily-scan-store";
 import type { LiveRecommendationItem } from "./recommendation-engine";
 import type { SystemId } from "./types";
@@ -76,6 +82,35 @@ export interface PeriodReviewReport {
   suggestions: string[];
   details: ReviewedPickDetail[];
   dataGaps: string[];
+  storageBackend?: PersistenceBackend;
+  persistedToCloud?: boolean;
+}
+
+export interface SavedReviewSummary {
+  id: string;
+  periodKind: ReviewPeriodKind;
+  periodLabel: string;
+  generatedAt: string;
+  scannedDaysCount: number;
+  totalPicks: number;
+  verifiedT1Count: number;
+  overallAvgNetReturnPct: number | null;
+  storageBackend?: PersistenceBackend;
+}
+
+interface SupabasePeriodReviewSummaryRow {
+  review_id: string;
+  period_kind: ReviewPeriodKind;
+  period_label: string;
+  generated_at: string;
+  scanned_days_count: number;
+  total_picks: number;
+  verified_t1_count: number;
+  overall_avg_net_return_pct: number | string | null;
+}
+
+interface SupabasePeriodReviewDetailRow {
+  report_json: PeriodReviewReport;
 }
 
 const REVIEWS_DIR = path.join(process.cwd(), "data", "research", "reviews");
@@ -383,7 +418,35 @@ export async function generatePeriodReview(params: {
     dataGaps,
   };
 
+  let persistedToCloud = false;
   if (params.persist !== false) {
+    // 1. 优先写入 Supabase period_reviews 表
+    if (isSupabaseServerPersistenceConfigured()) {
+      persistedToCloud = await supabaseRestUpsert(
+        "period_reviews",
+        {
+          review_id: report.id,
+          period_kind: report.periodKind,
+          period_label: report.periodLabel,
+          start_date: report.startDate,
+          end_date: report.endDate,
+          generated_at: report.generatedAt,
+          latest_market_date: /^\d{4}-\d{2}-\d{2}$/.test(report.latestMarketDate)
+            ? report.latestMarketDate
+            : null,
+          scanned_days_count: report.scannedDaysCount,
+          total_picks: report.totalPicks,
+          verified_t1_count: report.verifiedT1Count,
+          overall_win_rate_pct: report.overallWinRatePct,
+          overall_avg_net_return_pct: report.overallAvgNetReturnPct,
+          report_json: report,
+          updated_at: report.generatedAt,
+        },
+        "review_id"
+      );
+    }
+
+    // 2. 同时尽力落盘本地 JSON（Vercel 只读文件系统静默降级）
     try {
       await mkdir(REVIEWS_DIR, { recursive: true });
       await writeFile(
@@ -396,25 +459,18 @@ export async function generatePeriodReview(params: {
     }
   }
 
-  return report;
+  return {
+    ...report,
+    storageBackend: persistedToCloud ? "supabase" : "local_json",
+    persistedToCloud,
+  };
 }
 
-export async function listSavedReviews(): Promise<
-  Array<{
-    id: string;
-    periodKind: ReviewPeriodKind;
-    periodLabel: string;
-    generatedAt: string;
-    scannedDaysCount: number;
-    totalPicks: number;
-    verifiedT1Count: number;
-    overallAvgNetReturnPct: number | null;
-  }>
-> {
+async function listLocalSavedReviews(): Promise<SavedReviewSummary[]> {
   try {
     const entries = await readdir(REVIEWS_DIR);
     const files = entries.filter((f) => f.endsWith(".json")).sort().reverse();
-    const out = [];
+    const out: SavedReviewSummary[] = [];
     for (const f of files.slice(0, 24)) {
       try {
         const raw = await readFile(path.join(REVIEWS_DIR, f), "utf-8");
@@ -428,6 +484,7 @@ export async function listSavedReviews(): Promise<
           totalPicks: r.totalPicks,
           verifiedT1Count: r.verifiedT1Count,
           overallAvgNetReturnPct: r.overallAvgNetReturnPct,
+          storageBackend: "local_json",
         });
       } catch {
         continue;
@@ -437,4 +494,79 @@ export async function listSavedReviews(): Promise<
   } catch {
     return [];
   }
+}
+
+export async function readSavedReviewById(id: string): Promise<PeriodReviewReport | null> {
+  if (!/^(weekly|monthly)-\d{4}-\d{2}(-\d{2})?$/.test(id)) return null;
+
+  if (isSupabaseServerPersistenceConfigured()) {
+    const rows = await supabaseRestSelect<SupabasePeriodReviewDetailRow>(
+      "period_reviews",
+      `select=report_json&review_id=eq.${encodeURIComponent(id)}&limit=1`
+    );
+    if (rows && rows.length > 0 && rows[0].report_json) {
+      return {
+        ...rows[0].report_json,
+        storageBackend: "supabase",
+        persistedToCloud: true,
+      };
+    }
+  }
+
+  try {
+    const raw = await readFile(path.join(REVIEWS_DIR, `${id}.json`), "utf-8");
+    const parsed = JSON.parse(raw) as PeriodReviewReport;
+    return {
+      ...parsed,
+      storageBackend: "local_json",
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function listSavedReviews(): Promise<SavedReviewSummary[]> {
+  const localReviews = await listLocalSavedReviews();
+
+  if (!isSupabaseServerPersistenceConfigured()) {
+    return localReviews;
+  }
+
+  const rows = await supabaseRestSelect<SupabasePeriodReviewSummaryRow>(
+    "period_reviews",
+    "select=review_id,period_kind,period_label,generated_at,scanned_days_count,total_picks,verified_t1_count,overall_avg_net_return_pct&order=generated_at.desc&limit=24"
+  );
+
+  if (!rows) {
+    return localReviews;
+  }
+
+  const byId = new Map<string, SavedReviewSummary>();
+  for (const r of rows) {
+    const avgNum =
+      r.overall_avg_net_return_pct === null || r.overall_avg_net_return_pct === undefined
+        ? null
+        : Number(r.overall_avg_net_return_pct);
+    byId.set(r.review_id, {
+      id: r.review_id,
+      periodKind: r.period_kind,
+      periodLabel: r.period_label,
+      generatedAt: r.generated_at,
+      scannedDaysCount: Number(r.scanned_days_count ?? 0),
+      totalPicks: Number(r.total_picks ?? 0),
+      verifiedT1Count: Number(r.verified_t1_count ?? 0),
+      overallAvgNetReturnPct: Number.isFinite(avgNum) ? avgNum : null,
+      storageBackend: "supabase",
+    });
+  }
+
+  for (const local of localReviews) {
+    if (!byId.has(local.id)) {
+      byId.set(local.id, local);
+    }
+  }
+
+  return Array.from(byId.values())
+    .sort((a, b) => (a.generatedAt < b.generatedAt ? 1 : -1))
+    .slice(0, 24);
 }

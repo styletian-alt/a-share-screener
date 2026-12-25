@@ -325,11 +325,24 @@ export function ResearchHubView() {
         </div>
 
         {data ? (
-          <span className="text-xs font-medium text-slate-500">
-            {data.fromArchive ? "归档快照" : "实时扫描"} · {data.selectedDate}（{data.selectedSlot}）·{" "}
-            {data.dataSource.source === "ths" ? "同花顺官方实时" : "公开实时"} · 扫描{" "}
-            {data.universeTotal} 只
-          </span>
+          <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-slate-500">
+            <span>
+              {data.fromArchive ? "归档快照" : "实时扫描"} · {data.selectedDate}（
+              {data.selectedSlot}）·{" "}
+              {data.dataSource.source === "ths" ? "同花顺官方实时" : "公开实时"} · 扫描{" "}
+              {data.universeTotal} 只
+            </span>
+            <span
+              className={cn(
+                "rounded-full border px-2 py-0.5 text-[11px] font-semibold",
+                data.storageBackend === "supabase"
+                  ? "border-emerald-200 bg-emerald-50 text-emerald-700"
+                  : "border-slate-200 bg-slate-50 text-slate-600"
+              )}
+            >
+              {data.storageBackend === "supabase" ? "Supabase 云端存储" : "本地 JSON 降级"}
+            </span>
+          </div>
         ) : null}
       </div>
 

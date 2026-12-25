@@ -52,7 +52,10 @@ export function ReviewReportModal({
               {report ? (
                 <p className="text-xs text-slate-500">
                   复盘区间：{report.startDate} ~ {report.endDate} · 最新核验行情日：
-                  {report.latestMarketDate}
+                  {report.latestMarketDate} ·{" "}
+                  {report.storageBackend === "supabase"
+                    ? "已同步 Supabase 云端"
+                    : "本地 JSON 降级存储"}
                 </p>
               ) : null}
             </div>

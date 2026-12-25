@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import {
   getBeijingNowInfo,
+  getDailyScanStorageBackend,
   saveDailyScanSnapshot,
   type ScanSlotId,
 } from "@/lib/research/daily-scan-store";
@@ -8,6 +9,7 @@ import { generateMultiSystemRecommendations } from "@/lib/research/recommendatio
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+export const maxDuration = 60;
 
 function isAuthorizedCron(request: Request): boolean {
   const secret = (process.env.CRON_SECRET ?? "").trim();
@@ -61,6 +63,8 @@ export async function GET(request: Request) {
         date: saved.date,
         slot,
         savedAt: saved.updatedAt,
+        storageBackend: saved.storageBackend ?? getDailyScanStorageBackend(),
+        persistedToCloud: Boolean(saved.persistedToCloud),
         universeTotal: data.universeTotal,
         counts: {
           shortTerm: data.groups["short-term"].items.length,

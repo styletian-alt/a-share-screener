@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import {
   getBeijingNowInfo,
+  getDailyScanStorageBackend,
   getPrimaryDataFromDailyFile,
   listAvailableScanDates,
   readDailyScanFile,
@@ -11,6 +12,7 @@ import { generateMultiSystemRecommendations } from "@/lib/research/recommendatio
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+export const maxDuration = 60;
 
 function parseSlot(raw: string | null): ScanSlotId | null {
   if (raw === "18:00" || raw === "21:00" || raw === "manual") return raw;
@@ -50,6 +52,7 @@ export async function GET(request: Request) {
               slotsForDate: Object.keys(existingFile.slots) as ScanSlotId[],
               availableDates,
               fromArchive: true,
+              storageBackend: existingFile.storageBackend ?? getDailyScanStorageBackend(),
             },
             { headers: { "Cache-Control": "no-store" } }
           );
@@ -90,6 +93,8 @@ export async function GET(request: Request) {
         slotsForDate: Object.keys(saved.slots) as ScanSlotId[],
         availableDates,
         fromArchive: false,
+        storageBackend: saved.storageBackend ?? getDailyScanStorageBackend(),
+        persistedToCloud: Boolean(saved.persistedToCloud),
       },
       { headers: { "Cache-Control": "no-store" } }
     );

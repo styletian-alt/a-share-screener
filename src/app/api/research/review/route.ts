@@ -1,28 +1,49 @@
 import { NextResponse } from "next/server";
+import { getDailyScanStorageBackend } from "@/lib/research/daily-scan-store";
 import {
   generatePeriodReview,
   listSavedReviews,
+  readSavedReviewById,
   type ReviewPeriodKind,
 } from "@/lib/research/review-engine";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+export const maxDuration = 60;
 
 /**
  * GET /api/research/review
- * 列出已落盘的周六复盘与自然月复盘摘要
+ * - 带 ?id=monthly-2026-12 或 ?id=weekly-2026-12-27 时返回该份已归档复盘完整报告
+ * - 不带参数时列出已落库（Supabase 优先 + 本地 JSON 降级）的周六复盘与自然月复盘摘要
  */
-export async function GET() {
+export async function GET(request: Request) {
+  const { searchParams } = new URL(request.url);
+  const id = searchParams.get("id")?.trim();
+
+  if (id) {
+    const report = await readSavedReviewById(id);
+    if (!report) {
+      return NextResponse.json(
+        { error: `未找到编号为 ${id} 的历史复盘报告` },
+        { status: 404, headers: { "Cache-Control": "no-store" } }
+      );
+    }
+    return NextResponse.json(report, { headers: { "Cache-Control": "no-store" } });
+  }
+
   const saved = await listSavedReviews();
   return NextResponse.json(
-    { reviews: saved },
+    {
+      reviews: saved,
+      storageBackend: getDailyScanStorageBackend(),
+    },
     { headers: { "Cache-Control": "no-store" } }
   );
 }
 
 /**
  * POST /api/research/review
- * 立即执行「周六周度复盘」或「自然月复盘」，返回完整统计、结论与操作建议并持久化保存。
+ * 立即执行「周六周度复盘」或「自然月复盘」，返回完整统计、结论与操作建议并持久化保存（Supabase 优先 + 本地 JSON 降级）。
  */
 export async function POST(request: Request) {
   try {

@@ -41,10 +41,10 @@ jobs:
             ENDPOINT="/api/cron/weekly-review"
           fi
 
-          AUTH_HEADER=""
+          CURL_ARGS=(--fail --silent --show-error)
           if [ -n "$CRON_SECRET" ]; then
-            AUTH_HEADER="-H Authorization: Bearer ${CRON_SECRET}"
+            CURL_ARGS+=(-H "Authorization: Bearer ${CRON_SECRET}")
           fi
 
           echo "Calling ${APP_BASE_URL}${ENDPOINT}"
-          curl --fail --silent --show-error ${AUTH_HEADER} "${APP_BASE_URL}${ENDPOINT}"
+          curl "${CURL_ARGS[@]}" "${APP_BASE_URL}${ENDPOINT}"
