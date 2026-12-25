@@ -8,7 +8,10 @@ import {
   EVIDENCE_STAGES,
   MAPPING_TIERS,
 } from "@/lib/research/catalog";
-import { evaluateAiIndustryThreeRankings } from "@/lib/research/scorers";
+import {
+  evaluateAiIndustryThreeRankings,
+  evaluateMarketImpliedAwareness,
+} from "@/lib/research/scorers";
 import { useResearchArchive } from "@/lib/research/archive-store";
 import type {
   AiCertaintyScoreInput,
@@ -48,6 +51,12 @@ export function AiIndustrySystemView() {
   const [awarenessStage, setAwarenessStage] = useState<AwarenessStage>("M1");
   const [mappingTier, setMappingTier] = useState<MappingTier>("B");
 
+  // V1.1 动态市场隐含认知度纠偏模拟器输入
+  const [simPos52w, setSimPos52w] = useState("85");
+  const [simPe, setSimPe] = useState("92");
+  const [simTurn, setSimTurn] = useState("9.5");
+  const [simRet5d, setSimRet5d] = useState("11");
+
   // 三套严格独立 100 分评分状态（绝不混合为一个分）
   const [certainty, setCertainty] = useState<AiCertaintyScoreInput>({
     techMaturity: 11,
@@ -80,6 +89,21 @@ export function AiIndustrySystemView() {
     themeLinkage: 7,
   });
 
+  const impliedCheck = useMemo(() => {
+    const num = (v: string) => {
+      const n = Number(v);
+      return v.trim() !== "" && Number.isFinite(n) ? n : null;
+    };
+    return evaluateMarketImpliedAwareness({
+      staticStage: awarenessStage,
+      pos52wPct: num(simPos52w),
+      peTtm: num(simPe),
+      psTtm: null,
+      turnoverRatePct: num(simTurn),
+      ret5dPct: num(simRet5d),
+    });
+  }, [awarenessStage, simPos52w, simPe, simTurn, simRet5d]);
+
   const evalRes = useMemo(
     () =>
       evaluateAiIndustryThreeRankings({
@@ -87,10 +111,10 @@ export function AiIndustrySystemView() {
         highOdds,
         trading,
         evidenceStage,
-        awarenessStage,
+        awarenessStage: impliedCheck.impliedStage,
         mappingTier,
       }),
-    [certainty, highOdds, trading, evidenceStage, awarenessStage, mappingTier]
+    [certainty, highOdds, trading, evidenceStage, impliedCheck.impliedStage, mappingTier]
   );
 
   const modelObj = AI_MODELS.find((m) => m.id === selectedModel)!;
@@ -242,9 +266,37 @@ export function AiIndustrySystemView() {
             </table>
           </div>
           <p className="mt-2 text-[11px] text-slate-500">
-            当前阶段：<strong>{evidenceStage}</strong>（{EVIDENCE_STAGES.find((x) => x.stage === evidenceStage)?.label}）
-            × <strong>{awarenessStage}</strong>（{AWARENESS_STAGES.find((x) => x.stage === awarenessStage)?.label}）
+            静态研究阶段：<strong>{evidenceStage}</strong> × <strong>{awarenessStage}</strong> → V1.1 实时纠偏隐含认知：
+            <strong className="text-violet-800">{impliedCheck.impliedStage}</strong>
+            （拥挤仓位系数 ×{impliedCheck.crowdingRiskFactor}）
           </p>
+
+          {/* V1.1 动态隐含认知纠偏校验条 */}
+          <div className="mt-3 rounded-lg border border-violet-200 bg-violet-50/40 p-2.5 space-y-2 text-[11px]">
+            <div className="font-bold text-violet-900">
+              V1.1 动态市场隐含认知纠偏（防静态 M1/M2 标签滞后追高）
+            </div>
+            <div className="grid grid-cols-4 gap-1.5">
+              {[
+                { label: "52周分位%", val: simPos52w, set: setSimPos52w },
+                { label: "PE(TTM)", val: simPe, set: setSimPe },
+                { label: "换手率%", val: simTurn, set: setSimTurn },
+                { label: "近5日涨幅%", val: simRet5d, set: setSimRet5d },
+              ].map((f) => (
+                <label key={f.label} className="block">
+                  <span className="text-[10px] text-slate-500">{f.label}</span>
+                  <input
+                    type="number"
+                    step="0.5"
+                    value={f.val}
+                    onChange={(e) => f.set(e.target.value)}
+                    className="mt-0.5 w-full rounded border border-slate-200 bg-white px-1.5 py-0.5 tabular-nums"
+                  />
+                </label>
+              ))}
+            </div>
+            <div className="text-slate-700">{impliedCheck.explanation}</div>
+          </div>
         </section>
 
         <section className="rounded-xl border border-slate-200 bg-white p-4 shadow-2xs">

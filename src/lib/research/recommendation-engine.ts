@@ -4,9 +4,16 @@ import { BOARD_FULL_LABELS } from "@/lib/data/screener";
 import { getStocksSnapshot } from "@/lib/data/ths-adapter";
 import type { DataSourceMeta, StockItem } from "@/lib/data/types";
 import { SENTIMENT_STAGES, SHORT_TERM_MODES } from "./catalog";
-import { evaluateShortTermScore } from "./scorers";
+import {
+  calculateThreeScenarioValuation,
+  evaluateMarketImpliedAwareness,
+  evaluateShortTermScore,
+  evaluateValueTrapAndCashQuality,
+} from "./scorers";
 import { RESEARCH_PROFILE_BY_CODE, RESEARCH_UNIVERSE } from "./universe";
 import type {
+  AwarenessStage,
+  ChiNextEmpiricalGateStatus,
   EvidenceTag,
   IntradayThreeScenarios,
   ResearchPool,
@@ -15,6 +22,7 @@ import type {
   ShortTermWeightRegime,
   SystemId,
   ThemeRole,
+  ValueInflectionTag,
 } from "./types";
 
 /**
@@ -87,6 +95,54 @@ export interface LiveRecommendationItem {
   positionRiskNotes?: string[];
   /** 体系一 V1.1：次日 09:15–10:00 三情景预案（If-Then）与核心反证 */
   intradayScenarios?: IntradayThreeScenarios;
+  /** 体系二 V1.1：盈利含金量（PE/PCF 净现比）、拐点标签、三情景概率加权 EV 与凸性比 */
+  cashflowToProfitRatio?: number | null;
+  inflectionTag?: ValueInflectionTag;
+  probabilityWeightedEvPct?: number | null;
+  convexityRatio?: number | null;
+  halfKellyCapPct?: number | null;
+  /** 体系三 V1.1：动态市场隐含认知度纠偏 & 三榜共振归属 */
+  staticAwareness?: AwarenessStage;
+  impliedAwareness?: AwarenessStage;
+  awarenessDrift?: "overheated" | "underpriced_pullback" | "aligned";
+  awarenessExplanation?: string;
+  aiResonanceBoards?: Array<"确定性榜" | "高赔率榜" | "交易榜">;
+  /** 体系四 V1.1：样本内实证 EV 门控状态、OOS 净 EV 与 Wilson 95% 胜率置信区间 */
+  empiricalGateStatus?: ChiNextEmpiricalGateStatus;
+  empiricalOosEvPct?: number | null;
+  empiricalWilsonCi?: [number | null, number | null];
+}
+
+export interface ValueMarketContext {
+  version: "V1.1";
+  scannedCount: number;
+  vetoedCount: number;
+  vetoSamples: Array<{ name: string; code: string; reason: string }>;
+  avgCashflowCoverage: number | null;
+  rightSideCount: number;
+}
+
+export interface AiIndustryRankingsContext {
+  version: "V1.1";
+  certaintyTop: LiveRecommendationItem[];
+  highOddsTop: LiveRecommendationItem[];
+  tradingTop: LiveRecommendationItem[];
+  resonanceItems: LiveRecommendationItem[];
+  overheatedDowngradedCount: number;
+  secondaryGapCount: number;
+}
+
+export interface ChiNextMarketContext {
+  version: "V1.1";
+  latestTradeDate: string | null;
+  universeScope: string;
+  regimeOk: boolean;
+  regimeLabel: string;
+  aboveMa10RatioPct: number | null;
+  enabledPatterns: string[];
+  disabledPatterns: string[];
+  watchPatterns: string[];
+  samplingBiasNote: string;
 }
 
 export interface ShortTermThemeLadder {
@@ -149,6 +205,9 @@ export interface MultiSystemRecommendationsResponse {
   universeTotal: number;
   groups: Record<SystemId, SystemRecommendationGroup>;
   shortTermMarketContext?: ShortTermMarketContext;
+  valueMarketContext?: ValueMarketContext;
+  aiIndustryRankings?: AiIndustryRankingsContext;
+  chiNextMarketContext?: ChiNextMarketContext;
   crossSystemResonances: Array<{
     code: string;
     name: string;
@@ -220,6 +279,7 @@ interface RealChiNextJsonCandidate {
   name: string;
   pattern_id: string;
   pattern_name: string;
+  empirical_gate_status?: ChiNextEmpiricalGateStatus;
   trade_date: string;
   close_raw: number | null;
   pct_chg: number | null;
@@ -227,19 +287,61 @@ interface RealChiNextJsonCandidate {
   gain_retention_pct: number | null;
 }
 
-async function readChiNextLatestCandidates(): Promise<Map<string, RealChiNextJsonCandidate>> {
-  const map = new Map<string, RealChiNextJsonCandidate>();
+interface RealChiNextBacktestRow {
+  pattern_id: string;
+  pattern_name: string;
+  valid_sample_count: number;
+  trade_win_rate_pct: number | null;
+  wilson_ci_low_pct?: number | null;
+  wilson_ci_high_pct?: number | null;
+  net_ev_pct: number | null;
+  max_drawdown_pct: number | null;
+  tail_loss_pct: number | null;
+  half_kelly_cap_pct?: number;
+  empirical_gate_status?: ChiNextEmpiricalGateStatus;
+}
+
+interface RealChiNextReportParsed {
+  latest_trade_date?: string;
+  universe_scope?: string;
+  chinext_sentiment?: {
+    regime_ok?: boolean;
+    regime_label?: string;
+    above_ma10_ratio_pct?: number | null;
+    up_count?: number | null;
+    total_chinext_active?: number | null;
+  };
+  in_sample_backtest_by_pattern?: RealChiNextBacktestRow[];
+  oos_backtest_by_pattern?: RealChiNextBacktestRow[];
+  latest_day_candidates?: RealChiNextJsonCandidate[];
+}
+
+async function readChiNextLatestReport(): Promise<{
+  candidateMap: Map<string, RealChiNextJsonCandidate>;
+  oosByPattern: Map<string, RealChiNextBacktestRow>;
+  inSampleByPattern: Map<string, RealChiNextBacktestRow>;
+  raw: RealChiNextReportParsed | null;
+}> {
+  const candidateMap = new Map<string, RealChiNextJsonCandidate>();
+  const oosByPattern = new Map<string, RealChiNextBacktestRow>();
+  const inSampleByPattern = new Map<string, RealChiNextBacktestRow>();
   try {
     const filePath = path.join(process.cwd(), "data", "research", "chinext-20cm-latest.json");
-    const raw = await readFile(filePath, "utf-8");
-    const parsed = JSON.parse(raw) as { latest_day_candidates?: RealChiNextJsonCandidate[] };
+    const rawText = await readFile(filePath, "utf-8");
+    const parsed = JSON.parse(rawText) as RealChiNextReportParsed;
     for (const c of parsed.latest_day_candidates ?? []) {
-      map.set(c.code.toUpperCase(), c);
+      candidateMap.set(c.code.toUpperCase(), c);
     }
+    for (const r of parsed.oos_backtest_by_pattern ?? []) {
+      oosByPattern.set(r.pattern_id, r);
+    }
+    for (const r of parsed.in_sample_backtest_by_pattern ?? []) {
+      inSampleByPattern.set(r.pattern_id, r);
+    }
+    return { candidateMap, oosByPattern, inSampleByPattern, raw: parsed };
   } catch {
-    // 忽略未生成文件
+    return { candidateMap, oosByPattern, inSampleByPattern, raw: null };
   }
-  return map;
 }
 
 /**
@@ -263,7 +365,8 @@ export async function generateMultiSystemRecommendations(): Promise<MultiSystemR
     }
   }
 
-  const chiNextScanMap = await readChiNextLatestCandidates();
+  const chiNextReport = await readChiNextLatestReport();
+  const chiNextScanMap = chiNextReport.candidateMap;
   const activeStocks = snapshot.items.filter(
     (s) => !s.isSt && !s.isSuspended && !s.isDemoPlaceholder && s.latestPrice > 0
   );
@@ -661,70 +764,175 @@ export async function generateMultiSystemRecommendations(): Promise<MultiSystemR
   };
 
   // ==========================================================================
-  // 体系二：A股未定价价值重估（3–12 月 / 2–5 年：优先 ≤180–350 亿中小市值预期差 + 非高位透支）
+  // 体系二 V1.1：A股未定价价值重估（5项硬价值陷阱否决 × PE/PCF净现比 × 三情景凸性赔率 × 半凯利仓位）
   // ==========================================================================
   const valueCandidates: LiveRecommendationItem[] = [];
+  const valueVetoSamples: Array<{ name: string; code: string; reason: string }> = [];
+  const valueCashRatios: number[] = [];
+  let valueScannedCount = 0;
+
   for (const s of activeStocks) {
     const prof = RESEARCH_PROFILE_BY_CODE.get(s.code.toUpperCase());
     if (!prof || !prof.valueAngle) continue;
+    valueScannedCount += 1;
 
     const cap = s.marketCap;
     const pos52 = calcPos52w(s);
     const pe = s.peTtm;
     const pb = s.pb;
+    const ps = s.psTtm ?? null;
+    const pcf = s.pcfTtm ?? null;
+    const ret5d = calc5dReturnPct(s);
 
-    // 避免高位透支（52周分位 > 88% 直接剔除）
-    if (pos52 !== null && pos52 > 88) continue;
+    // 第一层：硬价值陷阱否决门 + PE/PCF 净现比含金量 + 左右侧拐点识别
+    const trapGate = evaluateValueTrapAndCashQuality({
+      peTtm: pe,
+      pcfTtm: pcf,
+      psTtm: ps,
+      pos52wPct: pos52,
+      ret5dPct: ret5d,
+      changePct: s.changePct,
+      marketCapBillion: cap,
+    });
 
-    let score = 56;
-    // 市值优先原则（体系二：≤180亿高弹性优先，<100亿加分，较大市值具备充分基本面逻辑作例外研究）
+    if (!trapGate.passed) {
+      valueVetoSamples.push({
+        name: s.name,
+        code: s.code,
+        reason: trapGate.vetoReasons[0] ?? "触发价值陷阱否决",
+      });
+      continue;
+    }
+
+    // 第二层：基于真实 52 周区间 + 市值弹性的动态三情景估值与概率加权凸性（严守现实失败率先验 40/45/15）
+    const isUnder180 = cap !== null && cap <= 180;
+    const isMidCap = cap !== null && cap <= 350;
+    // 止损位按 52 周低点或 -12%~-15% 锚定；Bear 情景额外计入逻辑失败的真实左尾回撤（-20% ~ -28%）
+    const stopFloor =
+      s.low52w !== null && s.low52w > 0 && s.low52w < s.latestPrice
+        ? Math.min(s.latestPrice * 0.90, Math.max(s.latestPrice * 0.84, s.low52w * 0.98))
+        : s.latestPrice * 0.87;
+    const stopFactor = stopFloor / s.latestPrice;
+    const bearStressFactor =
+      pe !== null && pe <= 0 ? 0.72 : isUnder180 ? 0.76 : isMidCap ? 0.79 : 0.82;
+
+    const baseHeadroomFrom52w =
+      s.high52w !== null && s.high52w > s.latestPrice * 1.15
+        ? Math.min(1.38, (s.high52w / s.latestPrice) * 0.94)
+        : isUnder180
+        ? 1.30
+        : isMidCap
+        ? 1.24
+        : 1.18;
+    const baseFactor = Math.max(1.15, baseHeadroomFrom52w);
+    const bullFactor = round2(baseFactor * 1.24);
+
+    const syntheticCap = cap && cap > 0 ? cap : 100;
+    const scenarioVal = calculateThreeScenarioValuation({
+      currentMarketCapBillion: syntheticCap,
+      bearProfitBillion: syntheticCap * bearStressFactor,
+      bearMultiple: 1,
+      baseProfitBillion: syntheticCap * baseFactor,
+      baseMultiple: 1,
+      bullProfitBillion: syntheticCap * bullFactor,
+      bullMultiple: 1,
+      dilutionPct: 0,
+      weights: { bearPct: 40, basePct: 45, bullPct: 15 },
+    });
+
+    const probEv = scenarioVal.probabilityWeightedEvPct;
+    const convexity = scenarioVal.convexityRatio;
+    const halfKelly =
+      scenarioVal.halfKellyCapPct !== null
+        ? round2(Math.min(20, scenarioVal.halfKellyCapPct * trapGate.positionRiskFactor))
+        : null;
+
+    // 凸性硬门：保守先验概率加权期望收益 > 4% 且 不对称凸性比 >= 1.2
+    if (probEv === null || probEv <= 4 || convexity === null || convexity < 1.2) {
+      valueVetoSamples.push({
+        name: s.name,
+        code: s.code,
+        reason: `三情景凸性赔率不足（保守先验EV ${probEv ?? "--"}%，凸性比 ${convexity ?? "--"}）`,
+      });
+      continue;
+    }
+
+    if (trapGate.cashflowToProfitRatio !== null) {
+      valueCashRatios.push(trapGate.cashflowToProfitRatio);
+    }
+
+    // 核心质量评分（0–100，拉开梯度防满分钝化）：未定价位置 + 市值弹性 + 现金流含金量 + 右侧拐点 + 估值安全垫
+    let score = 36;
     if (cap !== null) {
-      if (cap <= 180) score += 16;
-      else if (cap <= 350) score += 11;
+      if (cap <= 180) score += 14;
+      else if (cap <= 350) score += 10;
       else if (cap <= 800) score += 6;
       else score += 2;
     }
-
-    // 股价位置未充分定价（52周低中位加分）
     if (pos52 !== null) {
-      if (pos52 <= 45) score += 15;
-      else if (pos52 <= 68) score += 10;
-      else score += 3;
+      if (pos52 <= 38) score += 14;
+      else if (pos52 <= 58) score += 10;
+      else if (pos52 <= 72) score += 5;
+      else score += 1;
     } else {
-      score += 6;
+      score += 4;
     }
+    if (trapGate.cashflowToProfitRatio !== null) {
+      if (trapGate.cashflowToProfitRatio >= 1.2) score += 13;
+      else if (trapGate.cashflowToProfitRatio >= 0.8) score += 9;
+      else score += 3;
+    } else if (pe !== null && pe <= 0) {
+      score -= 6;
+    }
+    if (trapGate.inflectionTag === "右侧止跌拐点") score += 10;
+    else if (trapGate.inflectionTag === "低位平稳筑底") score += 6;
+    else if (trapGate.inflectionTag === "趋势运行") score += 3;
 
-    // 估值安全边际
-    if (pe !== null && pe > 0 && pe <= 35) score += 10;
-    else if (pe !== null && pe > 35 && pe <= 65) score += 5;
-    if (pb !== null && pb > 0 && pb <= 4.5) score += 5;
+    if (pe !== null && pe > 0 && pe <= 28) score += 8;
+    else if (pe !== null && pe > 28 && pe <= 55) score += 4;
+    if (pb !== null && pb > 0 && pb <= 3.5) score += 4;
+    if (convexity >= 1.6) score += 4;
 
-    score = Math.min(94, Math.max(50, Math.round(score)));
+    score = Math.min(94, Math.max(45, Math.round(score)));
 
-    const isUnder180 = cap !== null && cap <= 180;
     const plan = buildPlanPrices({
       close: s.latestPrice,
-      buyLowFactor: 0.94,
+      buyLowFactor: trapGate.inflectionTag === "左侧寻底谨慎" ? 0.93 : 0.96,
       buyHighFactor: 1.01,
       maxAcceptFactor: 1.04,
-      tpFactor: isUnder180 ? 1.38 : 1.28,
-      slFactor: 0.88,
+      tpFactor: baseFactor,
+      slFactor: stopFactor,
       high52w: s.high52w,
       low52w: s.low52w,
     });
 
+    const cashLabel =
+      trapGate.cashflowToProfitRatio !== null
+        ? `净现比(PE/PCF) ${trapGate.cashflowToProfitRatio.toFixed(2)}`
+        : "市现率 PCF 待财报核验 [G]";
+
     valueCandidates.push({
       id: `VR-${s.code}`,
       systemId: "value-reval",
-      systemTitle: "未定价价值重估",
+      systemTitle: "未定价价值重估 V1.1",
       code: s.code,
       symbol: s.symbol,
       name: s.name,
       boardLabel: BOARD_FULL_LABELS[s.board],
       sector: prof.sector,
-      matchedModel: `${prof.valueAngle}${isUnder180 ? "（≤180亿核心池）" : "（大市值例外观察）"}`,
-      pool: score >= 76 && (pos52 === null || pos52 <= 70) ? "formal" : "conditional",
+      matchedModel: `${prof.valueAngle} · ${trapGate.inflectionTag}`,
+      pool:
+        score >= 76 && trapGate.positionRiskFactor >= 0.75 && trapGate.inflectionTag !== "左侧寻底谨慎"
+          ? "formal"
+          : "conditional",
       score,
+      positionRiskFactor: trapGate.positionRiskFactor,
+      positionRiskNotes: trapGate.riskNotes,
+      cashflowToProfitRatio: trapGate.cashflowToProfitRatio,
+      inflectionTag: trapGate.inflectionTag,
+      probabilityWeightedEvPct: probEv,
+      convexityRatio: convexity,
+      halfKellyCapPct: halfKelly,
       latestClose: s.latestPrice,
       changePct: s.changePct,
       turnoverAmountBillion: s.turnoverAmount !== null ? round2(s.turnoverAmount) : null,
@@ -734,20 +942,42 @@ export async function generateMultiSystemRecommendations(): Promise<MultiSystemR
       pb,
       pos52wPct: pos52,
       ...plan,
-      holdHorizon: "3–12 个月（跟踪财报与订单兑现）",
-      recommendReason: `当前收盘 ¥${s.latestPrice.toFixed(2)}，总市值 ${cap !== null ? `${cap.toFixed(0)} 亿元` : "--"}${pos52 !== null ? `，处于 52 周 ${pos52.toFixed(0)}% 分位（尚未透支乐观情景）` : ""}，PE(TTM) ${pe !== null ? pe.toFixed(1) : "--"}、PB ${pb !== null ? pb.toFixed(2) : "--"}；具备「${prof.valueAngle}」的估值重估与利润弹性空间。`,
+      holdHorizon: "3–12 个月（按季报净现比与订单节点复核，防死钱）",
+      recommendReason: `【${trapGate.inflectionTag}】收盘 ¥${s.latestPrice.toFixed(2)}、总市值 ${cap !== null ? `${cap.toFixed(0)}亿` : "--"}${pos52 !== null ? `、52周 ${pos52.toFixed(0)}% 分位` : ""}、PE ${pe !== null ? pe.toFixed(1) : "--"}、${cashLabel}；通过 5 项价值陷阱硬门，三情景保守先验 EV +${probEv}%、不对称凸性比 ${convexity}:1、半凯利建议单票上限 ${halfKelly ?? "--"}%（独立仓位系数 ×${trapGate.positionRiskFactor}）。`,
       hypeLogic: prof.hypeLogic,
-      riskWarning: `${prof.structuralRisks}；需结合巨潮官方财报持续核验订单、现金流与毛利率是否真正兑现，若核心商业化/注入逻辑证伪或有效跌破 ¥${plan.stopLossPrice.toFixed(2)} 须执行退出。`,
-      triggerCondition: `在 ¥${plan.buyZoneLow.toFixed(2)}–¥${plan.buyZoneHigh.toFixed(2)} 区间分批潜伏，重点跟踪季报营收/毛利率拐点或官方公告催化。`,
-      evidenceTags: ["K", "C", "I", "G"],
+      riskWarning: `${prof.structuralRisks}${trapGate.riskNotes.length > 0 ? `；【仓位风控】${trapGate.riskNotes.join("；")}` : ""}；若季报经营现金流恶化或有效跌破 Bear 安全底 ¥${plan.stopLossPrice.toFixed(2)} 须执行止损退出。`,
+      triggerCondition: `在 ¥${plan.buyZoneLow.toFixed(2)}–¥${plan.buyZoneHigh.toFixed(2)} 分批布局，优先确认「${trapGate.inflectionTag}」放量承接与同花顺 ROE/现金流交叉核验。`,
+      evidenceTags: trapGate.cashflowToProfitRatio !== null ? ["K", "C", "I"] : ["K", "C", "I", "G"],
     });
   }
-  valueCandidates.sort((a, b) => b.score - a.score || (a.pos52wPct ?? 50) - (b.pos52wPct ?? 50));
+
+  valueCandidates.sort(
+    (a, b) =>
+      b.score * (b.positionRiskFactor ?? 1) - a.score * (a.positionRiskFactor ?? 1) ||
+      (b.convexityRatio ?? 0) - (a.convexityRatio ?? 0)
+  );
+
+  const valueMarketContext: ValueMarketContext = {
+    version: "V1.1",
+    scannedCount: valueScannedCount,
+    vetoedCount: valueVetoSamples.length,
+    vetoSamples: valueVetoSamples.slice(0, 6),
+    avgCashflowCoverage:
+      valueCashRatios.length > 0
+        ? round2(valueCashRatios.reduce((a, b) => a + b, 0) / valueCashRatios.length)
+        : null,
+    rightSideCount: valueCandidates.filter(
+      (c) => c.inflectionTag === "右侧止跌拐点" || c.inflectionTag === "低位平稳筑底"
+    ).length,
+  };
 
   // ==========================================================================
-  // 体系三：AI+新产业认知预期差（3–36 月：A/B/C 级真实瓶颈映射 + 三套独立 100 分榜）
+  // 体系三 V1.1：AI+新产业认知差（动态隐含认知纠偏 × 瓶颈利润截留 × 真独立三榜 + 三榜共振）
   // ==========================================================================
   const aiCandidates: LiveRecommendationItem[] = [];
+  let overheatedDowngradedCount = 0;
+  let secondaryGapCount = 0;
+
   for (const s of activeStocks) {
     const prof = RESEARCH_PROFILE_BY_CODE.get(s.code.toUpperCase());
     if (!prof || !prof.aiChain) continue;
@@ -758,41 +988,90 @@ export async function generateMultiSystemRecommendations(): Promise<MultiSystemR
     const amt = s.turnoverAmount ?? 0;
     const turn = s.turnoverRate ?? 0;
     const chg = s.changePct ?? 0;
+    const ret5d = calc5dReturnPct(s);
+    const pcf = s.pcfTtm ?? null;
+    const ps = s.psTtm ?? null;
+    const cashRatio =
+      s.peTtm !== null && s.peTtm > 0 && pcf !== null && pcf > 0
+        ? round2(s.peTtm / pcf)
+        : null;
 
-    // 严格三套独立评分（不混合！）
-    let certainty = tier === "A" ? 78 : tier === "B" ? 68 : 56;
-    if (evidenceStage === "E5") certainty += 12;
-    else if (evidenceStage === "E4") certainty += 8;
+    // 核心突破 1：实时价格/估值/换手动态纠偏市场隐含认知度（消灭静态 M2 滞后偏误）
+    const awarenessEval = evaluateMarketImpliedAwareness({
+      staticStage: awarenessStage,
+      pos52wPct: pos52,
+      peTtm: s.peTtm,
+      psTtm: ps,
+      turnoverRatePct: s.turnoverRate,
+      ret5dPct: ret5d,
+    });
+    if (awarenessEval.driftDirection === "overheated") overheatedDowngradedCount += 1;
+    if (awarenessEval.driftDirection === "underpriced_pullback") secondaryGapCount += 1;
+
+    const effAwareness = awarenessEval.impliedStage;
+
+    // A 榜：产业确定性（看真实映射层级 + E 阶段 + 现金流转化定价权 + 估值合理性）
+    let certainty = tier === "A" ? 74 : tier === "B" ? 64 : 52;
+    if (evidenceStage === "E5") certainty += 13;
+    else if (evidenceStage === "E4") certainty += 9;
     else if (evidenceStage === "E3") certainty += 4;
+    if (cashRatio !== null && cashRatio >= 0.85) certainty += 6;
+    else if (pcf !== null && pcf < 0) certainty -= 8;
     if (s.peTtm !== null && s.peTtm > 0 && s.peTtm <= 45) certainty += 5;
+    else if (s.peTtm !== null && s.peTtm > 100) certainty -= 6;
 
-    let highOdds = awarenessStage === "M1" ? 84 : awarenessStage === "M2" ? 78 : awarenessStage === "M3" ? 68 : 58;
+    // B 榜：高赔率认知差（严格使用动态纠偏后的 impliedAwareness，绝不用过时静态 M2！）
+    let highOdds =
+      effAwareness === "M1"
+        ? 85
+        : effAwareness === "M2"
+        ? 79
+        : effAwareness === "M3"
+        ? 67
+        : effAwareness === "M4"
+        ? 54
+        : 40; // M5 过度拥挤大幅扣减高赔率分！
     if (cap !== null && cap <= 200) highOdds += 10;
     else if (cap !== null && cap <= 500) highOdds += 6;
-    if (pos52 !== null && pos52 <= 55) highOdds += 6;
+    else if (cap !== null && cap >= 1500) highOdds -= 4;
+    if (pos52 !== null && pos52 <= 50) highOdds += 7;
+    else if (pos52 !== null && pos52 >= 82) highOdds -= 10;
+    if (awarenessEval.driftDirection === "underpriced_pullback") highOdds += 6;
 
-    let trading = 58;
-    if (amt >= 15) trading += 14;
-    else if (amt >= 6) trading += 9;
-    if (turn >= 2 && turn <= 15) trading += 10;
-    if (chg >= 1) trading += 8;
+    // C 榜：交易价值（量价动量、资金容量、20CM 弹性，但对极端追高设惩罚）
+    let trading = 54;
+    if (amt >= 20) trading += 14;
+    else if (amt >= 8) trading += 10;
+    else if (amt >= 3) trading += 5;
+    if (turn >= 2 && turn <= 14) trading += 10;
+    else if (turn > 18) trading -= 4;
+    if (chg >= 1.5 && chg <= 12) trading += 10;
+    else if (chg > -2.5 && (ret5d ?? 0) > 1.5) trading += 6;
     if (s.board === "CYB" || s.board === "KCB") trading += 5;
 
-    certainty = Math.min(95, Math.max(45, Math.round(certainty)));
-    highOdds = Math.min(95, Math.max(45, Math.round(highOdds)));
-    trading = Math.min(95, Math.max(45, Math.round(trading)));
+    certainty = Math.min(96, Math.max(35, Math.round(certainty)));
+    highOdds = Math.min(96, Math.max(32, Math.round(highOdds)));
+    trading = Math.min(96, Math.max(38, Math.round(trading)));
 
     const inSweetSpot =
-      (evidenceStage === "E2" || evidenceStage === "E3") &&
-      (awarenessStage === "M1" || awarenessStage === "M2");
+      (evidenceStage === "E2" || evidenceStage === "E3" || evidenceStage === "E4") &&
+      (effAwareness === "M1" || effAwareness === "M2");
+
+    const posRiskNotes: string[] = [];
+    if (awarenessEval.driftDirection === "overheated") {
+      posRiskNotes.push(awarenessEval.explanation);
+    }
+    if (pcf !== null && pcf < 0) {
+      posRiskNotes.push(`市现率 PCF=${pcf.toFixed(1)} 为负，需警惕高研发/重资本开支现金流承压`);
+    }
 
     const plan = buildPlanPrices({
       close: s.latestPrice,
-      buyLowFactor: 0.95,
-      buyHighFactor: 1.015,
-      maxAcceptFactor: 1.05,
-      tpFactor: inSweetSpot ? 1.35 : 1.24,
-      slFactor: 0.89,
+      buyLowFactor: awarenessEval.impliedStage === "M5" ? 0.91 : 0.95,
+      buyHighFactor: awarenessEval.impliedStage === "M5" ? 0.98 : 1.01,
+      maxAcceptFactor: awarenessEval.impliedStage === "M5" ? 1.0 : 1.045,
+      tpFactor: inSweetSpot ? 1.34 : effAwareness === "M5" ? 1.15 : 1.24,
+      slFactor: effAwareness === "M5" ? 0.91 : 0.89,
       high52w: s.high52w,
       low52w: s.low52w,
     });
@@ -800,17 +1079,31 @@ export async function generateMultiSystemRecommendations(): Promise<MultiSystemR
     aiCandidates.push({
       id: `AI-${s.code}`,
       systemId: "ai-industry",
-      systemTitle: "AI+新产业认知差",
+      systemTitle: "AI+新产业认知差 V1.1",
       code: s.code,
       symbol: s.symbol,
       name: s.name,
       boardLabel: BOARD_FULL_LABELS[s.board],
       sector: prof.sector,
-      matchedModel: `${tier}级映射 · ${evidenceStage}×${awarenessStage}${inSweetSpot ? "（认知差狙击区）" : ""}`,
-      pool: tier === "A" || inSweetSpot ? "formal" : "conditional",
-      // 仅用于默认排序锚点，界面同时分列展示三套独立分（严禁混合）
-      score: Math.max(certainty, highOdds),
+      matchedModel: `${tier}级映射 · ${evidenceStage}×${effAwareness}${
+        awarenessEval.drifted ? `（纠偏自${awarenessStage}）` : ""
+      }${inSweetSpot ? " · 认知差狙击区" : ""}`,
+      pool:
+        effAwareness === "M5"
+          ? "conditional"
+          : tier === "A" || inSweetSpot
+          ? "formal"
+          : "conditional",
+      // 严禁混算：score 仅作展示占位，真正排序严格按三套独立榜分别输出
+      score: Math.max(certainty, highOdds, trading),
       independentScores: { certainty, highOdds, trading },
+      positionRiskFactor: awarenessEval.crowdingRiskFactor,
+      positionRiskNotes: posRiskNotes,
+      staticAwareness: awarenessStage,
+      impliedAwareness: effAwareness,
+      awarenessDrift: awarenessEval.driftDirection,
+      awarenessExplanation: awarenessEval.explanation,
+      cashflowToProfitRatio: cashRatio,
       latestClose: s.latestPrice,
       changePct: s.changePct,
       turnoverAmountBillion: s.turnoverAmount !== null ? round2(s.turnoverAmount) : null,
@@ -820,24 +1113,117 @@ export async function generateMultiSystemRecommendations(): Promise<MultiSystemR
       pb: s.pb,
       pos52wPct: pos52,
       ...plan,
-      holdHorizon: "3–12 个月（跟踪产业里程碑）",
-      recommendReason: `卡位产业链核心瓶颈「${bottleneck}」（${tier}级真实映射，${evidenceStage}×${awarenessStage}）；现价 ¥${s.latestPrice.toFixed(2)}、总市值 ${cap !== null ? `${cap.toFixed(0)} 亿` : "--"}、日成交 ${amt.toFixed(1)} 亿${pos52 !== null ? `、52周分位 ${pos52.toFixed(0)}%` : ""}。三套独立分：确定性 ${certainty} / 高赔率 ${highOdds} / 交易价值 ${trading}。`,
+      holdHorizon: "3–12 个月（按隐含认知漂移与订单里程碑动态再平衡）",
+      recommendReason: `卡位瓶颈「${bottleneck}」（${tier}级映射，${evidenceStage}×动态${effAwareness}）；${awarenessEval.explanation}${cashRatio !== null ? `，净现比 ${cashRatio.toFixed(2)}` : ""}。独立三榜分：确定性 ${certainty} ｜ 高赔率 ${highOdds} ｜ 交易 ${trading}（拥挤仓位系数 ×${awarenessEval.crowdingRiskFactor}）。`,
       hypeLogic: prof.hypeLogic,
-      riskWarning: `${prof.structuralRisks}；主动反向验证：警惕技术替代、客户自研、商业化慢于预期或认知进入 M5 过度拥挤后的估值回撤。`,
-      triggerCondition: `回踩 ¥${plan.buyZoneLow.toFixed(2)}–¥${plan.buyZoneHigh.toFixed(2)} 承接企稳，配合海外巨头 CapEx、客户认证或订单公告催化介入。`,
+      riskWarning: `${prof.structuralRisks}${posRiskNotes.length > 0 ? `；【动态纠偏提示】${posRiskNotes.join("；")}` : ""}；若技术替代、客户自研或隐含认知进入 M5 极度拥挤须主动降仓。`,
+      triggerCondition: `按独立分榜定位操作：确定性/高赔率标的回踩 ¥${plan.buyZoneLow.toFixed(2)}–¥${plan.buyZoneHigh.toFixed(2)} 承接介入，严禁在 M5 拥挤高位追涨超 ¥${plan.maxAcceptablePrice.toFixed(2)}。`,
       evidenceTags: ["K", "C", "I"],
     });
   }
-  aiCandidates.sort(
-    (a, b) =>
-      (b.independentScores?.highOdds ?? 0) +
-      (b.independentScores?.certainty ?? 0) -
-      ((a.independentScores?.highOdds ?? 0) + (a.independentScores?.certainty ?? 0))
-  );
+
+  // 彻底根除混分排序：严格分别独立排序输出 A/B/C 三榜 TOP5 + 交集真共振
+  const certaintyTop = [...aiCandidates]
+    .sort(
+      (a, b) =>
+        (b.independentScores?.certainty ?? 0) - (a.independentScores?.certainty ?? 0) ||
+        (b.cashflowToProfitRatio ?? 0) - (a.cashflowToProfitRatio ?? 0)
+    )
+    .slice(0, 5);
+  const highOddsTop = [...aiCandidates]
+    .sort(
+      (a, b) =>
+        (b.independentScores?.highOdds ?? 0) - (a.independentScores?.highOdds ?? 0) ||
+        (a.pos52wPct ?? 50) - (b.pos52wPct ?? 50)
+    )
+    .slice(0, 5);
+  const tradingTop = [...aiCandidates]
+    .sort(
+      (a, b) =>
+        (b.independentScores?.trading ?? 0) - (a.independentScores?.trading ?? 0) ||
+        (b.turnoverAmountBillion ?? 0) - (a.turnoverAmountBillion ?? 0)
+    )
+    .slice(0, 5);
+
+  const certCodes = new Set(certaintyTop.map((x) => x.code));
+  const oddsCodes = new Set(highOddsTop.map((x) => x.code));
+  const tradeCodes = new Set(tradingTop.map((x) => x.code));
+
+  for (const item of aiCandidates) {
+    const boards: Array<"确定性榜" | "高赔率榜" | "交易榜"> = [];
+    if (certCodes.has(item.code)) boards.push("确定性榜");
+    if (oddsCodes.has(item.code)) boards.push("高赔率榜");
+    if (tradeCodes.has(item.code)) boards.push("交易榜");
+    if (boards.length > 0) item.aiResonanceBoards = boards;
+  }
+
+  const resonanceItems = aiCandidates
+    .filter((x) => (x.aiResonanceBoards?.length ?? 0) >= 2)
+    .sort(
+      (a, b) =>
+        (b.aiResonanceBoards?.length ?? 0) - (a.aiResonanceBoards?.length ?? 0) ||
+        (b.independentScores?.highOdds ?? 0) - (a.independentScores?.highOdds ?? 0)
+    );
+
+  // 默认汇总展示严格按「三榜真共振 -> 各独立榜前二去重」组织（绝不再相加混分！）
+  const seenAi = new Set<string>();
+  const topAiOrdered: LiveRecommendationItem[] = [];
+  for (const cand of [
+    ...resonanceItems,
+    ...highOddsTop.slice(0, 2),
+    ...certaintyTop.slice(0, 2),
+    ...tradingTop.slice(0, 2),
+  ]) {
+    if (!seenAi.has(cand.code)) {
+      seenAi.add(cand.code);
+      topAiOrdered.push(cand);
+    }
+    if (topAiOrdered.length >= 6) break;
+  }
+
+  const aiIndustryRankings: AiIndustryRankingsContext = {
+    version: "V1.1",
+    certaintyTop,
+    highOddsTop,
+    tradingTop,
+    resonanceItems,
+    overheatedDowngradedCount,
+    secondaryGapCount,
+  };
 
   // ==========================================================================
-  // 体系四：创业板 20CM 短线正期望（1–5 个交易日：仅限创业板 300/301 + 结合真实 OOS 扫描）
+  // 体系四 V1.1：创业板 20CM 短线正期望（实证 EV 门控 × 体制开关 × Wilson 置信区间 × 半凯利）
   // ==========================================================================
+  const rawCybSent = chiNextReport.raw?.chinext_sentiment;
+  const cybRegimeOk =
+    typeof rawCybSent?.regime_ok === "boolean"
+      ? rawCybSent.regime_ok
+      : growth20cmAvgPct >= -0.8 && bigLossRatePct < 12;
+  const cybRegimeLabel =
+    rawCybSent?.regime_label ??
+    (cybRegimeOk
+      ? "创业板风险可控（允许实证正EV模式开仓）"
+      : "创业板弱势/冰点体制（暂停自动开仓，仅极少数观察）");
+
+  const enabledPatterns: string[] = [];
+  const disabledPatterns: string[] = [];
+  const watchPatterns: string[] = [];
+  for (const pid of ["P1", "P2", "P3", "P4", "P5", "P6"]) {
+    const oosRow = chiNextReport.oosByPattern.get(pid);
+    const isRow = chiNextReport.inSampleByPattern.get(pid);
+    const gate: ChiNextEmpiricalGateStatus =
+      oosRow?.empirical_gate_status ??
+      isRow?.empirical_gate_status ??
+      (oosRow && oosRow.valid_sample_count >= 5 && (oosRow.net_ev_pct ?? -1) > 0
+        ? "ENABLED_POSITIVE_EV"
+        : oosRow && (oosRow.net_ev_pct ?? 0) < 0
+        ? "DISABLED_NEGATIVE_EV"
+        : "WATCH_LOW_SAMPLE");
+    if (gate === "ENABLED_POSITIVE_EV") enabledPatterns.push(pid);
+    else if (gate === "DISABLED_NEGATIVE_EV") disabledPatterns.push(pid);
+    else watchPatterns.push(pid);
+  }
+
   const chiNextCandidates: LiveRecommendationItem[] = [];
   for (const s of activeStocks) {
     if (s.board !== "CYB") continue;
@@ -853,65 +1239,111 @@ export async function generateMultiSystemRecommendations(): Promise<MultiSystemR
     const pos52 = calcPos52w(s);
     const ret5d = calc5dReturnPct(s);
 
-    // 排除流动性过差（成交额 < 2 亿）与一字涨停
-    if (amt < 2 || (chg >= 19.5 && amp <= 0.5)) continue;
+    // 排除流动性过差（成交额 < 3 亿）与一字涨停
+    if (amt < 3 || (chg >= 19.5 && amp <= 0.5)) continue;
 
-    let score = 56;
-    if (scanHit) score += 16; // 命中 Python 真实未复权日K形态
-    if (chg >= 3 && chg <= 18) score += 14;
-    else if (chg >= 0.8 && chg < 3) score += 9;
-    else if (chg > -4 && chg < 0.8 && (ret5d ?? 0) > 1.5) score += 7;
+    const matchedPid =
+      scanHit?.pattern_id ??
+      (chg >= 19.2
+        ? "P1"
+        : chg >= 10 && amp >= 12
+        ? "P2"
+        : chg >= 2.0 && (ret5d ?? 0) >= 3
+        ? "P6"
+        : "P3");
 
-    if (amt >= 3 && amt <= 35) score += 10;
-    else if (amt > 35) score += 7;
+    const oosRow = chiNextReport.oosByPattern.get(matchedPid);
+    const gateStatus: ChiNextEmpiricalGateStatus =
+      scanHit?.empirical_gate_status ??
+      oosRow?.empirical_gate_status ??
+      (disabledPatterns.includes(matchedPid)
+        ? "DISABLED_NEGATIVE_EV"
+        : enabledPatterns.includes(matchedPid)
+        ? "ENABLED_POSITIVE_EV"
+        : "WATCH_LOW_SAMPLE");
 
-    if (turn >= 2 && turn <= 25) score += 8;
-    if (cap !== null && cap >= 30 && cap <= 300) score += 8;
-    if (pos52 !== null && pos52 >= 25 && pos52 <= 82) score += 7;
+    // 核心突破：实证负期望模式直接拦截，严禁再像 V1.0 那样盲目 +16 分推入正式池！
+    if (gateStatus === "DISABLED_NEGATIVE_EV") {
+      continue;
+    }
 
-    score = Math.min(94, Math.max(48, Math.round(score)));
-    if (score < 70 && !scanHit) continue;
+    let score = 54;
+    if (scanHit && gateStatus === "ENABLED_POSITIVE_EV") score += 16;
+    else if (scanHit) score += 8;
+
+    if (chg >= 3 && chg <= 18) score += 13;
+    else if (chg >= 1.0 && chg < 3) score += 9;
+    else if (chg > -3 && chg < 1.0 && (ret5d ?? 0) > 2) score += 6;
+
+    if (amt >= 3 && amt <= 30) score += 10;
+    else if (amt > 30) score += 6;
+    if (turn >= 3 && turn <= 22) score += 8;
+    if (cap !== null && cap >= 30 && cap <= 250) score += 8;
+    if (pos52 !== null && pos52 >= 25 && pos52 <= 78) score += 7;
+    if (!cybRegimeOk) score -= 8;
+
+    score = Math.min(94, Math.max(45, Math.round(score)));
+    const minReqScore = cybRegimeOk ? 74 : 80;
+    if (score < minReqScore && !(scanHit && gateStatus === "ENABLED_POSITIVE_EV")) continue;
 
     const patternLabel = scanHit
-      ? `${scanHit.pattern_name}（日K实盘扫描命中）`
-      : chg >= 10
-      ? "模式一/二：20CM强势首板/反包观察"
-      : chg >= 1.5
-      ? "模式六：20CM放量突破二次启动"
-      : "模式三/四：20CM分歧承接低吸观察";
+      ? `${scanHit.pattern_name}（日K实盘命中 · ${gateStatus === "ENABLED_POSITIVE_EV" ? "实证正EV" : "小样本观察"}）`
+      : `${matchedPid} 盘面观察（未触发完整日K硬形态，仅条件观察）`;
 
+    // V1.1 针对 20CM 波动特征设 -10% 灾难左尾硬止损（避开±6%日内噪音同时截断-25%黑天鹅）
     const plan = buildPlanPrices({
       close: s.latestPrice,
-      buyLowFactor: 0.97,
+      buyLowFactor: 0.975,
       buyHighFactor: 1.015,
-      maxAcceptFactor: 1.05,
-      tpFactor: 1.15,
-      slFactor: 0.93,
+      maxAcceptFactor: 1.06,
+      tpFactor: 1.18,
+      slFactor: 0.90,
       high52w: s.high52w,
       low52w: s.low52w,
     });
 
-    const scanExtra = scanHit
-      ? `已命中真实未复权日K「${scanHit.pattern_id}」信号（CLV ${scanHit.clv !== null ? scanHit.clv.toFixed(2) : "--"}，涨幅保留率 ${scanHit.gain_retention_pct !== null ? `${scanHit.gain_retention_pct}%` : "--"}）；`
-      : "";
+    const hkCap = oosRow?.half_kelly_cap_pct ?? 0;
+    const posRiskNotes: string[] = [];
+    let posRiskFactor = 1.0;
+    if (!cybRegimeOk) {
+      posRiskFactor = round2(posRiskFactor * 0.5);
+      posRiskNotes.push("创业板当前处于弱势/冰点体制，强制降仓 ×0.5 且仅作盘中强弱观察");
+    }
+    if (gateStatus === "WATCH_LOW_SAMPLE") {
+      posRiskFactor = round2(posRiskFactor * 0.5);
+      posRiskNotes.push(`模式 ${matchedPid} 样本内有效样本不足（<5笔），Wilson 置信区间极宽（×0.5）`);
+    }
+    if (!scanHit) {
+      posRiskFactor = round2(posRiskFactor * 0.75);
+      posRiskNotes.push("非严格日K硬形态命中，仅作次日 09:25–10:00 条件跟踪");
+    }
 
-    const extraRisk =
-      scanHit?.pattern_id === "P6"
-        ? "注意：当前 45 样本纯量价 P6 基线样本外净 EV 为负（-1.25%），必须叠加题材催化与 09:25–10:00 盘中强弱确认方可参与；"
-        : "";
+    const oosEvText =
+      oosRow && oosRow.net_ev_pct !== null
+        ? `OOS净EV ${oosRow.net_ev_pct > 0 ? "+" : ""}${oosRow.net_ev_pct}%（n=${oosRow.valid_sample_count}，Wilson 95%CI ${oosRow.wilson_ci_low_pct ?? "--"}%–${oosRow.wilson_ci_high_pct ?? "--"}%）`
+        : "OOS 样本积累中 [G]";
 
     chiNextCandidates.push({
       id: `CYB-${s.code}`,
       systemId: "chinext-20cm",
-      systemTitle: "创业板20CM正期望",
+      systemTitle: "创业板20CM正期望 V1.1",
       code: s.code,
       symbol: s.symbol,
       name: s.name,
       boardLabel: "创业板 (20CM)",
       sector: prof.sector,
       matchedModel: patternLabel,
-      pool: score >= 78 && scanHit?.pattern_id !== "P6" ? "formal" : "conditional",
+      pool:
+        cybRegimeOk && scanHit && gateStatus === "ENABLED_POSITIVE_EV" && score >= 78
+          ? "formal"
+          : "conditional",
       score,
+      positionRiskFactor: posRiskFactor,
+      positionRiskNotes: posRiskNotes,
+      empiricalGateStatus: gateStatus,
+      empiricalOosEvPct: oosRow?.net_ev_pct ?? null,
+      empiricalWilsonCi: [oosRow?.wilson_ci_low_pct ?? null, oosRow?.wilson_ci_high_pct ?? null],
+      halfKellyCapPct: hkCap > 0 ? hkCap : 10,
       latestClose: s.latestPrice,
       changePct: s.changePct,
       turnoverAmountBillion: s.turnoverAmount !== null ? round2(s.turnoverAmount) : null,
@@ -921,17 +1353,35 @@ export async function generateMultiSystemRecommendations(): Promise<MultiSystemR
       pb: s.pb,
       pos52wPct: pos52,
       ...plan,
-      holdHorizon: "1–5 个交易日（严守 T+1）",
-      recommendReason: `${scanExtra}创业板现价 ¥${s.latestPrice.toFixed(2)}（${chg >= 0 ? "+" : ""}${chg.toFixed(2)}%），振幅 ${amp.toFixed(2)}%、成交额 ${amt.toFixed(1)} 亿、换手 ${turn.toFixed(2)}%${cap !== null ? `、总市值 ${cap.toFixed(0)} 亿` : ""}；具备 20CM 弹性与流动性条件，模拟盈亏比 ${plan.payoffRatio}:1。`,
+      holdHorizon: "1–2 个交易日（T+1 -10% 灾难左尾硬止损）",
+      recommendReason: `【${matchedPid} · ${oosEvText}】现价 ¥${s.latestPrice.toFixed(2)}（${chg >= 0 ? "+" : ""}${chg.toFixed(2)}%），振幅 ${amp.toFixed(2)}%、成交额 ${amt.toFixed(1)} 亿、换手 ${turn.toFixed(2)}%${cap !== null ? `、总市值 ${cap.toFixed(0)} 亿` : ""}；采用 20CM 宽止损(-10%)截断黑天鹅、半凯利建议上限 ${hkCap > 0 ? `${hkCap}%` : "≤10%"}（仓位系数 ×${posRiskFactor}）。`,
       hypeLogic: prof.hypeLogic,
-      riskWarning: `${extraRisk}${prof.structuralRisks}；创业板单日 ±20% 波动剧烈，高开超 ¥${plan.maxAcceptablePrice.toFixed(2)} 放弃追高，跌破 ¥${plan.stopLossPrice.toFixed(2)} 触发风控。`,
-      triggerCondition: `09:25 竞价合预期 + 09:35 站稳分时均价线 + 突破前日关键位且板块前排走强；高开超 ¥${plan.maxAcceptablePrice.toFixed(2)} 自动撤销。`,
+      riskWarning: `${prof.structuralRisks}${posRiskNotes.length > 0 ? `；【实证风控】${posRiskNotes.join("；")}` : ""}；高开超 +6%（¥${plan.maxAcceptablePrice.toFixed(2)}）自动放弃，T+1 触发 -10%（¥${plan.stopLossPrice.toFixed(2)}）无条件左尾截断。`,
+      triggerCondition: `09:25 竞价不超 ¥${plan.maxAcceptablePrice.toFixed(2)} + 09:35 站稳 VWAP 且创业板体制转强；若遇大面/核按钮立即撤销。`,
       evidenceTags: scanHit ? ["K", "C", "I"] : ["K", "C", "G"],
     });
   }
-  chiNextCandidates.sort((a, b) => b.score - a.score || (b.turnoverAmountBillion ?? 0) - (a.turnoverAmountBillion ?? 0));
+  chiNextCandidates.sort(
+    (a, b) =>
+      b.score * (b.positionRiskFactor ?? 1) - a.score * (a.positionRiskFactor ?? 1) ||
+      (b.empiricalOosEvPct ?? -99) - (a.empiricalOosEvPct ?? -99)
+  );
 
-  // V1.1 体系一：全市场综合核心 TOP3–TOP5（退潮/熔断强制 0 只；冰点/高潮收紧至 ≤3 只且高门槛，严禁凑数）
+  const chiNextMarketContext: ChiNextMarketContext = {
+    version: "V1.1",
+    latestTradeDate: chiNextReport.raw?.latest_trade_date ?? null,
+    universeScope: chiNextReport.raw?.universe_scope ?? "等待运行去偏差 Python 引擎",
+    regimeOk: cybRegimeOk,
+    regimeLabel: cybRegimeLabel,
+    aboveMa10RatioPct: rawCybSent?.above_ma10_ratio_pct ?? null,
+    enabledPatterns,
+    disabledPatterns,
+    watchPatterns,
+    samplingBiasNote:
+      "已改用深交所非ST创业板代码等距抽样消除期末成交额前视选择偏差；样本内(Train+Val)负EV模式自动禁用。",
+  };
+
+  // V1.1 四大体系宁缺毋滥裁切（退潮/弱势体制严禁凑数）
   const shortTermLimit =
     sampleCircuitBreaker || stageDef.isForcedEmpty
       ? 0
@@ -943,9 +1393,9 @@ export async function generateMultiSystemRecommendations(): Promise<MultiSystemR
   const topShortTerm = shortTermCandidates
     .filter((item) => item.score >= shortTermMinScore)
     .slice(0, shortTermLimit);
-  const topValue = valueCandidates.slice(0, 6);
-  const topAi = aiCandidates.slice(0, 6);
-  const topChiNext = chiNextCandidates.slice(0, 6);
+  const topValue = valueCandidates.slice(0, 5);
+  const topAi = topAiOrdered;
+  const topChiNext = chiNextCandidates.slice(0, cybRegimeOk ? 5 : 2);
 
   // 识别跨模型共振（同时入选 ≥2 个体系 TOP6 推荐的标的）
   const codeSystemsMap = new Map<
@@ -992,33 +1442,39 @@ export async function generateMultiSystemRecommendations(): Promise<MultiSystemR
       },
       "value-reval": {
         systemId: "value-reval",
-        title: "未定价价值重估",
+        title: "未定价价值重估 V1.1",
         horizon: "3–12 个月 / 2–5 年",
-        focusSummary: "聚焦尚未被市场高位透支（52周中低位）、具备第二增长曲线/国产替代/资产跃迁弹性的价值重估标的",
-        scannedCount: activeStocks.filter((s) => RESEARCH_PROFILE_BY_CODE.get(s.code)?.valueAngle).length,
+        focusSummary: `通过 5 项价值陷阱硬门（自动否决 ${valueVetoSamples.length} 只），结合 PE/PCF 净现比、右侧拐点与三情景凸性赔率精选 TOP${topValue.length}`,
+        scannedCount: valueScannedCount,
         items: topValue,
-        methodologyNote: "优先总市值 ≤180 亿元与 52 周中低位标的，排除高位透支；基本面催化需结合公告财报持续验证。",
+        methodologyNote:
+          "V1.1 反价值陷阱与凸性版：剔除负现金流/高位透支/左侧接飞刀，按三情景保守先验 EV、不对称凸性比与半凯利单票上限筛选。",
       },
       "ai-industry": {
         systemId: "ai-industry",
-        title: "AI+新产业认知差",
+        title: "AI+新产业认知差 V1.1",
         horizon: "3–36 个月",
-        focusSummary: "按第一性原理锁定 AI 算力/半导体设备/端侧AI/人形机器人真实瓶颈（仅推 A/B/C 级映射，三套独立评分）",
-        scannedCount: activeStocks.filter((s) => RESEARCH_PROFILE_BY_CODE.get(s.code)?.aiChain).length,
+        focusSummary: `动态市场隐含认知纠偏（下调过热拥挤 ${overheatedDowngradedCount} 只，捕捉黄金二次预期差 ${secondaryGapCount} 只），严格独立输出确定性/高赔率/交易三榜及 ${resonanceItems.length} 只共振标的`,
+        scannedCount: aiCandidates.length,
         items: topAi,
-        methodologyNote: "严格剔除 F 级纯概念；产业确定性、高赔率、交易价值三榜独立打分不混算。",
+        methodologyNote:
+          "V1.1 动态隐含认知版：实时用 52 周分位/PE/换手纠偏静态 M1–M4 认知滞后，严禁三榜混分排序，对 M5 拥挤自动触发 ×0.5 降权。",
       },
       "chinext-20cm": {
         systemId: "chinext-20cm",
-        title: "创业板20CM正期望",
+        title: "创业板20CM正期望 V1.1",
         horizon: "1–5 个交易日",
-        focusSummary: "创业板 300/301 专属扫描，联动日 K 未复权形态扫描结果与 20CM 活跃量价结构，严守 T+1 风控",
+        focusSummary: `${cybRegimeLabel} · 实证启用 [${enabledPatterns.join(",") || "无"}] / 自动禁用负EV [${disabledPatterns.join(",") || "无"}]`,
         scannedCount: activeStocks.filter((s) => s.board === "CYB").length,
         items: topChiNext,
-        methodologyNote: "结合实时创业板行情与本地 240 日样本外回测扫描结果，对负 EV 纯量价形态明确提示风控。",
+        methodologyNote:
+          "V1.1 实证门控版：基于去偏差深交所等距抽样 240 日回测，仅开放样本内正 EV 模式，叠加创业板体制过滤、T+1 -10% 左尾止损与 Wilson 置信区间。",
       },
     },
     shortTermMarketContext,
+    valueMarketContext,
+    aiIndustryRankings,
+    chiNextMarketContext,
     crossSystemResonances,
     disclaimer:
       "以上所有收盘价、涨跌幅、市值、估值与 52 周分位均来自实时行情接口 [K]，买入/止盈/止损为条件研究模型测算 [C]，仅供投研模拟参考，不构成任何实盘投资建议或收益承诺。",

@@ -58,6 +58,9 @@ export function ValueRevalSystemView() {
   const [baseMult, setBaseMult] = useState("30");
   const [bullProfit, setBullProfit] = useState("6.5");
   const [bullMult, setBullMult] = useState("38");
+  const [probBear, setProbBear] = useState("30");
+  const [probBase, setProbBase] = useState("50");
+  const [probBull, setProbBull] = useState("20");
 
   const [scores, setScores] = useState<ValueScoreInput>({
     unpricedDegree: 19,
@@ -112,8 +115,25 @@ export function ValueRevalSystemView() {
         bullProfitBillion: toNum(bullProfit),
         bullMultiple: toNum(bullMult),
         dilutionPct: toNum(dilutionPct),
+        weights: {
+          bearPct: toNum(probBear) ?? 30,
+          basePct: toNum(probBase) ?? 50,
+          bullPct: toNum(probBull) ?? 20,
+        },
       }),
-    [currentCap, bearProfit, bearMult, baseProfit, baseMult, bullProfit, bullMult, dilutionPct]
+    [
+      currentCap,
+      bearProfit,
+      bearMult,
+      baseProfit,
+      baseMult,
+      bullProfit,
+      bullMult,
+      dilutionPct,
+      probBear,
+      probBase,
+      probBull,
+    ]
   );
 
   const evalResult = useMemo(
@@ -409,6 +429,72 @@ export function ValueRevalSystemView() {
               </div>
             </div>
           ))}
+        </div>
+
+        {/* V1.1 概率加权期望收益、不对称凸性比与半凯利单票仓位上限 */}
+        <div className="mt-3 rounded-xl border border-indigo-200 bg-indigo-50/50 p-3 space-y-2.5 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <strong className="text-indigo-950">
+              V1.1 三情景概率加权期望收益、不对称凸性比与半凯利单票上限（[C] 情景先验）
+            </strong>
+            <div className="flex items-center gap-2">
+              <label className="inline-flex items-center gap-1">
+                <span>Bear%</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={100}
+                  value={probBear}
+                  onChange={(e) => setProbBear(e.target.value)}
+                  className="w-12 rounded border border-slate-200 bg-white px-1.5 py-0.5 tabular-nums"
+                />
+              </label>
+              <label className="inline-flex items-center gap-1">
+                <span>Base%</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={100}
+                  value={probBase}
+                  onChange={(e) => setProbBase(e.target.value)}
+                  className="w-12 rounded border border-slate-200 bg-white px-1.5 py-0.5 tabular-nums"
+                />
+              </label>
+              <label className="inline-flex items-center gap-1">
+                <span>Bull%</span>
+                <input
+                  type="number"
+                  min={0}
+                  max={100}
+                  value={probBull}
+                  onChange={(e) => setProbBull(e.target.value)}
+                  className="w-12 rounded border border-slate-200 bg-white px-1.5 py-0.5 tabular-nums"
+                />
+              </label>
+            </div>
+          </div>
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-3">
+            <div className="rounded-lg bg-white p-2.5 border border-indigo-100">
+              <div className="text-[10px] text-slate-500">概率加权期望收益 EV</div>
+              <div className="text-base font-extrabold text-indigo-800 tabular-nums">
+                {valuation.probabilityWeightedEvPct !== null
+                  ? `${valuation.probabilityWeightedEvPct > 0 ? "+" : ""}${valuation.probabilityWeightedEvPct}%`
+                  : "--"}
+              </div>
+            </div>
+            <div className="rounded-lg bg-white p-2.5 border border-indigo-100">
+              <div className="text-[10px] text-slate-500">不对称凸性比（上行 / |Bear下行|）</div>
+              <div className="text-base font-extrabold text-emerald-700 tabular-nums">
+                {valuation.convexityRatio !== null ? `${valuation.convexityRatio} : 1` : "--"}
+              </div>
+            </div>
+            <div className="rounded-lg bg-white p-2.5 border border-indigo-100">
+              <div className="text-[10px] text-slate-500">保守半凯利单票仓位上限（封顶25%）</div>
+              <div className="text-base font-extrabold text-blue-800 tabular-nums">
+                {valuation.halfKellyCapPct !== null ? `${valuation.halfKellyCapPct}%` : "--"}
+              </div>
+            </div>
+          </div>
         </div>
 
         {/* 3x / 5x / 10x 现实可行性倒推 */}

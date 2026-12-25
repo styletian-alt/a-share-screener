@@ -60,12 +60,17 @@ interface RealPatternBacktestRow {
   simulated_fill_rate_pct: number | null;
   signal_success_rate_pct: number | null;
   trade_win_rate_pct: number | null;
+  wilson_ci_low_pct?: number | null;
+  wilson_ci_high_pct?: number | null;
   avg_win_pct: number | null;
   avg_loss_pct: number | null;
   net_payoff_ratio: number | null;
   net_ev_pct: number | null;
   max_drawdown_pct: number | null;
   tail_loss_pct: number | null;
+  half_kelly_cap_pct?: number;
+  geometric_equity_25pct_pos?: number;
+  empirical_gate_status?: string;
 }
 
 interface RealCandidateRow {
@@ -114,6 +119,8 @@ interface RealBacktestPayload {
     chinext_turnover_share_pct: number | null;
   };
   oos_backtest_by_pattern: RealPatternBacktestRow[];
+  oos_v10_baseline_by_pattern?: RealPatternBacktestRow[];
+  in_sample_backtest_by_pattern?: RealPatternBacktestRow[];
   full_window_backtest_by_pattern: RealPatternBacktestRow[];
   latest_day_candidates: RealCandidateRow[];
   data_gaps: string[];
@@ -125,7 +132,7 @@ export function ChiNext20cmSystemView() {
   const [patternId, setPatternId] = useState<ChiNextPatternId>("P2");
   const [realReport, setRealReport] = useState<RealBacktestPayload | null>(null);
   const [reportLoading, setReportLoading] = useState<boolean>(true);
-  const [backtestView, setBacktestView] = useState<"oos" | "full">("oos");
+  const [backtestView, setBacktestView] = useState<"oos" | "baseline" | "full">("oos");
 
   useEffect(() => {
     let cancelled = false;
@@ -315,8 +322,22 @@ export function ChiNext20cmSystemView() {
                     backtestView === "oos" ? "bg-white text-emerald-700 shadow-2xs" : "text-slate-600"
                   )}
                 >
-                  样本外 OOS
+                  V1.1 样本外 OOS
                 </button>
+                {realReport.oos_v10_baseline_by_pattern ? (
+                  <button
+                    type="button"
+                    onClick={() => setBacktestView("baseline")}
+                    className={cn(
+                      "rounded-lg px-3 py-1 font-semibold transition",
+                      backtestView === "baseline"
+                        ? "bg-white text-amber-700 shadow-2xs"
+                        : "text-slate-600"
+                    )}
+                  >
+                    V1.0 基线 OOS 对比
+                  </button>
+                ) : null}
                 <button
                   type="button"
                   onClick={() => setBacktestView("full")}
@@ -386,38 +407,61 @@ export function ChiNext20cmSystemView() {
               <table className="w-full min-w-[720px] border-collapse text-left text-sm">
                 <thead>
                   <tr className="border-b border-slate-200 bg-slate-50 text-xs font-semibold text-slate-600">
-                    <th className="px-3 py-2.5">模式</th>
+                    <th className="px-3 py-2.5">模式 & 实证门控</th>
                     <th className="px-3 py-2.5 text-right">信号 / 可成交</th>
-                    <th className="px-3 py-2.5 text-right">模拟成交率</th>
-                    <th className="px-3 py-2.5 text-right">交易胜率</th>
+                    <th className="px-3 py-2.5 text-right">胜率 (Wilson 95%CI)</th>
                     <th className="px-3 py-2.5 text-right">均盈 / 均亏</th>
-                    <th className="px-3 py-2.5 text-right">净盈亏比</th>
                     <th className="px-3 py-2.5 text-right">扣费后净EV</th>
-                    <th className="px-3 py-2.5 text-right">最大回撤 / 尾亏</th>
+                    <th className="px-3 py-2.5 text-right">半凯利上限</th>
+                    <th className="px-3 py-2.5 text-right">25%仓回撤 / 尾亏</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100">
                   {(backtestView === "oos"
                     ? realReport.oos_backtest_by_pattern
+                    : backtestView === "baseline" && realReport.oos_v10_baseline_by_pattern
+                    ? realReport.oos_v10_baseline_by_pattern
                     : realReport.full_window_backtest_by_pattern
                   ).map((row) => (
                     <tr key={row.pattern_id} className="hover:bg-slate-50/80">
-                      <td className="px-3 py-3 font-semibold text-slate-900">{row.pattern_name}</td>
+                      <td className="px-3 py-3 font-semibold text-slate-900">
+                        <div>{row.pattern_name}</div>
+                        {row.empirical_gate_status && row.empirical_gate_status !== "BASELINE" ? (
+                          <span
+                            className={cn(
+                              "mt-0.5 inline-block rounded px-1.5 py-0.5 text-[10px] font-bold",
+                              row.empirical_gate_status === "ENABLED_POSITIVE_EV"
+                                ? "bg-emerald-100 text-emerald-800"
+                                : row.empirical_gate_status === "DISABLED_NEGATIVE_EV"
+                                ? "bg-rose-100 text-rose-800"
+                                : "bg-slate-100 text-slate-600"
+                            )}
+                          >
+                            {row.empirical_gate_status === "ENABLED_POSITIVE_EV"
+                              ? "样本内正EV启用"
+                              : row.empirical_gate_status === "DISABLED_NEGATIVE_EV"
+                              ? "样本内负EV禁用"
+                              : "小样本观察"}
+                          </span>
+                        ) : null}
+                      </td>
                       <td className="px-3 py-3 text-right tabular-nums">
                         {row.signal_count} / {row.valid_sample_count}
                       </td>
-                      <td className="px-3 py-3 text-right tabular-nums">
-                        {row.simulated_fill_rate_pct !== null ? `${row.simulated_fill_rate_pct}%` : "--"}
-                      </td>
                       <td className="px-3 py-3 text-right tabular-nums font-semibold">
-                        {row.trade_win_rate_pct !== null ? `${row.trade_win_rate_pct}%` : "--"}
+                        <div>{row.trade_win_rate_pct !== null ? `${row.trade_win_rate_pct}%` : "--"}</div>
+                        {row.wilson_ci_low_pct !== null &&
+                        row.wilson_ci_low_pct !== undefined &&
+                        row.wilson_ci_high_pct !== null &&
+                        row.wilson_ci_high_pct !== undefined ? (
+                          <div className="text-[10px] font-normal text-slate-500">
+                            [{row.wilson_ci_low_pct}%, {row.wilson_ci_high_pct}%]
+                          </div>
+                        ) : null}
                       </td>
                       <td className="px-3 py-3 text-right tabular-nums">
                         {row.avg_win_pct !== null ? `+${row.avg_win_pct}%` : "--"} /{" "}
                         {row.avg_loss_pct !== null ? `-${row.avg_loss_pct}%` : "--"}
-                      </td>
-                      <td className="px-3 py-3 text-right tabular-nums">
-                        {row.net_payoff_ratio !== null ? `${row.net_payoff_ratio}x` : "--"}
                       </td>
                       <td
                         className={cn(
@@ -432,6 +476,9 @@ export function ChiNext20cmSystemView() {
                         {row.net_ev_pct !== null
                           ? `${row.net_ev_pct > 0 ? "+" : ""}${row.net_ev_pct}%`
                           : "--"}
+                      </td>
+                      <td className="px-3 py-3 text-right tabular-nums font-semibold text-blue-800">
+                        {row.half_kelly_cap_pct !== undefined ? `${row.half_kelly_cap_pct}%` : "--"}
                       </td>
                       <td className="px-3 py-3 text-right tabular-nums text-slate-600">
                         {row.max_drawdown_pct !== null ? `${row.max_drawdown_pct}%` : "--"} /{" "}

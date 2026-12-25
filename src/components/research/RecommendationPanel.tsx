@@ -21,12 +21,15 @@ import type {
   ScanSlotId,
 } from "@/lib/research/daily-scan-store";
 import type {
+  AiIndustryRankingsContext,
+  ChiNextMarketContext,
   LiveRecommendationItem,
   MultiSystemRecommendationsResponse,
   ShortTermMarketContext,
+  ValueMarketContext,
 } from "@/lib/research/recommendation-engine";
 import { useResearchArchive } from "@/lib/research/archive-store";
-import type { SystemId } from "@/lib/research/types";
+import type { AiRankTabId, SystemId } from "@/lib/research/types";
 import { PoolBadge, SystemBadge } from "./ResearchCommon";
 import { useAppState } from "@/components/AppStateProvider";
 import { cn } from "@/lib/utils";
@@ -309,13 +312,82 @@ export function RecommendationCard({
             {showSystemBadge ? <SystemBadge systemId={item.systemId} /> : null}
             <PoolBadge pool={item.pool} />
           </div>
-          <div className="mt-1.5 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-500">
+          <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-500">
             <span className="font-medium text-slate-700">
               {item.strategyTag ? `策略标签：${item.strategyTag}` : `命中逻辑：${item.matchedModel}`}
             </span>
             {item.themeRole ? (
               <span className="rounded bg-indigo-50 px-2 py-0.5 font-semibold text-indigo-700">
                 角色：{item.themeRole}
+              </span>
+            ) : null}
+            {item.inflectionTag ? (
+              <span
+                className={cn(
+                  "rounded px-2 py-0.5 font-semibold",
+                  item.inflectionTag === "右侧止跌拐点"
+                    ? "bg-emerald-50 text-emerald-700"
+                    : item.inflectionTag === "左侧寻底谨慎"
+                    ? "bg-amber-50 text-amber-800"
+                    : "bg-slate-100 text-slate-700"
+                )}
+              >
+                {item.inflectionTag}
+              </span>
+            ) : null}
+            {item.cashflowToProfitRatio !== undefined && item.cashflowToProfitRatio !== null ? (
+              <span className="rounded bg-emerald-50 px-2 py-0.5 font-semibold text-emerald-800 tabular-nums">
+                净现比 {item.cashflowToProfitRatio.toFixed(2)}
+              </span>
+            ) : null}
+            {item.convexityRatio !== undefined && item.convexityRatio !== null ? (
+              <span className="rounded bg-indigo-50 px-2 py-0.5 font-semibold text-indigo-800 tabular-nums">
+                凸性比 {item.convexityRatio}:1
+              </span>
+            ) : null}
+            {item.halfKellyCapPct !== undefined && item.halfKellyCapPct !== null ? (
+              <span className="rounded bg-blue-50 px-2 py-0.5 font-semibold text-blue-800 tabular-nums">
+                半凯利上限 {item.halfKellyCapPct}%
+              </span>
+            ) : null}
+            {item.awarenessDrift && item.awarenessDrift !== "aligned" ? (
+              <span
+                className={cn(
+                  "rounded px-2 py-0.5 font-semibold",
+                  item.awarenessDrift === "overheated"
+                    ? "bg-rose-50 text-rose-700"
+                    : "bg-emerald-50 text-emerald-700"
+                )}
+              >
+                {item.awarenessDrift === "overheated"
+                  ? `过热纠偏 ${item.staticAwareness}→${item.impliedAwareness}`
+                  : `二次预期差 ${item.staticAwareness}→${item.impliedAwareness}`}
+              </span>
+            ) : null}
+            {item.aiResonanceBoards && item.aiResonanceBoards.length > 0 ? (
+              <span className="rounded bg-violet-50 px-2 py-0.5 font-semibold text-violet-800">
+                入榜：{item.aiResonanceBoards.join(" + ")}
+              </span>
+            ) : null}
+            {item.empiricalGateStatus ? (
+              <span
+                className={cn(
+                  "rounded px-2 py-0.5 font-semibold",
+                  item.empiricalGateStatus === "ENABLED_POSITIVE_EV"
+                    ? "bg-emerald-50 text-emerald-700"
+                    : item.empiricalGateStatus === "DISABLED_NEGATIVE_EV"
+                    ? "bg-rose-50 text-rose-700"
+                    : "bg-amber-50 text-amber-800"
+                )}
+              >
+                {item.empiricalGateStatus === "ENABLED_POSITIVE_EV"
+                  ? "实证正EV"
+                  : item.empiricalGateStatus === "DISABLED_NEGATIVE_EV"
+                  ? "负EV禁用"
+                  : "小样本观察"}
+                {item.empiricalOosEvPct !== null && item.empiricalOosEvPct !== undefined
+                  ? ` (OOS ${item.empiricalOosEvPct > 0 ? "+" : ""}${item.empiricalOosEvPct}%)`
+                  : ""}
               </span>
             ) : null}
             <span>持有周期：{item.holdHorizon}</span>
@@ -720,16 +792,153 @@ function ShortTermV11ContextBanner({ ctx }: { ctx: ShortTermMarketContext }) {
   );
 }
 
+/** 体系二 V1.1 专属：反价值陷阱过滤统计与现金流含金量横幅 */
+function ValueV11ContextBanner({ ctx }: { ctx: ValueMarketContext }) {
+  return (
+    <div className="space-y-2.5 rounded-2xl border border-indigo-200 bg-white p-4 shadow-2xs">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="rounded-full bg-indigo-700 px-2.5 py-0.5 text-xs font-bold text-white">
+            V1.1 反价值陷阱门控
+          </span>
+          <span className="text-sm font-bold text-slate-900">
+            扫描 {ctx.scannedCount} 只 · 自动否决陷阱/低凸性 {ctx.vetoedCount} 只 · 右侧/筑底 {ctx.rightSideCount} 只
+          </span>
+        </div>
+        {ctx.avgCashflowCoverage !== null ? (
+          <span className="rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-xs font-bold text-emerald-800 tabular-nums">
+            入选池平均净现比(PE/PCF)：{ctx.avgCashflowCoverage.toFixed(2)}
+          </span>
+        ) : null}
+      </div>
+      {ctx.vetoSamples.length > 0 ? (
+        <div className="flex flex-wrap gap-1.5 text-[11px] text-slate-600">
+          <span className="font-semibold text-rose-700">已自动拦截：</span>
+          {ctx.vetoSamples.map((v) => (
+            <span
+              key={v.code}
+              className="rounded-md border border-rose-200/80 bg-rose-50/60 px-2 py-0.5 text-rose-900"
+            >
+              {v.name}（{v.reason}）
+            </span>
+          ))}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+/** 体系三 V1.1 专属：动态市场隐含认知纠偏统计 + 真独立三榜切换条 */
+function AiV11RankingsBanner({
+  ctx,
+  activeRank,
+  onSelectRank,
+}: {
+  ctx: AiIndustryRankingsContext;
+  activeRank: AiRankTabId | "summary";
+  onSelectRank: (tab: AiRankTabId | "summary") => void;
+}) {
+  const tabs: Array<{ id: AiRankTabId | "summary"; label: string; count: number }> = [
+    { id: "summary", label: "综合精选", count: Math.min(6, ctx.resonanceItems.length + 4) },
+    { id: "resonance", label: "三榜真共振", count: ctx.resonanceItems.length },
+    { id: "certainty", label: "A 产业确定性 TOP5", count: ctx.certaintyTop.length },
+    { id: "highOdds", label: "B 高赔率认知差 TOP5", count: ctx.highOddsTop.length },
+    { id: "trading", label: "C 交易动量 TOP5", count: ctx.tradingTop.length },
+  ];
+  return (
+    <div className="space-y-2.5 rounded-2xl border border-violet-200 bg-white p-4 shadow-2xs">
+      <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="rounded-full bg-violet-700 px-2.5 py-0.5 font-bold text-white">
+            V1.1 动态隐含认知纠偏
+          </span>
+          <span className="font-semibold text-slate-800">
+            过热拥挤降权 {ctx.overheatedDowngradedCount} 只 · 黄金二次预期差 {ctx.secondaryGapCount} 只 · 严格分榜不混算
+          </span>
+        </div>
+      </div>
+      <div className="flex flex-wrap gap-1.5">
+        {tabs.map((t) => (
+          <button
+            key={t.id}
+            type="button"
+            onClick={() => onSelectRank(t.id)}
+            className={cn(
+              "rounded-full border px-3 py-1 text-xs font-semibold transition",
+              activeRank === t.id
+                ? "border-violet-700 bg-violet-700 text-white"
+                : "border-slate-200 bg-slate-50 text-slate-700 hover:bg-slate-100"
+            )}
+          >
+            {t.label}（{t.count}）
+          </button>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/** 体系四 V1.1 专属：去偏差样本外实证 EV 门控 + 创业板体制开关横幅 */
+function ChiNextV11ContextBanner({ ctx }: { ctx: ChiNextMarketContext }) {
+  return (
+    <div className="space-y-2 rounded-2xl border border-amber-200 bg-white p-4 shadow-2xs">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="rounded-full bg-amber-600 px-2.5 py-0.5 text-xs font-bold text-white">
+            V1.1 实证门控 & 体制过滤
+          </span>
+          <span
+            className={cn(
+              "rounded-lg border px-2.5 py-0.5 text-xs font-bold",
+              ctx.regimeOk
+                ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+                : "border-rose-200 bg-rose-50 text-rose-800"
+            )}
+          >
+            {ctx.regimeLabel}
+            {ctx.aboveMa10RatioPct !== null ? `（MA10上方 ${ctx.aboveMa10RatioPct}%）` : ""}
+          </span>
+        </div>
+        <div className="flex flex-wrap gap-1.5 text-xs">
+          <span className="rounded bg-emerald-50 px-2 py-0.5 font-semibold text-emerald-800">
+            正EV启用：{ctx.enabledPatterns.join("/") || "无"}
+          </span>
+          <span className="rounded bg-rose-50 px-2 py-0.5 font-semibold text-rose-800">
+            负EV禁用：{ctx.disabledPatterns.join("/") || "无"}
+          </span>
+          <span className="rounded bg-slate-100 px-2 py-0.5 font-semibold text-slate-600">
+            小样本观察：{ctx.watchPatterns.join("/") || "无"}
+          </span>
+        </div>
+      </div>
+      <p className="text-[11px] text-slate-500">
+        {ctx.universeScope} · {ctx.samplingBiasNote}
+      </p>
+    </div>
+  );
+}
+
 /** 单个体系子页直接嵌入的「按日查询与实时扫描推荐列表」 */
 export function SystemRecommendationsSection({ systemId }: { systemId: SystemId }) {
   const [selectedDate, setSelectedDate] = useState<string>("");
   const [selectedSlot, setSelectedSlot] = useState<ScanSlotId | "">("");
+  const [aiRankTab, setAiRankTab] = useState<AiRankTabId | "summary">("summary");
   const { data, loading, error, availableDates, reload } = useLiveRecommendations({
     date: selectedDate,
     slot: selectedSlot,
   });
   const group = data?.groups[systemId];
   const slotsForDate = data?.slotsForDate ?? [];
+
+  const renderedItems = (() => {
+    if (systemId === "ai-industry" && data?.aiIndustryRankings && aiRankTab !== "summary") {
+      if (aiRankTab === "certainty") return data.aiIndustryRankings.certaintyTop;
+      if (aiRankTab === "highOdds") return data.aiIndustryRankings.highOddsTop;
+      if (aiRankTab === "trading") return data.aiIndustryRankings.tradingTop;
+      if (aiRankTab === "resonance") return data.aiIndustryRankings.resonanceItems;
+    }
+    return group?.items ?? [];
+  })();
 
   return (
     <section className="space-y-4">
@@ -822,6 +1031,19 @@ export function SystemRecommendationsSection({ systemId }: { systemId: SystemId 
       {systemId === "short-term" && data?.shortTermMarketContext ? (
         <ShortTermV11ContextBanner ctx={data.shortTermMarketContext} />
       ) : null}
+      {systemId === "value-reval" && data?.valueMarketContext ? (
+        <ValueV11ContextBanner ctx={data.valueMarketContext} />
+      ) : null}
+      {systemId === "ai-industry" && data?.aiIndustryRankings ? (
+        <AiV11RankingsBanner
+          ctx={data.aiIndustryRankings}
+          activeRank={aiRankTab}
+          onSelectRank={setAiRankTab}
+        />
+      ) : null}
+      {systemId === "chinext-20cm" && data?.chiNextMarketContext ? (
+        <ChiNextV11ContextBanner ctx={data.chiNextMarketContext} />
+      ) : null}
 
       {loading ? (
         <div className="flex items-center justify-center gap-2.5 rounded-2xl border border-slate-200 bg-white py-12 text-base text-slate-600">
@@ -832,20 +1054,20 @@ export function SystemRecommendationsSection({ systemId }: { systemId: SystemId 
         <div className="rounded-2xl border border-amber-200 bg-amber-50 p-5 text-sm text-amber-900">
           {error}
         </div>
-      ) : !group || group.items.length === 0 ? (
+      ) : renderedItems.length === 0 ? (
         <div className="rounded-2xl border border-dashed border-rose-300 bg-rose-50/40 p-8 text-center text-sm text-slate-700">
           <div className="font-bold text-rose-800">
             {systemId === "short-term" && data?.shortTermMarketContext?.circuitBreakerTriggered
               ? "已触发空仓熔断防守（推荐列表为 0 只）"
-              : "当日扫描暂无完全达标的候选标的（0 只输出）"}
+              : "当前筛选条件下暂无达标候选标的（0 只输出）"}
           </div>
           <p className="mt-1 text-xs text-slate-600">
-            严守空仓优先原则与规范第 11 条：情绪退潮、触发熔断或信号缺失时允许输出为空，严禁为凑齐 TOP5 强行降低标准。
+            严守空仓优先原则与规范第 11 条：情绪退潮、触发熔断或未通过实证/价值陷阱门控时允许输出为空，严禁凑数。
           </p>
         </div>
       ) : (
         <div className="space-y-4">
-          {group.items.map((item) => (
+          {renderedItems.map((item) => (
             <RecommendationCard key={item.id} item={item} />
           ))}
         </div>

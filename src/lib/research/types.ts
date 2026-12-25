@@ -310,6 +310,12 @@ export interface ProfitElasticityResult {
   capexToProfitRatio: number | null;
 }
 
+export interface ScenarioProbabilityWeights {
+  bearPct: number; // 默认 30
+  basePct: number; // 默认 50
+  bullPct: number; // 默认 20
+}
+
 export interface ScenarioValuationInput {
   currentMarketCapBillion: number | null;
   bearProfitBillion: number | null;
@@ -319,6 +325,7 @@ export interface ScenarioValuationInput {
   bullProfitBillion: number | null;
   bullMultiple: number | null;
   dilutionPct: number | null;
+  weights?: ScenarioProbabilityWeights;
 }
 
 export interface ScenarioValuationResult {
@@ -328,10 +335,43 @@ export interface ScenarioValuationResult {
   bearReturnPct: number | null;
   baseReturnPct: number | null;
   bullReturnPct: number | null;
+  /** V1.1：三情景概率加权期望收益（%，标注为假设先验 [C]） */
+  probabilityWeightedEvPct: number | null;
+  /** V1.1：不对称凸性比（加权上行收益 / |Bear 下行风险|） */
+  convexityRatio: number | null;
+  /** V1.1：保守半凯利单票仓位上限（%，封顶 25%） */
+  halfKellyCapPct: number | null;
   /** 反推 3x / 5x / 10x 所需利润（按 Base 估值倍数） */
   requiredProfitFor3x: number | null;
   requiredProfitFor5x: number | null;
   requiredProfitFor10x: number | null;
+}
+
+export interface ValueCashQualityInput {
+  peTtm: number | null;
+  pcfTtm: number | null;
+  psTtm: number | null;
+  pos52wPct: number | null;
+  ret5dPct: number | null;
+  changePct: number | null;
+  marketCapBillion: number | null;
+}
+
+export type ValueInflectionTag =
+  | "右侧止跌拐点"
+  | "低位平稳筑底"
+  | "趋势运行"
+  | "左侧寻底谨慎";
+
+export interface ValueTrapGateResult {
+  passed: boolean;
+  vetoReasons: string[];
+  /** PE / PCF = 经营现金流 / 净利润（净现比，越高说明盈利含金量越真） */
+  cashflowToProfitRatio: number | null;
+  inflectionTag: ValueInflectionTag;
+  /** 独立风险仓位系数（0~1.0，不混入100分总分） */
+  positionRiskFactor: number;
+  riskNotes: string[];
 }
 
 export interface ValueScoreInput {
@@ -365,6 +405,19 @@ export type AiModelId = "A" | "B" | "C" | "D" | "E" | "F" | "G" | "H" | "I";
 export type AwarenessStage = "M0" | "M1" | "M2" | "M3" | "M4" | "M5" | "M6";
 
 export type MappingTier = "A" | "B" | "C" | "D" | "E" | "F";
+
+/** 体系三 V1.1：动态市场隐含认知度纠偏结果（破解静态 M1–M4 标签滞后偏误） */
+export interface MarketImpliedAwarenessResult {
+  staticStage: AwarenessStage;
+  impliedStage: AwarenessStage;
+  drifted: boolean;
+  driftDirection: "overheated" | "underpriced_pullback" | "aligned";
+  /** M5 拥挤度熔断 / 高位一致降权系数（0.5 ~ 1.0） */
+  crowdingRiskFactor: number;
+  explanation: string;
+}
+
+export type AiRankTabId = "certainty" | "highOdds" | "trading" | "resonance";
 
 /** 体系三：三套严格独立 100 分榜（禁止混算为单一总分） */
 export interface AiCertaintyScoreInput {
@@ -403,6 +456,12 @@ export interface AiTradingScoreInput {
 // ============================================================================
 
 export type ChiNextPatternId = "P1" | "P2" | "P3" | "P4" | "P5" | "P6";
+
+/** 体系四 V1.1：基于样本内(Train+Val)实证净 EV 的准入门控状态 */
+export type ChiNextEmpiricalGateStatus =
+  | "ENABLED_POSITIVE_EV"
+  | "WATCH_LOW_SAMPLE"
+  | "DISABLED_NEGATIVE_EV";
 
 export interface ChiNextVolumePriceInput {
   /** 启动前一日未复权收盘价 */

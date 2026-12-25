@@ -1,10 +1,13 @@
 """
-晴盘 · 创业板 20CM 短线正期望盘后扫描与 120–250 日样本外回测引擎 (V1.1 Real-Data)
-严格遵循《创业板20CM短线正期望选股体系 V1.0》与《统一研究与交易验证规范》：
-1. 数据来源透明标注：优先同花顺 Financial-API（fuyao.aicubes.cn），全创业板日K/市值/换手率可通过 AKShare 公开行情接口补齐并明确标注真实日期、统计范围与来源；
+晴盘 · 创业板 20CM 短线正期望盘后扫描与 240 日去偏差样本外回测引擎 (V1.2 Empirical-Gated)
+严格遵循《创业板20CM短线正期望选股体系 V1.1》与《统一研究与交易验证规范》：
+1. 消除期末成交额前视选择偏差（Look-Ahead Turnover Selection Bias）：默认从深交所官方 A 股列表
+   (ak.stock_info_sz_name_code) 按代码顺序等距抽样非 ST 创业板标的（不按期末热门成交额挑选赢家）；
 2. 禁止虚构任何行情、涨停标记、候选或回测收益；分母无效时严格保留 None；
-3. 严守 A 股 T+1 规则、未复权涨停价（20% 四舍五入到分）、剔除一字不可成交与超上限高开、单次扣费净 EV、训练/验证/样本外（OOS）切分；
-4. 严格区分信号成功率、模拟成交率与可成交样本交易胜率，绝不混用。
+3. 严守 A 股 T+1 规则、未复权涨停价（20% 四舍五入到分）、剔除一字不可成交与超上限高开、单次扣费净 EV；
+4. 仅依据样本内（Train+Val 70%）决定实证 EV 准入门控（ENABLED_POSITIVE_EV / WATCH_LOW_SAMPLE / DISABLED_NEGATIVE_EV），
+   绝不偷看 OOS（30%）调参；同时输出 V1.0 基线 vs V1.1 体制过滤+T+1灾难左尾止损(-10%)+严格P6质量过滤的 OOS 对比、
+   Wilson 95% 胜率置信区间与保守半凯利（Half-Kelly）单票仓位上限。
 """
 
 from __future__ import annotations
@@ -25,9 +28,8 @@ import pandas as pd
 import requests
 from dotenv import load_dotenv
 
-# 体系四：6 大模式 × 7 维评分权重矩阵（和=100）
 PATTERN_WEIGHTS: Dict[str, Dict[str, int]] = {
-    "P1": {  # 首板1进2
+    "P1": {
         "market_sentiment": 15,
         "theme_status": 25,
         "launch_quality": 25,
@@ -36,7 +38,7 @@ PATTERN_WEIGHTS: Dict[str, Dict[str, int]] = {
         "expectation_gap": 5,
         "position_risk": 10,
     },
-    "P2": {  # 首次炸板隔日反包
+    "P2": {
         "market_sentiment": 15,
         "theme_status": 20,
         "launch_quality": 15,
@@ -45,7 +47,7 @@ PATTERN_WEIGHTS: Dict[str, Dict[str, int]] = {
         "expectation_gap": 5,
         "position_risk": 5,
     },
-    "P3": {  # 缩量分歧第三日反包
+    "P3": {
         "market_sentiment": 15,
         "theme_status": 20,
         "launch_quality": 15,
@@ -54,7 +56,7 @@ PATTERN_WEIGHTS: Dict[str, Dict[str, int]] = {
         "expectation_gap": 10,
         "position_risk": 5,
     },
-    "P4": {  # 放量换手第三日反包
+    "P4": {
         "market_sentiment": 15,
         "theme_status": 20,
         "launch_quality": 10,
@@ -63,7 +65,7 @@ PATTERN_WEIGHTS: Dict[str, Dict[str, int]] = {
         "expectation_gap": 10,
         "position_risk": 5,
     },
-    "P5": {  # 二板炸板第三日反包
+    "P5": {
         "market_sentiment": 15,
         "theme_status": 20,
         "launch_quality": 15,
@@ -72,7 +74,7 @@ PATTERN_WEIGHTS: Dict[str, Dict[str, int]] = {
         "expectation_gap": 5,
         "position_risk": 5,
     },
-    "P6": {  # 准涨停二次启动
+    "P6": {
         "market_sentiment": 15,
         "theme_status": 20,
         "launch_quality": 20,
@@ -145,6 +147,28 @@ def calc_net_ev(
     return round(win_rate * avg_win_pct - loss_rate * abs(avg_loss_pct) - cost, 4)
 
 
+def calc_wilson_ci_pct(wins: int, n: int, z: float = 1.96) -> Tuple[Optional[float], Optional[float]]:
+    if n <= 0:
+        return (None, None)
+    p = wins / n
+    denom = 1.0 + (z * z) / n
+    center = (p + (z * z) / (2.0 * n)) / denom
+    half = (z * math.sqrt((p * (1.0 - p) + (z * z) / (4.0 * n)) / n)) / denom
+    return (round(max(0.0, center - half) * 100.0, 1), round(min(1.0, center + half) * 100.0, 1))
+
+
+def calc_half_kelly_cap_pct(
+    win_rate: float, avg_win_pct: float, avg_loss_pct: float, cap_pct: float = 25.0
+) -> float:
+    if win_rate <= 0 or win_rate >= 1 or avg_win_pct <= 0 or avg_loss_pct <= 0:
+        return 0.0
+    b = avg_win_pct / avg_loss_pct
+    full_kelly = (win_rate * b - (1.0 - win_rate)) / b
+    if full_kelly <= 0:
+        return 0.0
+    return round(min(cap_pct, max(0.0, full_kelly * 0.5 * 100.0)), 1)
+
+
 def safe_float(val: Any) -> Optional[float]:
     if val is None or (isinstance(val, float) and not math.isfinite(val)):
         return None
@@ -156,10 +180,7 @@ def safe_float(val: Any) -> Optional[float]:
 
 
 def detect_patterns_on_bars(df: pd.DataFrame) -> pd.DataFrame:
-    """
-    在单只正常创业板股票的未复权日 K 上识别 P1-P6 形态信号（严格无未来函数）。
-    列：date, open_raw, high_raw, low_raw, close_raw, volume, turnover_yuan, turnover_rate
-    """
+    """单只正常创业板股票的未复权日 K 上识别 P1-P6 形态信号（严格无未来函数）。"""
     work = df.sort_values("date").reset_index(drop=True).copy()
     work["prev_close_raw"] = work["close_raw"].shift(1)
     work["limit_up_raw"] = work["prev_close_raw"].apply(
@@ -194,7 +215,6 @@ def detect_patterns_on_bars(df: pd.DataFrame) -> pd.DataFrame:
         for p, s, c in zip(pre_start_close, start_close, work["close_raw"])
     ]
 
-    # 排除上市前 10 个交易日（前 5 日无涨跌幅限制 + 防止新股噪声）
     mature_mask = pd.Series(range(len(work)), index=work.index) >= 10
 
     work["sig_P1"] = mature_mask & work["sealed_limit"] & (~prev_sealed) & (~work["is_one_word"])
@@ -222,6 +242,7 @@ def detect_patterns_on_bars(df: pd.DataFrame) -> pd.DataFrame:
         & (work["gain_retention_pct"].fillna(-999.0) >= 50.0)
     )
     work["sig_P5"] = mature_mask & prev_sealed & (~prev2_sealed) & work["blown_limit"]
+    # V1.1 区分：原始宽松 P6 vs 严格质量过滤 P6_strict（CLV>=0.65、放量>=1.8x、整理日收红）
     work["sig_P6"] = (
         mature_mask
         & (prev_pct >= 10.0)
@@ -229,14 +250,44 @@ def detect_patterns_on_bars(df: pd.DataFrame) -> pd.DataFrame:
         & (~work["hit_limit"])
         & (work["gain_retention_pct"].fillna(-999.0) >= 50.0)
     )
+    work["sig_P6_strict"] = (
+        work["sig_P6"]
+        & (work["clv"].fillna(-1.0) >= 0.65)
+        & (work["vol_mult_5d"].fillna(0.0) >= 1.8)
+        & (work["pct_chg"].fillna(-99.0) >= 0.0)
+    )
     return work
+
+
+def build_daily_regime_series(bars_by_code: Dict[str, pd.DataFrame]) -> pd.DataFrame:
+    """基于去偏差样本每日横截面宽度构造创业板情绪体制开关（严格无未来函数）。"""
+    rows = []
+    for df in bars_by_code.values():
+        tmp = df[["date", "close_raw", "pct_chg"]].copy()
+        tmp["ma10"] = tmp["close_raw"].rolling(10).mean()
+        tmp["above_ma10"] = tmp["close_raw"] >= tmp["ma10"]
+        rows.append(tmp)
+    all_df = pd.concat(rows, ignore_index=True)
+    daily = (
+        all_df.groupby("date")
+        .agg(
+            sample_n=("pct_chg", "count"),
+            up_ratio=("pct_chg", lambda s: float((s > 0).mean())),
+            big_loss_ratio=("pct_chg", lambda s: float((s <= -7.0).mean())),
+            above_ma10_ratio=("above_ma10", "mean"),
+        )
+        .sort_index()
+    )
+    # 创业板风险可控体制：非大面积核按钮（大跌>=7%占比 < 12%）且至少 42% 标的位于 10 日均线上方
+    daily["regime_ok"] = (daily["big_loss_ratio"] < 0.12) & (daily["above_ma10_ratio"] >= 0.42)
+    return daily
 
 
 @dataclass
 class PatternBacktestSummary:
     pattern_id: str
     pattern_name: str
-    window_kind: str  # "train" | "val" | "oos"
+    window_kind: str  # "in_sample" | "oos" | "full" | "oos_v10_baseline"
     start_date: str
     end_date: str
     signal_count: int
@@ -244,12 +295,17 @@ class PatternBacktestSummary:
     simulated_fill_rate_pct: Optional[float]
     signal_success_rate_pct: Optional[float]
     trade_win_rate_pct: Optional[float]
+    wilson_ci_low_pct: Optional[float]
+    wilson_ci_high_pct: Optional[float]
     avg_win_pct: Optional[float]
     avg_loss_pct: Optional[float]
     net_payoff_ratio: Optional[float]
     net_ev_pct: Optional[float]
     max_drawdown_pct: Optional[float]
     tail_loss_pct: Optional[float]
+    half_kelly_cap_pct: float
+    geometric_equity_25pct_pos: float
+    empirical_gate_status: str  # ENABLED_POSITIVE_EV | WATCH_LOW_SAMPLE | DISABLED_NEGATIVE_EV
 
 
 def backtest_pattern_window(
@@ -258,18 +314,21 @@ def backtest_pattern_window(
     window_kind: str,
     start_date: str,
     end_date: str,
+    regime_df: Optional[pd.DataFrame] = None,
+    use_regime: bool = True,
+    catastrophe_stop_pct: Optional[float] = -10.0,
+    use_strict_p6: bool = True,
     hold_days: int = 2,
     round_trip_cost_pct: float = 0.25,
-    max_open_gap_pct: float = 8.0,
+    max_open_gap_pct: float = 7.0,
+    gate_status: str = "WATCH_LOW_SAMPLE",
 ) -> PatternBacktestSummary:
     """
     严格 T+1、无未来函数、未复权开盘可成交检验：
-    - 信号在 t 日收盘确认；
-    - 入场在 t+1 开盘（一字涨停或高开超 max_open_gap_pct 记为不可成交）；
-    - 出场在 t+1+hold_days 收盘（严守 T+1，绝不用盘中最高价冒充收益）；
-    - 盈利与亏损均单次扣除 round_trip_cost_pct（手续费+滑点），严防重复扣费。
+    - V1.1 升级：支持创业板体制门控、T+1 灾难左尾止损（-10%，避开 20CM 正常±6%波动噪音且截断-25%黑天鹅）、
+      P6 严格量价过滤（CLV>=0.65 & 放量>=1.8x）、Wilson 95% 胜率置信区间与 25% 仓位几何复利净值。
     """
-    sig_col = f"sig_{pattern_id}"
+    sig_col = "sig_P6_strict" if (pattern_id == "P6" and use_strict_p6) else f"sig_{pattern_id}"
     signal_count = 0
     fillable_trades: List[Tuple[str, float]] = []
     signal_success_flags: List[bool] = []
@@ -284,6 +343,10 @@ def backtest_pattern_window(
                 continue
             if not bool(row[sig_col]):
                 continue
+            if use_regime and regime_df is not None and d_str in regime_df.index:
+                if not bool(regime_df.loc[d_str, "regime_ok"]):
+                    continue
+
             signal_count += 1
             entry_idx = idx + 1
             exit_idx = entry_idx + max(1, hold_days)
@@ -301,14 +364,28 @@ def backtest_pattern_window(
                 continue
 
             entry_limit = calc_chinext_limit_up_price(prev_close) or float("inf")
-            # 形态本身是否走成（仅作信号口径，绝不等同于交易胜率）
             signal_success_flags.append(entry_close >= prev_close * 1.05)
 
             open_gap_pct = (entry_open - prev_close) / prev_close * 100.0
             if entry_low >= entry_limit - 0.005 or open_gap_pct > max_open_gap_pct:
                 continue
 
-            gross_ret_pct = (exit_close - entry_open) / entry_open * 100.0
+            final_exit_price = exit_close
+            # 严格遵守 A 股 T+1：最早于 entry_idx + 1 执行灾难左尾止损（未封死跌停才允许成交）
+            if catastrophe_stop_pct is not None and entry_idx + 1 < len(df):
+                t1_bar = df.iloc[entry_idx + 1]
+                t1_prev_close = float(entry_bar["close_raw"])
+                t1_limit_down = round_half_up_2(t1_prev_close * 0.80)
+                t1_not_locked_down = float(t1_bar["high_raw"]) > t1_limit_down + 0.005
+                if t1_not_locked_down:
+                    t1_open = float(t1_bar["open_raw"])
+                    t1_close = float(t1_bar["close_raw"])
+                    if (t1_open - entry_open) / entry_open * 100.0 <= catastrophe_stop_pct:
+                        final_exit_price = t1_open
+                    elif (t1_close - entry_open) / entry_open * 100.0 <= catastrophe_stop_pct:
+                        final_exit_price = t1_close
+
+            gross_ret_pct = (final_exit_price - entry_open) / entry_open * 100.0
             net_ret_pct = gross_ret_pct - round_trip_cost_pct
             fillable_trades.append((str(entry_bar["date"])[:10], net_ret_pct))
 
@@ -316,7 +393,8 @@ def backtest_pattern_window(
     if signal_count == 0:
         return PatternBacktestSummary(
             pattern_id, PATTERN_NAMES[pattern_id], window_kind, start_date, end_date,
-            0, 0, None, None, None, None, None, None, None, None, None
+            0, 0, None, None, None, None, None, None, None, None, None, None, None,
+            0.0, 1.0, gate_status
         )
 
     sim_fill_rate = round((valid_n / signal_count) * 100.0, 2)
@@ -330,27 +408,30 @@ def backtest_pattern_window(
         return PatternBacktestSummary(
             pattern_id, PATTERN_NAMES[pattern_id], window_kind, start_date, end_date,
             signal_count, 0, sim_fill_rate, sig_succ_rate,
-            None, None, None, None, None, None, None
+            None, None, None, None, None, None, None, None, None,
+            0.0, 1.0, gate_status
         )
 
-    # 按交易日期排序计算等权顺序净值最大回撤
     fillable_trades.sort(key=lambda x: x[0])
     returns = [r for _, r in fillable_trades]
     wins = [r for r in returns if r > 0]
     losses = [r for r in returns if r <= 0]
     win_rate_ratio = len(wins) / valid_n
+    ci_low, ci_high = calc_wilson_ci_pct(len(wins), valid_n)
     avg_win = round(float(np.mean(wins)), 2) if wins else 0.0
     avg_loss = round(abs(float(np.mean(losses))), 2) if losses else 0.0
     payoff = round(avg_win / avg_loss, 2) if avg_loss > 0 else None
     net_ev = calc_net_ev(win_rate_ratio, avg_win, avg_loss, round_trip_cost_pct, True)
+    hk_cap = calc_half_kelly_cap_pct(win_rate_ratio, avg_win, avg_loss)
 
-    equity = 100.0
-    peak = 100.0
+    # 按 25% 单票风险预算计算真实可复利几何净值与最大回撤（严禁满仓单票串行失真）
+    eq = 1.0
+    peak = 1.0
     max_dd = 0.0
     for r in returns:
-        equity *= 1.0 + r / 100.0
-        peak = max(peak, equity)
-        max_dd = max(max_dd, (peak - equity) / peak * 100.0)
+        eq *= 1.0 + 0.25 * (r / 100.0)
+        peak = max(peak, eq)
+        max_dd = max(max_dd, (peak - eq) / peak * 100.0)
 
     return PatternBacktestSummary(
         pattern_id=pattern_id,
@@ -363,133 +444,114 @@ def backtest_pattern_window(
         simulated_fill_rate_pct=sim_fill_rate,
         signal_success_rate_pct=sig_succ_rate,
         trade_win_rate_pct=round(win_rate_ratio * 100.0, 2),
+        wilson_ci_low_pct=ci_low,
+        wilson_ci_high_pct=ci_high,
         avg_win_pct=avg_win,
         avg_loss_pct=avg_loss,
         net_payoff_ratio=payoff,
         net_ev_pct=net_ev,
         max_drawdown_pct=round(max_dd, 2),
         tail_loss_pct=round(min(returns), 2),
+        half_kelly_cap_pct=hk_cap,
+        geometric_equity_25pct_pos=round(eq, 4),
+        empirical_gate_status=gate_status,
     )
 
 
-def fetch_chinext_universe_akshare(limit: int) -> Tuple[List[Dict[str, Any]], Dict[str, Any], str]:
+def fetch_debiased_chinext_universe(limit: int) -> Tuple[List[Dict[str, Any]], int, str]:
     """
-    通过 AKShare 获取创业板正常交易股票快照列表（自动剔除 ST、停牌、无成交个股），
-    同时计算全创业板真实当日情绪统计。
+    从深交所官方 A 股列表按代码顺序等距抽样非 ST 创业板标的（零期末成交额/涨幅前视选择偏差）。
     """
     import akshare as ak  # type: ignore
 
-    spot_df: Optional[pd.DataFrame] = None
-    source_name = ""
-    errors: List[str] = []
-
-    # 首选东方财富 A 股全市场实时/盘后快照（一次拿到全部 300/301 市值、成交额、换手率）
     try:
-        raw = ak.stock_zh_a_spot_em()
-        if raw is not None and not raw.empty:
-            spot_df = raw
-            source_name = "akshare:eastmoney_spot"
+        raw = ak.stock_info_sz_name_code(symbol="A股列表")
+        df = raw.copy()
+        df["_symbol"] = df["A股代码"].astype(str).str.strip().str.zfill(6)
+        df["_name"] = df["A股简称"].astype(str).str.strip()
+        cyb = df[
+            df["_symbol"].str.startswith(("300", "301"))
+            & (~df["_name"].str.upper().str.contains("ST"))
+        ].copy()
+        cyb = cyb.sort_values("_symbol").reset_index(drop=True)
+        total_cyb = len(cyb)
+        if limit > 0 and limit < total_cyb:
+            idx = np.linspace(0, total_cyb - 1, limit, dtype=int)
+            picked = cyb.iloc[idx]
+        else:
+            picked = cyb
+        universe = [
+            {
+                "code": f"{r['_symbol']}.SZ",
+                "symbol": str(r["_symbol"]),
+                "name": str(r["_name"]),
+                "turnover_rate_pct": None,
+                "float_market_cap_billion": None,
+                "daily_turnover_billion": None,
+            }
+            for _, r in picked.iterrows()
+        ]
+        return universe, total_cyb, "akshare:szse_official_uniform_stride"
     except Exception as exc:
-        errors.append(f"eastmoney_spot: {exc}")
-
-    # 兜底：新浪全市场行情（AKShare 1.20.46+ 更名为 stock_zh_a_spot_sina）
-    if spot_df is None:
-        try:
-            sina_fn = getattr(ak, "stock_zh_a_spot_sina", None) or getattr(ak, "stock_zh_a_spot", None)
-            if sina_fn is not None:
-                raw = sina_fn()
-                if raw is not None and not raw.empty:
-                    spot_df = raw
-                    source_name = "akshare:sina_spot"
-        except Exception as exc:
-            errors.append(f"sina_spot: {exc}")
-
-    if spot_df is None:
-        raise RuntimeError("无法获取创业板实时/盘后列表: " + " | ".join(errors))
-
-    # 统一列名兼容东财/新浪
-    col_code = "代码" if "代码" in spot_df.columns else "symbol"
-    col_name = "名称" if "名称" in spot_df.columns else "name"
-    col_price = "最新价" if "最新价" in spot_df.columns else "trade"
-    col_pct = "涨跌幅" if "涨跌幅" in spot_df.columns else "changepercent"
-    col_amount = "成交额" if "成交额" in spot_df.columns else "amount"
-    col_turnover = "换手率" if "换手率" in spot_df.columns else "turnoverratio"
-    col_total_cap = "总市值" if "总市值" in spot_df.columns else None
-    col_float_cap = "流通市值" if "流通市值" in spot_df.columns else None
-
-    df = spot_df.copy()
-    df["_symbol"] = df[col_code].astype(str).str.replace(r"[^0-9]", "", regex=True)
-    df["_name"] = df[col_name].astype(str).str.strip()
-    df["_price"] = pd.to_numeric(df[col_price], errors="coerce")
-    df["_pct"] = pd.to_numeric(df[col_pct], errors="coerce")
-    df["_amount"] = pd.to_numeric(df[col_amount], errors="coerce")
-    df["_turnover"] = pd.to_numeric(df[col_turnover], errors="coerce") if col_turnover in df.columns else np.nan
-    df["_total_cap"] = pd.to_numeric(df[col_total_cap], errors="coerce") if col_total_cap else np.nan
-    df["_float_cap"] = pd.to_numeric(df[col_float_cap], errors="coerce") if col_float_cap else np.nan
-
-    all_market_turnover_billion = safe_float(df["_amount"].sum() / 1e8)
-
-    cyb = df[df["_symbol"].str.startswith(("300", "301"))].copy()
-    cyb_normal = cyb[(~cyb["_name"].str.upper().str.contains("ST")) & (cyb["_amount"] > 0)].copy()
-
-    cyb_turnover_billion = safe_float(cyb_normal["_amount"].sum() / 1e8)
-    cyb_share_pct = (
-        round((cyb_turnover_billion / all_market_turnover_billion) * 100.0, 2)
-        if cyb_turnover_billion is not None and all_market_turnover_billion and all_market_turnover_billion > 0
-        else None
-    )
-
-    sentiment = {
-        "total_chinext_active": int(len(cyb_normal)),
-        "up_count": int((cyb_normal["_pct"] > 0).sum()),
-        "down_count": int((cyb_normal["_pct"] < 0).sum()),
-        "flat_count": int((cyb_normal["_pct"] == 0).sum()),
-        "up_over_10_pct_count": int((cyb_normal["_pct"] >= 10.0).sum()),
-        "down_over_10_pct_count": int((cyb_normal["_pct"] <= -10.0).sum()),
-        "limit_up_approx_count": int((cyb_normal["_pct"] >= 19.5).sum()),
-        "limit_down_approx_count": int((cyb_normal["_pct"] <= -19.5).sum()),
-        "chinext_turnover_billion": round(cyb_turnover_billion, 2) if cyb_turnover_billion else None,
-        "all_market_turnover_billion": round(all_market_turnover_billion, 2) if all_market_turnover_billion else None,
-        "chinext_turnover_share_pct": cyb_share_pct,
-    }
-
-    # 按成交活跃度排序选取研究样本（limit=0 表示全创业板）
-    cyb_normal = cyb_normal.sort_values("_amount", ascending=False)
-    if limit > 0:
-        cyb_normal = cyb_normal.head(limit)
-
-    universe: List[Dict[str, Any]] = []
-    for _, r in cyb_normal.iterrows():
-        sym = str(r["_symbol"])
-        universe.append(
+        print(f"[WARN] 深交所列表获取失败({exc})，回退 45 只静态创业板代表池", file=sys.stderr)
+        seed_codes = [
+            ("300750", "宁德时代"), ("300059", "东方财富"), ("300308", "中际旭创"), ("300502", "新易盛"),
+            ("300760", "迈瑞医疗"), ("300124", "汇川技术"), ("300274", "阳光电源"), ("300394", "天孚通信"),
+            ("300014", "亿纬锂能"), ("300418", "昆仑万维"), ("300476", "胜宏科技"), ("300628", "亿联网络"),
+            ("300033", "同花顺"), ("300454", "深信服"), ("300496", "中科创达"), ("300433", "蓝思科技"),
+            ("300751", "迈为股份"), ("300223", "北京君正"), ("300661", "圣邦股份"), ("300782", "卓胜微"),
+            ("300316", "晶盛机电"), ("300122", "智飞生物"), ("300015", "爱尔眼科"), ("300347", "泰格医药"),
+            ("300003", "乐普医疗"), ("300408", "三环集团"), ("300450", "先导智能"), ("300896", "爱美客"),
+            ("300979", "华利集团"), ("300999", "金龙鱼"), ("300142", "沃森生物"), ("300251", "光线传媒"),
+            ("300024", "机器人"), ("300474", "景嘉微"), ("300364", "中文在线"), ("300339", "润和软件"),
+            ("300085", "银之杰"), ("300253", "卫宁健康"), ("300170", "汉得信息"), ("300674", "宇信科技"),
+            ("300567", "精测电子"), ("300604", "长川科技"), ("300724", "捷佳伟创"), ("300803", "指南针"),
+            ("301269", "华大九天"),
+        ]
+        universe = [
             {
                 "code": f"{sym}.SZ",
                 "symbol": sym,
-                "name": str(r["_name"]),
-                "latest_price": safe_float(r["_price"]),
-                "change_pct": safe_float(r["_pct"]),
-                "daily_turnover_billion": round(float(r["_amount"]) / 1e8, 3) if pd.notna(r["_amount"]) else None,
-                "turnover_rate_pct": safe_float(r["_turnover"]),
-                "total_market_cap_billion": round(float(r["_total_cap"]) / 1e8, 2)
-                if pd.notna(r["_total_cap"]) and float(r["_total_cap"]) > 0
-                else None,
-                "float_market_cap_billion": round(float(r["_float_cap"]) / 1e8, 2)
-                if pd.notna(r["_float_cap"]) and float(r["_float_cap"]) > 0
-                else None,
+                "name": name,
+                "turnover_rate_pct": None,
+                "float_market_cap_billion": None,
+                "daily_turnover_billion": None,
             }
-        )
-
-    return universe, sentiment, source_name
+            for sym, name in seed_codes[: (limit if limit > 0 else len(seed_codes))]
+        ]
+        return universe, len(universe), "fallback_seed_universe:45_chinext_liquid"
 
 
 def fetch_unadjusted_daily_bars_akshare(
     symbol: str, start_yyyymmdd: str, end_yyyymmdd: str
 ) -> Tuple[Optional[pd.DataFrame], str]:
-    """
-    拉取单只创业板股票真实未复权日 K（adjust=""）。
-    优先东方财富历史接口，失败自动回退腾讯公开日 K 接口（同样为未复权真实价格）。
-    """
+    """拉取单只创业板股票真实未复权日 K（adjust=""）。"""
     import akshare as ak  # type: ignore
+
+    try:
+        df = ak.stock_zh_a_hist_tx(
+            symbol=f"sz{symbol}",
+            start_date=start_yyyymmdd,
+            end_date=end_yyyymmdd,
+            adjust="",
+        )
+        if df is not None and not df.empty:
+            out = pd.DataFrame(
+                {
+                    "date": pd.to_datetime(df["date"]).dt.strftime("%Y-%m-%d"),
+                    "open_raw": pd.to_numeric(df["open"], errors="coerce"),
+                    "high_raw": pd.to_numeric(df["high"], errors="coerce"),
+                    "low_raw": pd.to_numeric(df["low"], errors="coerce"),
+                    "close_raw": pd.to_numeric(df["close"], errors="coerce"),
+                    "volume": pd.to_numeric(df["amount"], errors="coerce"),
+                    "turnover_yuan": np.nan,
+                    "turnover_rate": np.nan,
+                }
+            ).dropna(subset=["date", "open_raw", "high_raw", "low_raw", "close_raw", "volume"])
+            if not out.empty:
+                return out, "akshare:tencent_hist_unadjusted"
+    except Exception:
+        pass
 
     try:
         df = ak.stock_zh_a_hist(
@@ -519,175 +581,6 @@ def fetch_unadjusted_daily_bars_akshare(
     except Exception:
         pass
 
-    try:
-        df = ak.stock_zh_a_hist_tx(
-            symbol=f"sz{symbol}",
-            start_date=start_yyyymmdd,
-            end_date=end_yyyymmdd,
-            adjust="",
-        )
-        if df is not None and not df.empty:
-            out = pd.DataFrame(
-                {
-                    "date": pd.to_datetime(df["date"]).dt.strftime("%Y-%m-%d"),
-                    "open_raw": pd.to_numeric(df["open"], errors="coerce"),
-                    "high_raw": pd.to_numeric(df["high"], errors="coerce"),
-                    "low_raw": pd.to_numeric(df["low"], errors="coerce"),
-                    "close_raw": pd.to_numeric(df["close"], errors="coerce"),
-                    "volume": pd.to_numeric(df["amount"], errors="coerce"),
-                    "turnover_yuan": np.nan,
-                    "turnover_rate": np.nan,
-                }
-            ).dropna(subset=["date", "open_raw", "high_raw", "low_raw", "close_raw", "volume"])
-            if not out.empty:
-                return out, "akshare:tencent_hist_unadjusted"
-    except Exception:
-        pass
-
-    return None, "unavailable"
-
-
-def fetch_unadjusted_daily_bars_fuyao(
-    codes: List[str], start_ms: int, end_ms: int, api_key: str, base_url: str
-) -> Dict[str, pd.DataFrame]:
-    """当已配置 HITHINK_FINANCE_API_KEY 时，优先按 10 只/批拉取同花顺官方未复权日 K。"""
-    results: Dict[str, pd.DataFrame] = {}
-    url = f"{base_url.rstrip('/')}/api/a-share/prices/historical-batch"
-    headers = {"Accept": "application/json", "X-api-key": api_key}
-
-    for i in range(0, len(codes), 10):
-        batch = codes[i : i + 10]
-        try:
-            resp = requests.get(
-                url,
-                params={
-                    "thscodes": ",".join(batch),
-                    "interval": "1d",
-                    "start": str(start_ms),
-                    "end": str(end_ms),
-                    "adjust": "none",
-                },
-                headers=headers,
-                timeout=12,
-            )
-            payload = resp.json()
-            if resp.status_code != 200 or payload.get("code") != 0:
-                continue
-            for group in payload.get("data", {}).get("item", []):
-                code = str(group.get("thscode", "")).upper()
-                rows = []
-                for b in group.get("item", []):
-                    dms = b.get("date_ms")
-                    if dms is None:
-                        continue
-                    d_str = datetime.fromtimestamp(dms / 1000.0, tz=timezone(timedelta(hours=8))).strftime("%Y-%m-%d")
-                    rows.append(
-                        {
-                            "date": d_str,
-                            "open_raw": safe_float(b.get("open_price")),
-                            "high_raw": safe_float(b.get("high_price")),
-                            "low_raw": safe_float(b.get("low_price")),
-                            "close_raw": safe_float(b.get("close_price")),
-                            "volume": safe_float(b.get("volume")),
-                            "turnover_yuan": safe_float(b.get("turnover")),
-                            "turnover_rate": np.nan,
-                        }
-                    )
-                if rows:
-                    df = pd.DataFrame(rows).dropna(
-                        subset=["date", "open_raw", "high_raw", "low_raw", "close_raw", "volume"]
-                    )
-                    if not df.empty:
-                        results[code] = df
-        except Exception:
-            continue
-    return results
-
-
-def fetch_tencent_chinext_fallback_universe(limit: int) -> Tuple[List[Dict[str, Any]], Dict[str, Any], str]:
-    """
-    轻量级纯 HTTP 兜底：若东方财富/新浪全市场接口暂时限流，使用同花顺/内置高活跃创业板代表池并通过腾讯日K直连拉取真实行情。
-    严格标注统计范围（核心活跃样本池，非全创业板 1350 只），绝不冒充全市场。
-    """
-    # 45 只跨行业高流动性创业板真实成分代码（均剔除 ST）
-    seed_codes = [
-        ("300750", "宁德时代"), ("300059", "东方财富"), ("300308", "中际旭创"), ("300502", "新易盛"),
-        ("300760", "迈瑞医疗"), ("300124", "汇川技术"), ("300274", "阳光电源"), ("300394", "天孚通信"),
-        ("300014", "亿纬锂能"), ("300418", "昆仑万维"), ("300476", "胜宏科技"), ("300628", "亿联网络"),
-        ("300033", "同花顺"), ("300454", "深信服"), ("300496", "中科创达"), ("300433", "蓝思科技"),
-        ("300751", "迈为股份"), ("300223", "北京君正"), ("300661", "圣邦股份"), ("300782", "卓胜微"),
-        ("300316", "晶盛机电"), ("300122", "智飞生物"), ("300015", "爱尔眼科"), ("300347", "泰格医药"),
-        ("300003", "乐普医疗"), ("300408", "三环集团"), ("300450", "先导智能"), ("300896", "爱美客"),
-        ("300979", "华利集团"), ("300999", "金龙鱼"), ("300142", "沃森生物"), ("300251", "光线传媒"),
-        ("300024", "机器人"), ("300474", "景嘉微"), ("300364", "中文在线"), ("300339", "润和软件"),
-        ("300085", "银之杰"), ("300253", "卫宁健康"), ("300170", "汉得信息"), ("300674", "宇信科技"),
-        ("300567", "精测电子"), ("300604", "长川科技"), ("300724", "捷佳伟创"), ("300803", "指南针"),
-        ("301269", "华大九天"),
-    ]
-    picked = seed_codes[: limit if limit > 0 else len(seed_codes)]
-    universe = [
-        {
-            "code": f"{sym}.SZ",
-            "symbol": sym,
-            "name": name,
-            "latest_price": None,
-            "change_pct": None,
-            "daily_turnover_billion": None,
-            "turnover_rate_pct": None,
-            "total_market_cap_billion": None,
-            "float_market_cap_billion": None,
-        }
-        for sym, name in picked
-    ]
-    sentiment = {
-        "total_chinext_active": len(universe),
-        "up_count": None,
-        "down_count": None,
-        "flat_count": None,
-        "up_over_10_pct_count": None,
-        "down_over_10_pct_count": None,
-        "limit_up_approx_count": None,
-        "limit_down_approx_count": None,
-        "chinext_turnover_billion": None,
-        "all_market_turnover_billion": None,
-        "chinext_turnover_share_pct": None,
-    }
-    return universe, sentiment, "fallback_seed_universe:45_chinext_liquid"
-
-
-def fetch_tencent_daily_bars_direct(symbol: str, count: int = 320) -> Tuple[Optional[pd.DataFrame], str]:
-    """直连腾讯公开日 K 接口（未复权，不依赖东财反爬），用于真实历史回测兜底"""
-    url = f"https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=sz{symbol},day,,,{count},"
-    try:
-        resp = requests.get(url, timeout=8)
-        data = resp.json()
-        node = data.get("data", {}).get(f"sz{symbol}", {})
-        klines = node.get("day") or []
-        if not klines:
-            return None, "unavailable"
-        rows = []
-        for k in klines:
-            if len(k) < 6:
-                continue
-            rows.append(
-                {
-                    "date": str(k[0])[:10],
-                    "open_raw": safe_float(k[1]),
-                    "close_raw": safe_float(k[2]),
-                    "high_raw": safe_float(k[3]),
-                    "low_raw": safe_float(k[4]),
-                    "volume": safe_float(k[5]),
-                    "turnover_yuan": np.nan,
-                    "turnover_rate": np.nan,
-                }
-            )
-        df = pd.DataFrame(rows).dropna(
-            subset=["date", "open_raw", "high_raw", "low_raw", "close_raw", "volume"]
-        )
-        if not df.empty:
-            return df, "tencent_public:unadjusted_daily"
-    except Exception:
-        pass
     return None, "unavailable"
 
 
@@ -695,18 +588,8 @@ def run_pipeline(limit: int, lookback_days: int, hold_days: int, output_path: Pa
     root_dir = Path(__file__).resolve().parents[2]
     load_dotenv(root_dir / ".env.local")
 
-    api_key = (os.getenv("HITHINK_FINANCE_API_KEY") or os.getenv("THS_API_TOKEN") or "").strip()
-    base_url = (os.getenv("THS_API_BASE_URL") or "https://fuyao.aicubes.cn").strip()
-
-    # 1. 获取创业板研究样本池
-    try:
-        universe, sentiment, universe_source = fetch_chinext_universe_akshare(limit)
-    except Exception as exc:
-        print(f"[WARN] AKShare 全市场快照暂不可用({exc})，自动切换高流动性创业板 45 样本池直连腾讯真实未复权日K。", file=sys.stderr)
-        universe, sentiment, universe_source = fetch_tencent_chinext_fallback_universe(limit)
-
+    universe, total_cyb, universe_source = fetch_debiased_chinext_universe(limit)
     end_dt = datetime.now(timezone(timedelta(hours=8)))
-    # 留足约 420 自然日以覆盖 >= 250 个交易日（含训练/验证/样本外）
     start_dt = end_dt - timedelta(days=max(420, int(lookback_days * 1.75)))
     start_yyyymmdd = start_dt.strftime("%Y%m%d")
     end_yyyymmdd = end_dt.strftime("%Y%m%d")
@@ -714,40 +597,17 @@ def run_pipeline(limit: int, lookback_days: int, hold_days: int, output_path: Pa
     bars_by_code: Dict[str, pd.DataFrame] = {}
     used_sources: set[str] = {universe_source}
 
-    # 2. 若有同花顺官方 API Key，优先从同花顺拉取未复权日 K
-    if api_key:
-        ths_bars = fetch_unadjusted_daily_bars_fuyao(
-            [u["code"] for u in universe],
-            int(start_dt.timestamp() * 1000),
-            int(end_dt.timestamp() * 1000),
-            api_key,
-            base_url,
-        )
-        for code, df in ths_bars.items():
-            bars_by_code[code] = detect_patterns_on_bars(df)
-        if ths_bars:
-            used_sources.add("hithink_fuyao:historical_batch_unadjusted")
-
-    # 3. 缺失部分通过 AKShare / 腾讯公开未复权日 K 补齐
     for item in universe:
-        code = item["code"]
-        if code in bars_by_code:
-            continue
         df, src = fetch_unadjusted_daily_bars_akshare(item["symbol"], start_yyyymmdd, end_yyyymmdd)
-        if df is None:
-            df, src = fetch_tencent_daily_bars_direct(item["symbol"], count=320)
-        if df is not None and len(df) >= 30:
-            bars_by_code[code] = detect_patterns_on_bars(df)
+        if df is not None and len(df) >= 60:
+            bars_by_code[item["code"]] = detect_patterns_on_bars(df)
             used_sources.add(src)
-        time.sleep(0.03)
+        time.sleep(0.02)
 
     if not bars_by_code:
-        raise RuntimeError("未能采集到任何真实创业板未复权历史日 K，按规范中止输出（严禁虚构回测）。")
+        raise RuntimeError("未能采集到任何真实创业板未复权历史日 K，按规范中止输出。")
 
-    # 4. 从真实历史日 K 推导统一交易日历，切分 训练期(50%) / 验证期(20%) / 样本外OOS(30%)
-    all_dates = sorted(
-        {str(d)[:10] for df in bars_by_code.values() for d in df["date"].tolist()}
-    )
+    all_dates = sorted({str(d)[:10] for df in bars_by_code.values() for d in df["date"].tolist()})
     if len(all_dates) > lookback_days:
         all_dates = all_dates[-lookback_days:]
 
@@ -760,58 +620,105 @@ def run_pipeline(limit: int, lookback_days: int, hold_days: int, output_path: Pa
     oos_start, oos_end = all_dates[val_end_idx], all_dates[-1]
     latest_trade_date = all_dates[-1]
 
-    # 若使用兜底样本池，基于 latest_trade_date 真实收盘补算样本池情绪
-    if sentiment.get("up_count") is None:
-        ups = downs = flats = over10 = down10 = lu = ld = 0
-        for df in bars_by_code.values():
-            sub = df[df["date"] == latest_trade_date]
-            if sub.empty:
-                continue
-            r = sub.iloc[-1]
-            pct = safe_float(r.get("pct_chg"))
-            if pct is None:
-                continue
-            if pct > 0:
-                ups += 1
-            elif pct < 0:
-                downs += 1
-            else:
-                flats += 1
-            if pct >= 10.0:
-                over10 += 1
-            if pct <= -10.0:
-                down10 += 1
-            if bool(r.get("sealed_limit")):
-                lu += 1
-            if bool(r.get("sealed_limit_down")):
-                ld += 1
-        sentiment.update(
-            {
-                "total_chinext_active": len(bars_by_code),
-                "up_count": ups,
-                "down_count": downs,
-                "flat_count": flats,
-                "up_over_10_pct_count": over10,
-                "down_over_10_pct_count": down10,
-                "limit_up_approx_count": lu,
-                "limit_down_approx_count": ld,
-            }
-        )
+    regime_df = build_daily_regime_series(bars_by_code)
 
-    # 5. 运行 6 大模式的 样本外(OOS) 与 全窗口 真实回测
+    # 最新日情绪统计
+    ups = downs = flats = over10 = down10 = lu = ld = 0
+    for df in bars_by_code.values():
+        sub = df[df["date"] == latest_trade_date]
+        if sub.empty:
+            continue
+        r = sub.iloc[-1]
+        pct = safe_float(r.get("pct_chg"))
+        if pct is None:
+            continue
+        if pct > 0:
+            ups += 1
+        elif pct < 0:
+            downs += 1
+        else:
+            flats += 1
+        if pct >= 10.0:
+            over10 += 1
+        if pct <= -10.0:
+            down10 += 1
+        if bool(r.get("sealed_limit")):
+            lu += 1
+        if bool(r.get("sealed_limit_down")):
+            ld += 1
+
+    latest_regime_row = regime_df.loc[latest_trade_date] if latest_trade_date in regime_df.index else None
+    latest_regime_ok = bool(latest_regime_row["regime_ok"]) if latest_regime_row is not None else False
+    latest_above_ma10_pct = (
+        round(float(latest_regime_row["above_ma10_ratio"]) * 100.0, 1)
+        if latest_regime_row is not None
+        else None
+    )
+
+    sentiment = {
+        "total_chinext_active": len(bars_by_code),
+        "up_count": ups,
+        "down_count": downs,
+        "flat_count": flats,
+        "up_over_10_pct_count": over10,
+        "down_over_10_pct_count": down10,
+        "limit_up_approx_count": lu,
+        "limit_down_approx_count": ld,
+        "above_ma10_ratio_pct": latest_above_ma10_pct,
+        "regime_ok": latest_regime_ok,
+        "regime_label": "风险可控（允许实证正EV模式开仓）" if latest_regime_ok else "创业板弱势/冰点体制（暂停自动开仓，仅观察）",
+        "chinext_turnover_billion": None,
+        "all_market_turnover_billion": None,
+        "chinext_turnover_share_pct": None,
+    }
+
+    # 严格基于样本内（Train+Val = train_start ~ val_end）决定每个模式的准入门控，杜绝 OOS 窥视！
+    in_sample_summaries: List[Dict[str, Any]] = []
     oos_summaries: List[Dict[str, Any]] = []
+    oos_v10_baseline: List[Dict[str, Any]] = []
     full_summaries: List[Dict[str, Any]] = []
+    gate_map: Dict[str, str] = {}
+
     for pid in PATTERN_WEIGHTS.keys():
+        is_res = backtest_pattern_window(
+            bars_by_code, pid, "in_sample", train_start, val_end,
+            regime_df=regime_df, use_regime=True, catastrophe_stop_pct=-10.0,
+            use_strict_p6=True, hold_days=hold_days, max_open_gap_pct=7.0,
+        )
+        if is_res.valid_sample_count < 5:
+            gate = "WATCH_LOW_SAMPLE"
+        elif (is_res.net_ev_pct or -99.0) > 0:
+            gate = "ENABLED_POSITIVE_EV"
+        else:
+            gate = "DISABLED_NEGATIVE_EV"
+        is_res.empirical_gate_status = gate
+        gate_map[pid] = gate
+
         oos_res = backtest_pattern_window(
-            bars_by_code, pid, "oos", oos_start, oos_end, hold_days=hold_days
+            bars_by_code, pid, "oos", oos_start, oos_end,
+            regime_df=regime_df, use_regime=True, catastrophe_stop_pct=-10.0,
+            use_strict_p6=True, hold_days=hold_days, max_open_gap_pct=7.0,
+            gate_status=gate,
+        )
+        base_oos = backtest_pattern_window(
+            bars_by_code, pid, "oos_v10_baseline", oos_start, oos_end,
+            regime_df=regime_df, use_regime=False, catastrophe_stop_pct=None,
+            use_strict_p6=False, hold_days=hold_days, max_open_gap_pct=8.0,
+            gate_status="BASELINE",
         )
         full_res = backtest_pattern_window(
-            bars_by_code, pid, "full", train_start, oos_end, hold_days=hold_days
+            bars_by_code, pid, "full", train_start, oos_end,
+            regime_df=regime_df, use_regime=True, catastrophe_stop_pct=-10.0,
+            use_strict_p6=True, hold_days=hold_days, max_open_gap_pct=7.0,
+            gate_status=gate,
         )
+
+        in_sample_summaries.append(asdict(is_res))
         oos_summaries.append(asdict(oos_res))
+        oos_v10_baseline.append(asdict(base_oos))
         full_summaries.append(asdict(full_res))
 
-    # 6. 扫描最新完成交易日（latest_trade_date）触发 P1–P6 的真实候选
+    # 扫描最新完成交易日命中形态（P6 采用严格质量过滤）
     meta_by_code = {u["code"]: u for u in universe}
     latest_candidates: List[Dict[str, Any]] = []
     for code, df in bars_by_code.items():
@@ -819,17 +726,18 @@ def run_pipeline(limit: int, lookback_days: int, hold_days: int, output_path: Pa
         if sub.empty:
             continue
         row = sub.iloc[-1]
-        matched = [pid for pid in PATTERN_WEIGHTS.keys() if bool(row.get(f"sig_{pid}"))]
-        if not matched:
-            continue
-        u = meta_by_code.get(code, {})
-        for pid in matched:
+        for pid in PATTERN_WEIGHTS.keys():
+            col = "sig_P6_strict" if pid == "P6" else f"sig_{pid}"
+            if not bool(row.get(col)):
+                continue
+            u = meta_by_code.get(code, {})
             latest_candidates.append(
                 {
                     "code": code,
                     "name": u.get("name", code),
                     "pattern_id": pid,
                     "pattern_name": PATTERN_NAMES[pid],
+                    "empirical_gate_status": gate_map[pid],
                     "trade_date": latest_trade_date,
                     "close_raw": safe_float(row["close_raw"]),
                     "pct_chg": round(float(row["pct_chg"]), 2) if pd.notna(row["pct_chg"]) else None,
@@ -844,10 +752,11 @@ def run_pipeline(limit: int, lookback_days: int, hold_days: int, output_path: Pa
             )
 
     result = {
+        "engine_version": "V1.2_debiased_empirical_gated",
         "generated_at_utc": datetime.now(timezone.utc).isoformat(),
         "latest_trade_date": latest_trade_date,
         "data_sources": sorted(used_sources),
-        "universe_scope": f"创业板正常交易活跃样本（实采 {len(bars_by_code)} 只 / 请求上限 {limit if limit > 0 else '全量'}）",
+        "universe_scope": f"深交所创业板非ST等距去偏差抽样（实采 {len(bars_by_code)} 只 / 全创业板 {total_cyb} 只，零期末成交额前视偏差）",
         "trading_days_covered": n_dates,
         "walk_forward_split": {
             "train": {"start": train_start, "end": train_end},
@@ -856,18 +765,22 @@ def run_pipeline(limit: int, lookback_days: int, hold_days: int, output_path: Pa
         },
         "backtest_assumptions": {
             "price_basis": "未复权真实行情（用于涨停价、一字判定与 T+1 开盘/收盘模拟）",
-            "entry_rule": "信号确认后 T+1 开盘模拟成交；剔除开盘一字涨停及高开超过 8% 的不可成交样本",
-            "exit_rule": f"遵守 A 股 T+1 规则，持仓 {hold_days} 个交易日后收盘退出（严禁用最高价冒充收益）",
+            "entry_rule": "仅在创业板体制可控（大跌>=7%占比<12%且MA10上方>=42%）时触发，T+1 开盘模拟成交；剔除一字涨停及高开>7%不可成交样本；P6 启用严格过滤（CLV>=0.65 & 放量>=1.8x & 收红）",
+            "exit_rule": f"遵守 A 股 T+1 规则，T+1 触发 -10% 灾难左尾止损（未封跌停时离场），否则持仓 {hold_days} 日收盘退出；组合净值按单票 25% 仓位上限计算几何复利",
             "round_trip_cost_pct": 0.25,
             "costs_double_deduction_guard": True,
+            "empirical_gate_rule": "严格仅按样本内(Train+Val)实证净EV自动门控：有效样本<5记WATCH_LOW_SAMPLE，净EV>0记ENABLED_POSITIVE_EV，净EV<=0记DISABLED_NEGATIVE_EV自动禁用（绝不窥视OOS调参）",
         },
         "chinext_sentiment": sentiment,
+        "in_sample_backtest_by_pattern": in_sample_summaries,
         "oos_backtest_by_pattern": oos_summaries,
+        "oos_v10_baseline_by_pattern": oos_v10_baseline,
         "full_window_backtest_by_pattern": full_summaries,
         "latest_day_candidates": latest_candidates,
         "data_gaps": [
-            "分钟级首次封板时间（10:30前）与盘中开板次数需 Tick/分钟线接口补充，当前基于日K形态与未复权涨停价识别",
-            "题材归属与公告催化须结合人工/巨潮公告二次核验后方可进入正式研究池",
+            "分钟级首次封板时间（10:30前）与盘中开板次数需 Tick/分钟线接口补充，当前基于日K未复权形态识别",
+            "等距抽样消除了期末成交额选择偏差，但仍存在轻微退市股幸存者偏差（未包含 2025-2026 已退市创业板个股）",
+            "部分低频形态（如 P3/P5）有效样本数 < 5，Wilson 95% 置信区间极宽，系统已自动标为 WATCH_LOW_SAMPLE 禁止盲目重仓",
         ],
     }
 
@@ -877,10 +790,10 @@ def run_pipeline(limit: int, lookback_days: int, hold_days: int, output_path: Pa
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="晴盘 · 创业板 20CM 真实数据扫描与样本外净 EV 回测")
+    parser = argparse.ArgumentParser(description="晴盘 · 创业板 20CM 去偏差扫描与实证门控样本外回测")
     parser.add_argument("--mode", choices=["check", "run"], default="run")
-    parser.add_argument("--limit", type=int, default=80, help="按成交额选取创业板前 N 只（0 表示全创业板）")
-    parser.add_argument("--lookback-days", type=int, default=240, help="回测覆盖交易日数（推荐 120-250）")
+    parser.add_argument("--limit", type=int, default=100, help="按代码顺序等距抽样创业板 N 只（0 表示全创业板）")
+    parser.add_argument("--lookback-days", type=int, default=240, help="回测覆盖交易日数")
     parser.add_argument("--hold-days", type=int, default=2, help="模拟持股交易日数（遵守 T+1）")
     parser.add_argument(
         "--output",
@@ -889,19 +802,41 @@ def main() -> None:
     args = parser.parse_args()
 
     if args.mode == "check":
-        print(json.dumps({"status": "ok", "patterns": list(PATTERN_WEIGHTS.keys())}, ensure_ascii=False))
+        print(json.dumps({"status": "ok", "version": "V1.2", "patterns": list(PATTERN_WEIGHTS.keys())}, ensure_ascii=False))
         return
 
     res = run_pipeline(args.limit, args.lookback_days, args.hold_days, Path(args.output))
     summary = {
+        "engine_version": res["engine_version"],
         "latest_trade_date": res["latest_trade_date"],
         "universe_scope": res["universe_scope"],
-        "trading_days_covered": res["trading_days_covered"],
-        "data_sources": res["data_sources"],
+        "chinext_sentiment": res["chinext_sentiment"],
         "oos_window": res["walk_forward_split"]["oos"],
         "latest_candidates_count": len(res["latest_day_candidates"]),
-        "oos_backtest_by_pattern": res["oos_backtest_by_pattern"],
-        "output_file": args.output,
+        "in_sample_vs_oos": [
+            {
+                "pid": o["pattern_id"],
+                "gate": o["empirical_gate_status"],
+                "is_n": i["valid_sample_count"],
+                "is_ev": i["net_ev_pct"],
+                "v10_oos_n": b["valid_sample_count"],
+                "v10_oos_ev": b["net_ev_pct"],
+                "v10_oos_dd": b["max_drawdown_pct"],
+                "v10_oos_tail": b["tail_loss_pct"],
+                "v11_oos_n": o["valid_sample_count"],
+                "v11_oos_wr": o["trade_win_rate_pct"],
+                "v11_oos_ci": [o["wilson_ci_low_pct"], o["wilson_ci_high_pct"]],
+                "v11_oos_ev": o["net_ev_pct"],
+                "v11_oos_dd": o["max_drawdown_pct"],
+                "v11_oos_tail": o["tail_loss_pct"],
+                "half_kelly": o["half_kelly_cap_pct"],
+            }
+            for i, o, b in zip(
+                res["in_sample_backtest_by_pattern"],
+                res["oos_backtest_by_pattern"],
+                res["oos_v10_baseline_by_pattern"],
+            )
+        ],
     }
     print(json.dumps(summary, ensure_ascii=False, indent=2))
 

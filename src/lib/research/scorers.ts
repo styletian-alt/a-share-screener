@@ -19,6 +19,7 @@ import type {
   CircuitBreakerRuleHit,
   EvidenceStage,
   MappingTier,
+  MarketImpliedAwarenessResult,
   PredictionSnapshot,
   ProfitElasticityInput,
   ProfitElasticityResult,
@@ -33,8 +34,11 @@ import type {
   ShortTermScoreInput,
   ShortTermV11EvaluationResult,
   ShortTermWeightRegime,
+  ValueCashQualityInput,
   ValueEliminationFlags,
+  ValueInflectionTag,
   ValueScoreInput,
+  ValueTrapGateResult,
   VerificationEntry,
 } from "./types";
 
@@ -353,16 +357,172 @@ export function calculateThreeScenarioValuation(
     return round2((input.currentMarketCapBillion * dilutionFactor * mult) / input.baseMultiple);
   };
 
+  const bearReturnPct = calcRet(bearTargetCapBillion);
+  const baseReturnPct = calcRet(baseTargetCapBillion);
+  const bullReturnPct = calcRet(bullTargetCapBillion);
+
+  // V1.1：Bear/Base/Bull 概率加权期望收益、不对称凸性比与半凯利单票仓位上限
+  const wBear = input.weights?.bearPct ?? 30;
+  const wBase = input.weights?.basePct ?? 50;
+  const wBull = input.weights?.bullPct ?? 20;
+  const wSum = wBear + wBase + wBull;
+
+  let probabilityWeightedEvPct: number | null = null;
+  let convexityRatio: number | null = null;
+  let halfKellyCapPct: number | null = null;
+
+  if (
+    wSum > 0 &&
+    bearReturnPct !== null &&
+    baseReturnPct !== null &&
+    bullReturnPct !== null
+  ) {
+    const pBear = wBear / wSum;
+    const pBase = wBase / wSum;
+    const pBull = wBull / wSum;
+    probabilityWeightedEvPct = round2(
+      pBear * bearReturnPct + pBase * baseReturnPct + pBull * bullReturnPct
+    );
+
+    const weightedUpside =
+      pBase * Math.max(0, baseReturnPct) + pBull * Math.max(0, bullReturnPct);
+    const downsideRisk = Math.abs(Math.min(0, bearReturnPct));
+    if (downsideRisk > 0) {
+      convexityRatio = round2(weightedUpside / downsideRisk);
+    }
+
+    // 二阶近似半凯利：f* = 0.5 * EV / Var（或按最大单笔亏损约束），封顶 25%
+    if (probabilityWeightedEvPct <= 0) {
+      halfKellyCapPct = 0;
+    } else {
+      const mean = probabilityWeightedEvPct / 100;
+      const variance =
+        pBear * Math.pow(bearReturnPct / 100 - mean, 2) +
+        pBase * Math.pow(baseReturnPct / 100 - mean, 2) +
+        pBull * Math.pow(bullReturnPct / 100 - mean, 2);
+      if (variance > 0) {
+        const rawHalfKelly = 0.5 * (mean / variance) * 100;
+        halfKellyCapPct = round2(Math.min(25, Math.max(0, rawHalfKelly)));
+      }
+    }
+  }
+
   return {
     bearTargetCapBillion,
     baseTargetCapBillion,
     bullTargetCapBillion,
-    bearReturnPct: calcRet(bearTargetCapBillion),
-    baseReturnPct: calcRet(baseTargetCapBillion),
-    bullReturnPct: calcRet(bullTargetCapBillion),
+    bearReturnPct,
+    baseReturnPct,
+    bullReturnPct,
+    probabilityWeightedEvPct,
+    convexityRatio,
+    halfKellyCapPct,
     requiredProfitFor3x: reverseProfit(3),
     requiredProfitFor5x: reverseProfit(5),
     requiredProfitFor10x: reverseProfit(10),
+  };
+}
+
+/**
+ * 体系二 V1.1：硬价值陷阱否决门 + PE/PCF 净现比含金量 + 左右侧拐点识别 + 独立仓位系数
+ * 恒等式：PE / PCF = (市值/净利润) / (市值/经营现金流) = 经营现金流 / 净利润（净现比）
+ */
+export function evaluateValueTrapAndCashQuality(
+  input: ValueCashQualityInput
+): ValueTrapGateResult {
+  const vetoReasons: string[] = [];
+  const riskNotes: string[] = [];
+  let positionRiskFactor = 1.0;
+
+  let cashflowToProfitRatio: number | null = null;
+  if (
+    input.peTtm !== null &&
+    input.peTtm > 0 &&
+    input.pcfTtm !== null &&
+    input.pcfTtm > 0
+  ) {
+    cashflowToProfitRatio = round2(input.peTtm / input.pcfTtm);
+  }
+
+  // 1. 价值陷阱硬门：经营现金流明显为负或严重纸面盈利
+  if (input.pcfTtm !== null && input.pcfTtm < 0) {
+    vetoReasons.push(`市现率 PCF=${input.pcfTtm.toFixed(1)} 为负（经营现金流净流出，防价值陷阱）`);
+  } else if (cashflowToProfitRatio !== null && cashflowToProfitRatio < 0.35) {
+    vetoReasons.push(
+      `净现比 PE/PCF=${cashflowToProfitRatio.toFixed(2)} < 0.35（盈利现金流严重背离，警惕应收账款陷阱）`
+    );
+  }
+
+  // 2. 高位透支硬门
+  if (input.pos52wPct !== null && input.pos52wPct > 85) {
+    vetoReasons.push(`处于 52 周 ${input.pos52wPct.toFixed(0)}% 高位（乐观情景已透支）`);
+  }
+  if (input.peTtm !== null && input.peTtm > 130) {
+    vetoReasons.push(`动态 PE=${input.peTtm.toFixed(1)} 过高，缺乏估值安全边际`);
+  }
+
+  // 3. 左侧放量暴跌接飞刀硬门
+  if (
+    input.ret5dPct !== null &&
+    input.ret5dPct <= -8 &&
+    input.changePct !== null &&
+    input.changePct <= -3
+  ) {
+    vetoReasons.push(
+      `近5日大跌 ${input.ret5dPct.toFixed(1)}% 且当日再跌 ${input.changePct.toFixed(1)}%（左侧未止跌，禁接飞刀）`
+    );
+  }
+
+  // 左右侧拐点识别
+  let inflectionTag: ValueInflectionTag = "趋势运行";
+  if (
+    input.pos52wPct !== null &&
+    input.pos52wPct <= 58 &&
+    (input.ret5dPct ?? 0) > 0 &&
+    (input.changePct ?? 0) >= -0.5
+  ) {
+    inflectionTag = "右侧止跌拐点";
+  } else if (
+    input.pos52wPct !== null &&
+    input.pos52wPct <= 50 &&
+    Math.abs(input.ret5dPct ?? 0) <= 3
+  ) {
+    inflectionTag = "低位平稳筑底";
+  } else if ((input.ret5dPct ?? 0) <= -3) {
+    inflectionTag = "左侧寻底谨慎";
+  }
+
+  // 第三层：独立风险仓位系数（绝不混入 100 分总分）
+  if (vetoReasons.length > 0) {
+    positionRiskFactor = 0;
+  } else {
+    if (input.peTtm !== null && input.peTtm <= 0) {
+      positionRiskFactor = round2(positionRiskFactor * 0.6);
+      riskNotes.push(`当前亏损（PE=${input.peTtm.toFixed(1)}），缺乏盈利安全垫，严防纯题材炒作（仓位 ×0.6）`);
+    } else if (input.pcfTtm === null) {
+      positionRiskFactor = round2(positionRiskFactor * 0.8);
+      riskNotes.push("快照缺失市现率 PCF [G]，需点击「查同花顺ROE」并核对财报现金流（仓位 ×0.8）");
+    } else if (cashflowToProfitRatio !== null && cashflowToProfitRatio < 0.7) {
+      positionRiskFactor = round2(positionRiskFactor * 0.75);
+      riskNotes.push(`净现比 ${cashflowToProfitRatio.toFixed(2)} 偏弱（<0.7），核查应收与回款（仓位 ×0.75）`);
+    }
+    if (inflectionTag === "左侧寻底谨慎") {
+      positionRiskFactor = round2(positionRiskFactor * 0.7);
+      riskNotes.push("短期仍在左侧下行，需分批试错等待企稳（仓位 ×0.7）");
+    }
+    if (input.marketCapBillion !== null && input.marketCapBillion > 350) {
+      positionRiskFactor = round2(positionRiskFactor * 0.75);
+      riskNotes.push(`总市值 ${input.marketCapBillion.toFixed(0)}亿 超中小市值高弹性区间（大市值例外仓位 ×0.75）`);
+    }
+  }
+
+  return {
+    passed: vetoReasons.length === 0,
+    vetoReasons,
+    cashflowToProfitRatio,
+    inflectionTag,
+    positionRiskFactor,
+    riskNotes,
   };
 }
 
@@ -533,6 +693,133 @@ export function evaluateAiIndustryThreeRankings(params: {
     calibrationNotice:
       "三套评分严格独立排名、不混合为单一总分，且不等于真实上涨概率（[C] 可复算）。",
   };
+}
+
+const AWARENESS_RANK: Record<AwarenessStage, number> = {
+  M0: 0,
+  M1: 1,
+  M2: 2,
+  M3: 3,
+  M4: 4,
+  M5: 5,
+  M6: 6,
+};
+
+/**
+ * 体系三 V1.1：基于实时行情/估值/换手动态纠偏「市场隐含认知阶段（M1–M5）」
+ * 彻底破解“静态研究标签永不过期、高位一致拥挤仍按 M2 算预期差”的致命偏误。
+ */
+export function evaluateMarketImpliedAwareness(params: {
+  staticStage: AwarenessStage;
+  pos52wPct: number | null;
+  peTtm: number | null;
+  psTtm: number | null;
+  turnoverRatePct: number | null;
+  ret5dPct: number | null;
+}): MarketImpliedAwarenessResult {
+  const staticRank = AWARENESS_RANK[params.staticStage];
+  let impliedRank = staticRank;
+
+  const pos = params.pos52wPct;
+  const pe = params.peTtm;
+  const ps = params.psTtm;
+  const turn = params.turnoverRatePct ?? 0;
+  const ret5 = params.ret5dPct ?? 0;
+
+  // 1. 向上纠偏（市场价格与筹码热度已经领先于静态研究标签）
+  const extremeOverheat =
+    (pos !== null && pos >= 86 && (turn >= 8 || (pe !== null && pe >= 85) || ret5 >= 12)) ||
+    (pe !== null && pe >= 120 && turn >= 10);
+  const strongConsensus =
+    (pos !== null && pos >= 75 && ((pe !== null && pe >= 60) || (ps !== null && ps >= 12) || turn >= 6)) ||
+    (pos !== null && pos >= 82);
+
+  if (extremeOverheat) {
+    impliedRank = Math.max(impliedRank, 5); // M5 高度一致拥挤
+  } else if (strongConsensus) {
+    impliedRank = Math.max(impliedRank, 4); // M4 机构与资金广泛关注
+  }
+
+  // 2. 向下纠偏（黄金二次认知差：静态已进入 M3/M4，但股价回调至 52 周低中位且交投冷却）
+  if (
+    !extremeOverheat &&
+    !strongConsensus &&
+    pos !== null &&
+    pos <= 45 &&
+    turn <= 4 &&
+    (pe === null || pe <= 55) &&
+    staticRank >= 3
+  ) {
+    impliedRank = Math.max(2, staticRank - 1);
+  }
+
+  const stageByRank: AwarenessStage[] = ["M0", "M1", "M2", "M3", "M4", "M5", "M6"];
+  const impliedStage = stageByRank[Math.min(6, Math.max(0, impliedRank))] ?? params.staticStage;
+  const drifted = impliedStage !== params.staticStage;
+  const driftDirection =
+    impliedRank > staticRank
+      ? "overheated"
+      : impliedRank < staticRank
+      ? "underpriced_pullback"
+      : "aligned";
+
+  let crowdingRiskFactor = 1.0;
+  if (impliedStage === "M5") crowdingRiskFactor = 0.5;
+  else if (impliedStage === "M4" && pos !== null && pos >= 80) crowdingRiskFactor = 0.75;
+
+  const explanation =
+    driftDirection === "overheated"
+      ? `动态纠偏 ${params.staticStage}→${impliedStage}：52周分位 ${pos !== null ? `${pos.toFixed(0)}%` : "--"}、换手 ${turn.toFixed(1)}%${pe !== null ? `、PE ${pe.toFixed(0)}` : ""}，市场已高度交易预期，自动扣减认知差溢价`
+      : driftDirection === "underpriced_pullback"
+      ? `黄金二次认知差 ${params.staticStage}→${impliedStage}：基本面卡位未变但股价回落至 52 周 ${pos !== null ? `${pos.toFixed(0)}%` : "--"} 且交投降温，赔率重新打开`
+      : `实时价位与静态认知 ${params.staticStage} 基本一致（52周 ${pos !== null ? `${pos.toFixed(0)}%` : "--"}）`;
+
+  return {
+    staticStage: params.staticStage,
+    impliedStage,
+    drifted,
+    driftDirection,
+    crowdingRiskFactor,
+    explanation,
+  };
+}
+
+/** Wilson 95% 胜率置信区间（揭示小样本不确定性，严禁拿 2 笔 100% 胜率当真理） */
+export function calculateWilsonCiPct(wins: number, n: number, z = 1.96): [number | null, number | null] {
+  if (!Number.isFinite(n) || n <= 0 || wins < 0 || wins > n) return [null, null];
+  const p = wins / n;
+  const denom = 1 + (z * z) / n;
+  const center = (p + (z * z) / (2 * n)) / denom;
+  const half = (z * Math.sqrt((p * (1 - p) + (z * z) / (4 * n)) / n)) / denom;
+  return [
+    round2(Math.max(0, center - half) * 100),
+    round2(Math.min(1, center + half) * 100),
+  ];
+}
+
+/** 保守半凯利单票仓位上限（%），严格基于净期望收益与赔率并封顶 capPct（默认 25%） */
+export function calculateHalfKellyCapPct(params: {
+  winRate: number; // 0 ~ 1
+  avgWinPct: number;
+  avgLossPct: number;
+  capPct?: number;
+}): number {
+  const { winRate, avgWinPct, avgLossPct, capPct = 25 } = params;
+  if (
+    !Number.isFinite(winRate) ||
+    winRate <= 0 ||
+    winRate >= 1 ||
+    !Number.isFinite(avgWinPct) ||
+    avgWinPct <= 0 ||
+    !Number.isFinite(avgLossPct) ||
+    avgLossPct <= 0
+  ) {
+    return 0;
+  }
+  const b = avgWinPct / avgLossPct;
+  const fullKelly = (winRate * b - (1 - winRate)) / b;
+  if (fullKelly <= 0) return 0;
+  return round2(Math.min(capPct, fullKelly * 0.5 * 100));
 }
 
 // ============================================================================

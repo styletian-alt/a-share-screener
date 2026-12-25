@@ -43,33 +43,36 @@ export const SYSTEM_META: Record<
   },
   "value-reval": {
     id: "value-reval",
-    shortTitle: "未定价价值重估",
-    fullTitle: "A股未定价价值重估选股体系 V1.0",
+    shortTitle: "未定价价值重估 V1.1",
+    fullTitle: "A股未定价价值重估选股体系 V1.1（反价值陷阱与凸性赔率版）",
     horizon: "3–12 月 / 2–5 年",
     href: "/research/value",
     badgeTone: "bg-indigo-50 text-indigo-700 border-indigo-200",
-    summary: "聚焦预期差与资产/商业化跃迁（≤180亿/<100亿市值），核验 E0–E5 证据链、10 项利润弹性与三情景估值。",
-    primaryOutput: "资产注入TOP10 + 产业预期差TOP10 + 双逻辑共振 + 黑马TOP3",
+    summary:
+      "5 项硬价值陷阱否决 + PE/PCF 净现比含金量校验 + 右侧拐点识别 + Bear/Base/Bull 概率加权凸性赔率与半凯利仓位上限。",
+    primaryOutput: "反陷阱过滤 + 净现比含金量 + 凸性赔率TOP5 + 半凯利仓位上限",
   },
   "ai-industry": {
     id: "ai-industry",
-    shortTitle: "AI+新产业认知差",
-    fullTitle: "AI+新产业认知预期差选股体系 V1.0",
+    shortTitle: "AI+新产业认知差 V1.1",
+    fullTitle: "AI+新产业认知预期差选股体系 V1.1（隐含认知纠偏与真独立三榜版）",
     horizon: "3–36 个月",
     href: "/research/ai-industry",
     badgeTone: "bg-violet-50 text-violet-700 border-violet-200",
-    summary: "第一性原理（产业→瓶颈→股票），狙击 E1–E3 × M0–M2 认知差，A–F 六层映射与三套严格独立 100 分榜。",
-    primaryOutput: "瓶颈TOP3 + 确定性/高赔率/交易价值三套独立TOP5 + 共振TOP3",
+    summary:
+      "用实时价格/估值/换手动态纠偏市场隐含认知度（破除静态M标签滞后），锁定供给瓶颈定价权，彻底分离确定性/高赔率/交易三榜并设 M5 拥挤降权。",
+    primaryOutput: "动态隐含认知纠偏 + 确定性/高赔率/交易真独立三榜 + 三榜共振",
   },
   "chinext-20cm": {
     id: "chinext-20cm",
-    shortTitle: "创业板20CM正期望",
-    fullTitle: "创业板20CM短线正期望选股体系 V1.0",
+    shortTitle: "创业板20CM正期望 V1.1",
+    fullTitle: "创业板20CM短线正期望选股体系 V1.1（实证EV门控与左尾截断版）",
     horizon: "1–5 个交易日",
     href: "/research/chinext-20cm",
     badgeTone: "bg-amber-50 text-amber-800 border-amber-200",
-    summary: "创业板独立量化短线引擎：6 大 D0/D1/D2 形态、CLV 与保留率因子、6×7 差异权重（≥75分且覆盖≥70%）与净EV回测。",
-    primaryOutput: "创业板情绪 + 6模式TOP5 + 09:25-10:00盘中确认 + 净EV统计",
+    summary:
+      "基于 240 日真实未复权样本外回测自动禁用负期望形态（如 P4/未过滤 P6），叠加创业板情绪体制过滤、T+1 左尾止损截断、Wilson 置信区间与半凯利仓位。",
+    primaryOutput: "实证正EV门控 + 情绪体制过滤 + 左尾截断回测 + 半凯利仓位",
   },
 };
 
