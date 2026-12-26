@@ -28,7 +28,11 @@ import type {
   ShortTermMarketContext,
   ValueMarketContext,
 } from "@/lib/research/recommendation-engine";
-import { useResearchArchive } from "@/lib/research/archive-store";
+import {
+  buildFreezeDraftFromRecommendation,
+  getSnapshotArchiveDate,
+  useResearchArchive,
+} from "@/lib/research/archive-store";
 import {
   computeAiSummaryCount,
   formatBeijingTimestamp,
@@ -201,87 +205,37 @@ interface InlineRoeState {
 export function RecommendationCard({
   item,
   showSystemBadge = false,
+  scanDate,
+  scanSlot,
 }: {
   item: LiveRecommendationItem;
   showSystemBadge?: boolean;
+  scanDate?: string;
+  scanSlot?: string;
 }) {
   const { showToast } = useAppState();
   const { snapshots, freezeSnapshot } = useResearchArchive();
   const [roeState, setRoeState] = useState<InlineRoeState | null>(null);
 
+  const effectiveScanDate =
+    scanDate && /^\d{4}-\d{2}-\d{2}$/.test(scanDate)
+      ? scanDate
+      : getBeijingTodayDateStr();
+
   const alreadyFrozen = snapshots.some(
-    (s) => s.stockCode === item.code && s.systemId === item.systemId
+    (s) =>
+      s.stockCode.toUpperCase() === item.code.toUpperCase() &&
+      s.systemId === item.systemId &&
+      getSnapshotArchiveDate(s) === effectiveScanDate
   );
 
   const handleFreeze = () => {
-    const today = getBeijingTodayDateStr();
-    freezeSnapshot({
-      systemId: item.systemId,
-      pool: item.pool,
-      stockCode: item.code,
-      stockName: item.name,
-      modelOrPattern: item.matchedModel,
-      initialScore: item.score,
-      secondaryScores: item.independentScores
-        ? {
-            certainty: item.independentScores.certainty,
-            highOdds: item.independentScores.highOdds,
-            trading: item.independentScores.trading,
-          }
-        : undefined,
-      coreThesis: `${item.recommendReason} 炒作逻辑：${item.hypeLogic}`,
-      catalysts: [item.hypeLogic],
-      counterEvidence: [item.riskWarning],
-      invalidationConditions: [
-        `高开超过 ¥${item.maxAcceptablePrice.toFixed(2)} 取消追高`,
-        `有效跌破止损价 ¥${item.stopLossPrice.toFixed(2)}`,
-      ],
-      evidences: [
-        {
-          id: `EV-LIVE-${Date.now()}`,
-          tag: "K",
-          title: `${item.name} 实时收盘与估值核验`,
-          detail: item.recommendReason,
-          sourceName: "同花顺官方 API + 公开行情交叉核验",
-          observedDate: today,
-        },
-        {
-          id: `EV-RISK-${Date.now()}`,
-          tag: "G",
-          title: "事前风险提示",
-          detail: item.riskWarning,
-          sourceName: "风控与反向验证清单",
-          observedDate: today,
-          isCounterEvidence: true,
-        },
-      ],
-      tradePlan: {
-        latestClose: item.latestClose,
-        dataDate: today,
-        buyZoneLow: item.buyZoneLow,
-        buyZoneHigh: item.buyZoneHigh,
-        maxAcceptablePrice: item.maxAcceptablePrice,
-        intradayTrigger: item.triggerCondition,
-        takeProfit1: item.takeProfitPrice,
-        takeProfit2: null,
-        stopLossTrigger: item.stopLossPrice,
-        expectedHoldDays: item.holdHorizon,
-        planValidUntil: today,
-        cancelConditions: [
-          `高于 ¥${item.maxAcceptablePrice.toFixed(2)} 不追`,
-          `跌破 ¥${item.stopLossPrice.toFixed(2)} 止损`,
-        ],
-        maxRisk: item.riskWarning,
-      },
-      provenance: {
-        sourceLabel: "同花顺官方免费 API + 公开行情补齐",
-        dataDate: today,
-        scope: `${item.systemTitle} · ${item.matchedModel}`,
-        isLiveVerified: true,
-        dataGaps: [],
-      },
+    const draft = buildFreezeDraftFromRecommendation(item, {
+      scanDate: effectiveScanDate,
+      slot: scanSlot,
     });
-    showToast(`已将「${item.name}」冻结入不可篡改档案`);
+    freezeSnapshot(draft);
+    showToast(`已将「${item.name}」（${effectiveScanDate}）冻结入不可篡改档案`);
   };
 
   const handleLoadRoe = async () => {
@@ -1084,13 +1038,15 @@ function ChiNextV11ContextBanner({ ctx }: { ctx: ChiNextMarketContext }) {
 
 /** 单个体系子页直接嵌入的「按日查询与实时扫描推荐列表」 */
 export function SystemRecommendationsSection({ systemId }: { systemId: SystemId }) {
-  const [selectedDate, setSelectedDate] = useState<string>("");
+  const { selectedResearchDate, setSelectedResearchDate } = useAppState();
   const [selectedSlot, setSelectedSlot] = useState<ScanSlotId | "">("");
   const [aiRankTab, setAiRankTab] = useState<AiRankTabId | "summary">("summary");
   const { data, loading, error, availableDates, reload } = useLiveRecommendations({
-    date: selectedDate,
+    date: selectedResearchDate,
     slot: selectedSlot,
   });
+  const effectiveDate = selectedResearchDate || data?.selectedDate || "";
+  const effectiveSlot = selectedSlot || data?.selectedSlot || "";
   const group = data?.groups[systemId];
   const slotsForDate = data?.slotsForDate ?? [];
   const sourceBadge = data
@@ -1113,7 +1069,7 @@ export function SystemRecommendationsSection({ systemId }: { systemId: SystemId 
         <div>
           <div className="flex flex-wrap items-center gap-2">
             <h2 className="text-lg font-bold text-slate-900">
-              {selectedDate ? `${selectedDate} 推荐标的` : "今日实时推荐标的"}（
+              {effectiveDate ? `${effectiveDate} 推荐标的` : "今日实时推荐标的"}（
               {group ? group.items.length : "--"} 只）
             </h2>
             {data && sourceBadge ? (
@@ -1145,9 +1101,9 @@ export function SystemRecommendationsSection({ systemId }: { systemId: SystemId 
             <input
               type="date"
               aria-label="选择扫描日期"
-              value={selectedDate || data?.selectedDate || ""}
+              value={effectiveDate}
               onChange={(e) => {
-                setSelectedDate(e.target.value);
+                setSelectedResearchDate(e.target.value);
                 setSelectedSlot("");
               }}
               className="bg-transparent text-sm font-medium text-slate-800 focus:outline-none"
@@ -1157,9 +1113,9 @@ export function SystemRecommendationsSection({ systemId }: { systemId: SystemId 
           {availableDates.length > 0 ? (
             <select
               aria-label="快速切换已归档日期"
-              value={selectedDate || data?.selectedDate || ""}
+              value={effectiveDate}
               onChange={(e) => {
-                setSelectedDate(e.target.value);
+                setSelectedResearchDate(e.target.value);
                 setSelectedSlot("");
               }}
               className="rounded-xl border border-slate-200 bg-white px-2.5 py-2 text-xs font-medium text-slate-700"
@@ -1246,7 +1202,12 @@ export function SystemRecommendationsSection({ systemId }: { systemId: SystemId 
       ) : (
         <div className="space-y-4">
           {renderedItems.map((item) => (
-            <RecommendationCard key={item.id} item={item} />
+            <RecommendationCard
+              key={item.id}
+              item={item}
+              scanDate={effectiveDate}
+              scanSlot={effectiveSlot}
+            />
           ))}
         </div>
       )}

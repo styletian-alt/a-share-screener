@@ -23,6 +23,9 @@ interface AppStateContextValue {
   stocks: StockItem[];
   meta: DataSourceMeta;
   isRefreshing: boolean;
+  /** 「四大投研」与「三池档案」全局共享的联动日期（YYYY-MM-DD，空串表示自动/最新） */
+  selectedResearchDate: string;
+  setSelectedResearchDate: (date: string) => void;
   sessionOverride: SessionOverrideConfig | null;
   selectedStock: StockItem | null;
   isSettingsOpen: boolean;
@@ -49,6 +52,12 @@ export function AppStateProvider({
   const [stocks, setStocks] = useState<StockItem[]>(initialData.items);
   const [meta, setMeta] = useState<DataSourceMeta>(initialData.meta);
   const [isRefreshing, setIsRefreshing] = useState(false);
+  const [selectedResearchDate, setSelectedResearchDateState] = useState<string>("");
+
+  const setSelectedResearchDate = useCallback((date: string) => {
+    const clean = date.trim().slice(0, 10);
+    setSelectedResearchDateState(/^\d{4}-\d{2}-\d{2}$/.test(clean) ? clean : "");
+  }, []);
 
   // 临时联调配置仅存 sessionStorage（关闭标签页即清除）
   const [sessionOverride, setSessionOverride] = usePersistentState<SessionOverrideConfig | null>(
@@ -170,6 +179,8 @@ export function AppStateProvider({
       stocks,
       meta,
       isRefreshing,
+      selectedResearchDate,
+      setSelectedResearchDate,
       sessionOverride,
       selectedStock,
       isSettingsOpen,
@@ -187,6 +198,8 @@ export function AppStateProvider({
       stocks,
       meta,
       isRefreshing,
+      selectedResearchDate,
+      setSelectedResearchDate,
       sessionOverride,
       selectedStock,
       isSettingsOpen,

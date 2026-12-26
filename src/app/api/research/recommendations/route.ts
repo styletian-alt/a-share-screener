@@ -61,6 +61,7 @@ export async function GET(request: Request) {
     const requestedDate = searchParams.get("date")?.trim() || bj.dateStr;
     const requestedSlot = parseSlot(searchParams.get("slot"));
     const force = searchParams.get("force") === "true";
+    const archiveOnly = searchParams.get("archiveOnly") === "true";
 
     const isToday = requestedDate === bj.dateStr;
 
@@ -122,6 +123,18 @@ export async function GET(request: Request) {
             { headers: { "Cache-Control": "no-store" } }
           );
         }
+      }
+
+      // 仅查归档模式（供「三池档案」探测该日是否存在未冻结扫描快照，不触发实时重扫）
+      if (archiveOnly) {
+        return NextResponse.json(
+          {
+            found: false,
+            selectedDate: requestedDate,
+            availableDates,
+          },
+          { headers: { "Cache-Control": "no-store" } }
+        );
       }
 
       // 若请求的是过去某天且本地无该日扫描记录，诚实返回无该日归档（绝不拿今天的数据冒充历史）

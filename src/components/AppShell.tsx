@@ -50,7 +50,21 @@ const SUB_RESEARCH_DEDICATED_ROUTES = ["/research/discovery", "/research/new-hig
 
 export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
-  const { meta, isRefreshing, openSettings, refreshStocks, toastMessage } = useAppState();
+  const {
+    meta,
+    isRefreshing,
+    selectedResearchDate,
+    openSettings,
+    refreshStocks,
+    toastMessage,
+  } = useAppState();
+
+  const resolveNavHref = (href: string) => {
+    if ((href === "/research" || href === "/archive") && selectedResearchDate) {
+      return `${href}?date=${encodeURIComponent(selectedResearchDate)}`;
+    }
+    return href;
+  };
 
   const isLive = meta.source === "ths" || meta.source === "public_live";
   const isDedicatedResearchRoute = SUB_RESEARCH_DEDICATED_ROUTES.some(
@@ -107,7 +121,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         <div className="mx-auto flex h-14 max-w-7xl items-center justify-between gap-2 px-4 md:h-16 md:px-6">
           {/* 左侧品牌 + 实时源状态 */}
           <div className="flex min-w-0 items-center gap-2.5 shrink-0">
-            <Link href="/research" className="flex shrink-0 items-center gap-2">
+            <Link href={resolveNavHref("/research")} className="flex shrink-0 items-center gap-2">
               <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-[var(--brand)] text-white shadow-xs">
                 <BarChart3 className="h-4.5 w-4.5" strokeWidth={2.4} />
               </span>
@@ -150,7 +164,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               return (
                 <Link
                   key={item.href}
-                  href={item.href}
+                  href={resolveNavHref(item.href)}
                   aria-current={active ? "page" : undefined}
                   className={cn(
                     "inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-2 text-[14px] font-semibold transition lg:px-3.5 lg:text-[15px]",
@@ -222,7 +236,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             return (
               <Link
                 key={item.href}
-                href={item.href}
+                href={resolveNavHref(item.href)}
                 aria-current={active ? "page" : undefined}
                 className={cn(
                   "relative flex flex-col items-center justify-center gap-0.5 py-2 text-[11px] font-medium transition active:bg-slate-50",

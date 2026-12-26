@@ -4,6 +4,8 @@ import {
   getSupabaseServerStatus,
   testSupabasePersistenceTables,
 } from "@/lib/supabase/server";
+import type { ArchiveTrackRequestItem } from "@/lib/research/archive-tracker";
+import { trackArchivedSnapshotsLive } from "@/lib/research/archive-tracker-server";
 import { createSnapshotFingerprint } from "@/lib/research/scorers";
 
 export const runtime = "nodejs";
@@ -56,24 +58,58 @@ export async function GET(request: Request) {
 
 /**
  * POST /api/research/archive
- * 服务端校验预测快照必填要素（统一规范第 6、9 条）并生成防篡改指纹。
+ * 1. `action: "track"`：批量按真实日 K 线计算归档标的的「预期 vs 实盘」跟踪结果（T+1/最新收盘、区间高低、触发买入、扣费净收益）；
+ * 2. 默认：服务端校验预测快照必填要素（统一规范第 6、9 条）并生成防篡改指纹。
  */
 export async function POST(request: Request) {
-  const guard = guardSensitiveOperation(request, {
-    routeKey: "research:archive:post",
-    cooldownMs: 5_000,
-  });
-  if (!guard.ok) {
-    const headers: Record<string, string> = { "Cache-Control": "no-store" };
-    if (guard.retryAfterSec) headers["Retry-After"] = String(guard.retryAfterSec);
-    return NextResponse.json(
-      { ok: false, error: guard.error },
-      { status: guard.status, headers }
-    );
-  }
-
   try {
     const body = (await request.json()) as Record<string, unknown>;
+
+    if (body.action === "track") {
+      const rawItems = Array.isArray(body.items) ? body.items : [];
+      const items: ArchiveTrackRequestItem[] = rawItems
+        .filter((x): x is Record<string, unknown> => x !== null && typeof x === "object")
+        .slice(0, 60)
+        .map((x) => {
+          const toOptNum = (v: unknown) => {
+            const n = typeof v === "number" ? v : Number(v);
+            return v !== null && v !== undefined && v !== "" && Number.isFinite(n) ? n : null;
+          };
+          return {
+            snapshotId: String(x.snapshotId ?? ""),
+            stockCode: String(x.stockCode ?? "").trim().toUpperCase(),
+            stockName: typeof x.stockName === "string" ? x.stockName : undefined,
+            scanDate: String(x.scanDate ?? "").slice(0, 10),
+            latestCloseAtFreeze: toOptNum(x.latestCloseAtFreeze),
+            buyZoneLow: toOptNum(x.buyZoneLow),
+            buyZoneHigh: toOptNum(x.buyZoneHigh),
+            maxAcceptablePrice: toOptNum(x.maxAcceptablePrice),
+            takeProfit1: toOptNum(x.takeProfit1),
+            stopLossTrigger: toOptNum(x.stopLossTrigger),
+          };
+        })
+        .filter((x) => Boolean(x.snapshotId && x.stockCode && /^\d{4}-\d{2}-\d{2}$/.test(x.scanDate)));
+
+      const tracks = await trackArchivedSnapshotsLive(items);
+      return NextResponse.json(
+        { ok: true, trackedAt: new Date().toISOString(), tracks },
+        { headers: { "Cache-Control": "no-store" } }
+      );
+    }
+
+    const guard = guardSensitiveOperation(request, {
+      routeKey: "research:archive:post",
+      cooldownMs: 5_000,
+    });
+    if (!guard.ok) {
+      const headers: Record<string, string> = { "Cache-Control": "no-store" };
+      if (guard.retryAfterSec) headers["Retry-After"] = String(guard.retryAfterSec);
+      return NextResponse.json(
+        { ok: false, error: guard.error },
+        { status: guard.status, headers }
+      );
+    }
+
     const stockCode = String(body.stockCode ?? "").trim().toUpperCase();
     const stockName = String(body.stockName ?? "").trim();
     const coreThesis = String(body.coreThesis ?? "").trim();

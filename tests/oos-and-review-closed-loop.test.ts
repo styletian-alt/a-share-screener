@@ -56,6 +56,10 @@ import {
 } from "@/lib/research/new-high-engine";
 import type { ResearchStockProfile } from "@/lib/research/universe";
 import {
+  computeArchiveLiveTrackingFromBars,
+  type ArchiveTrackRequestItem,
+} from "@/lib/research/archive-tracker";
+import {
   computeAiSummaryCount,
   formatBeijingTimestamp,
   resolveDataSourceBadge,
@@ -1398,4 +1402,70 @@ test("Batch 4: UI status helpers forbid mock green badges, flag stale dates & co
     }),
     0
   );
+});
+
+test("Archive expected-vs-actual tracker enforces T+1 buy rules, T+2 take-profit/stop-loss & zero NaN", () => {
+  const baseReq: ArchiveTrackRequestItem = {
+    snapshotId: "SNAP-1",
+    stockCode: "000001.SZ",
+    stockName: "平安银行",
+    scanDate: "2026-12-21",
+    latestCloseAtFreeze: 10.0,
+    buyZoneLow: 9.8,
+    buyZoneHigh: 10.2,
+    maxAcceptablePrice: 10.4,
+    takeProfit1: 10.8,
+    stopLossTrigger: 9.4,
+  };
+
+  // 1) No T+1 bar yet -> waiting_t1 (holding, buyTriggered=null, netReturnPct=null)
+  const pending = computeArchiveLiveTrackingFromBars(baseReq, [
+    makeBar("2026-12-21", 9.9, 10.0, 10.1, 9.8),
+  ]);
+  assert.equal(pending.hasPostT0Bars, false);
+  assert.equal(pending.buyTriggered, null);
+  assert.equal(pending.netReturnPct, null);
+  assert.equal(pending.autoStatus, "holding");
+
+  // 2) T+1 gaps above maxAcceptablePrice (10.7 > 10.4) and never pulls back -> unfilled
+  const unfilled = computeArchiveLiveTrackingFromBars(baseReq, [
+    makeBar("2026-12-21", 9.9, 10.0, 10.1, 9.8),
+    makeBar("2026-12-22", 10.7, 10.9, 10.95, 10.5),
+    makeBar("2026-12-23", 10.8, 10.6, 11.0, 10.4),
+  ]);
+  assert.equal(unfilled.buyTriggered, false);
+  assert.equal(unfilled.autoStatus, "unfilled");
+  assert.equal(unfilled.netReturnPct, null);
+
+  // 3) T+1 fills at 10.0, T+2 hits takeProfit1 (10.8) -> take_profit & netReturn = +8% - 0.25% = +7.75%
+  const tp = computeArchiveLiveTrackingFromBars(baseReq, [
+    makeBar("2026-12-21", 9.9, 10.0, 10.1, 9.8),
+    makeBar("2026-12-22", 10.0, 10.3, 10.9, 9.95), // T+1 high touches 10.9, must NOT exit on T+1!
+    makeBar("2026-12-23", 10.4, 10.7, 10.85, 10.35), // T+2 triggers takeProfit1 @ 10.80
+  ]);
+  assert.equal(tp.buyTriggered, true);
+  assert.equal(tp.entryPrice, 10);
+  assert.equal(tp.autoStatus, "take_profit");
+  assert.equal(tp.exitTradeDate, "2026-12-23");
+  assert.equal(tp.netReturnPct, 7.75);
+  assertNoNaN(tp);
+
+  // 4) T+1 fills at 10.0, T+2 gaps down below stopLossTrigger (9.1 < 9.4) -> exits at real gap open 9.1 (-9.25%, not fake -6.25%)
+  const sl = computeArchiveLiveTrackingFromBars(baseReq, [
+    makeBar("2026-12-21", 9.9, 10.0, 10.1, 9.8),
+    makeBar("2026-12-22", 10.0, 9.7, 10.1, 9.6),
+    makeBar("2026-12-23", 9.1, 9.2, 9.3, 9.0),
+  ]);
+  assert.equal(sl.autoStatus, "stop_loss");
+  assert.equal(sl.exitPrice, 9.1);
+  assert.equal(sl.netReturnPct, -9.25);
+  assertNoNaN(sl);
+
+  // 5) Corrupted zero/NaN bars -> zero NaN leakage
+  const corrupted = computeArchiveLiveTrackingFromBars(
+    { ...baseReq, latestCloseAtFreeze: 0, maxAcceptablePrice: Number.NaN },
+    [makeBar("2026-12-22", 0, 0, 0, 0, 0, 0)]
+  );
+  assert.equal(corrupted.buyTriggered, false);
+  assertNoNaN(corrupted);
 });

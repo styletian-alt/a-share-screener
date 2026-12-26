@@ -2,6 +2,9 @@
 
 import { useCallback, useMemo } from "react";
 import { usePersistentState } from "@/lib/persistent-store";
+import { getBeijingDateStr } from "@/lib/time/beijing";
+import type { ArchiveReviewStatus } from "./archive-tracker";
+import type { LiveRecommendationItem } from "./recommendation-engine";
 import {
   aggregateSeparatedPerformance,
   createSnapshotFingerprint,
@@ -19,9 +22,19 @@ import type {
 
 const SNAPSHOTS_KEY = "qingpan:v1:research-snapshots";
 const VERIFICATIONS_KEY = "qingpan:v1:research-verifications";
+const REVIEW_STATES_KEY = "qingpan:v1:research-review-states";
 
 const EMPTY_SNAPSHOTS: PredictionSnapshot[] = [];
 const EMPTY_VERIFICATIONS: VerificationEntry[] = [];
+const EMPTY_REVIEW_STATES: Record<string, ArchiveReviewOverride> = {};
+
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+export interface ArchiveReviewOverride {
+  status?: ArchiveReviewStatus;
+  attributionNote?: string;
+  updatedAt: string;
+}
 
 const isSnapshotArray = (v: unknown): v is PredictionSnapshot[] =>
   Array.isArray(v) &&
@@ -44,6 +57,9 @@ const isVerificationArray = (v: unknown): v is VerificationEntry[] =>
       typeof (x as VerificationEntry).snapshotId === "string"
   );
 
+const isReviewOverrideMap = (v: unknown): v is Record<string, ArchiveReviewOverride> =>
+  v !== null && typeof v === "object" && !Array.isArray(v);
+
 export interface FreezeSnapshotDraft {
   systemId: SystemId;
   pool: ResearchPool;
@@ -62,7 +78,114 @@ export interface FreezeSnapshotDraft {
 }
 
 /**
- * 不可篡改预测档案与追加验证 Hook（遵循统一规范第 9 条：只允许冻结追加，禁止修改/删除原预测）
+ * 统一解析某条冻结快照归属的交易/扫描日期（YYYY-MM-DD，北京时间口径）
+ */
+export function getSnapshotArchiveDate(snap: PredictionSnapshot): string {
+  const planDate = snap.tradePlan?.dataDate?.slice(0, 10) ?? "";
+  if (ISO_DATE_RE.test(planDate)) return planDate;
+  const provDate = snap.provenance?.dataDate?.slice(0, 10) ?? "";
+  if (ISO_DATE_RE.test(provDate)) return provDate;
+  return getBeijingDateStr(new Date(snap.frozenAt));
+}
+
+/**
+ * 统一生成「四大投研推荐标的 → 不可篡改三池档案」冻结草稿（供单卡冻结、批量冻结、档案页一键同步复用）
+ */
+export function buildFreezeDraftFromRecommendation(
+  item: LiveRecommendationItem,
+  options?: {
+    scanDate?: string;
+    slot?: string;
+    sourceLabel?: string;
+  }
+): FreezeSnapshotDraft {
+  const scanDate =
+    options?.scanDate && ISO_DATE_RE.test(options.scanDate)
+      ? options.scanDate
+      : getBeijingDateStr();
+  const slotSuffix = options?.slot ? ` · ${options.slot}` : "";
+  const sourceLabel = options?.sourceLabel || "同花顺官方免费 API + 公开行情补齐";
+
+  return {
+    systemId: item.systemId,
+    pool: item.pool,
+    stockCode: item.code,
+    stockName: item.name,
+    modelOrPattern: item.matchedModel,
+    initialScore: item.score,
+    secondaryScores: item.independentScores
+      ? {
+          certainty: item.independentScores.certainty,
+          highOdds: item.independentScores.highOdds,
+          trading: item.independentScores.trading,
+        }
+      : undefined,
+    coreThesis: `${item.recommendReason} 炒作逻辑：${item.hypeLogic}`,
+    catalysts: [item.hypeLogic],
+    counterEvidence: [item.riskWarning],
+    invalidationConditions: [
+      `高开超过 ¥${item.maxAcceptablePrice.toFixed(2)} 取消追高`,
+      `有效跌破止损价 ¥${item.stopLossPrice.toFixed(2)}`,
+    ],
+    evidences: [
+      {
+        id: `EV-LIVE-${item.code}-${scanDate}`,
+        tag: "K",
+        title: `${item.name} 收盘与估值核验`,
+        detail: item.recommendReason,
+        sourceName: sourceLabel,
+        observedDate: scanDate,
+      },
+      {
+        id: `EV-RISK-${item.code}-${scanDate}`,
+        tag: "G",
+        title: "事前风险提示",
+        detail: item.riskWarning,
+        sourceName: "风控与反向验证清单",
+        observedDate: scanDate,
+        isCounterEvidence: true,
+      },
+    ],
+    tradePlan: {
+      latestClose: item.latestClose,
+      dataDate: scanDate,
+      buyZoneLow: item.buyZoneLow,
+      buyZoneHigh: item.buyZoneHigh,
+      maxAcceptablePrice: item.maxAcceptablePrice,
+      intradayTrigger: item.triggerCondition,
+      takeProfit1: item.takeProfitPrice,
+      takeProfit2: null,
+      stopLossTrigger: item.stopLossPrice,
+      expectedHoldDays: item.holdHorizon,
+      planValidUntil: scanDate,
+      cancelConditions: [
+        `高于 ¥${item.maxAcceptablePrice.toFixed(2)} 不追`,
+        `跌破 ¥${item.stopLossPrice.toFixed(2)} 止损`,
+      ],
+      maxRisk: item.riskWarning,
+    },
+    provenance: {
+      sourceLabel,
+      dataDate: scanDate,
+      scope: `${item.systemTitle} · ${item.matchedModel}${slotSuffix}`,
+      isLiveVerified: true,
+      dataGaps: [],
+    },
+  };
+}
+
+export function isRecommendationEligibleForFreeze(item: LiveRecommendationItem): boolean {
+  if (item.tradePlanRevoked) return false;
+  if (item.riskSourceStatus === "risk_vetoed" || item.riskSourceStatus === "degraded_blocked") {
+    return false;
+  }
+  if (item.pool === "eliminated") return false;
+  return true;
+}
+
+/**
+ * 不可篡改预测档案与追加验证 Hook（遵循统一规范第 9 条：只允许冻结追加，禁止修改/删除原预测；
+ * 复盘归因备注与实盘状态流转存放在独立 overlay 表 `research-review-states`，不篡改原始指纹）
  */
 export function useResearchArchive() {
   const [snapshots, setSnapshots] = usePersistentState<PredictionSnapshot[]>(
@@ -78,6 +201,10 @@ export function useResearchArchive() {
     EMPTY_VERIFICATIONS,
     isVerificationArray
   );
+
+  const [reviewOverrides, setReviewOverrides] = usePersistentState<
+    Record<string, ArchiveReviewOverride>
+  >("local", REVIEW_STATES_KEY, EMPTY_REVIEW_STATES, isReviewOverrideMap);
 
   const freezeSnapshot = useCallback(
     (draft: FreezeSnapshotDraft): PredictionSnapshot => {
@@ -114,6 +241,73 @@ export function useResearchArchive() {
     [setSnapshots]
   );
 
+  /**
+   * 批量冻结当日推荐：自动按 (stockCode, systemId, archiveDate) 去重，保留每条记录独立防篡改指纹
+   */
+  const freezeSnapshotsBatch = useCallback(
+    (
+      drafts: FreezeSnapshotDraft[]
+    ): { added: PredictionSnapshot[]; skippedDuplicateCount: number } => {
+      if (drafts.length === 0) return { added: [], skippedDuplicateCount: 0 };
+
+      const existingKeys = new Set<string>();
+      for (const s of snapshots) {
+        existingKeys.add(`${s.stockCode.toUpperCase()}::${s.systemId}::${getSnapshotArchiveDate(s)}`);
+      }
+
+      const added: PredictionSnapshot[] = [];
+      let skippedDuplicateCount = 0;
+      const nowMs = Date.now();
+
+      drafts.forEach((draft, idx) => {
+        const normalizedCode = draft.stockCode.trim().toUpperCase();
+        const draftDate =
+          draft.tradePlan.dataDate && ISO_DATE_RE.test(draft.tradePlan.dataDate)
+            ? draft.tradePlan.dataDate
+            : getBeijingDateStr();
+        const dedupKey = `${normalizedCode}::${draft.systemId}::${draftDate}`;
+        if (existingKeys.has(dedupKey)) {
+          skippedDuplicateCount += 1;
+          return;
+        }
+        existingKeys.add(dedupKey);
+
+        const frozenAt = new Date(nowMs + idx).toISOString();
+        const id = `SNAP-${nowMs + idx}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
+        const payload = {
+          id,
+          frozenAt,
+          systemId: draft.systemId,
+          pool: draft.pool,
+          stockCode: normalizedCode,
+          stockName: draft.stockName.trim(),
+          modelOrPattern: draft.modelOrPattern.trim(),
+          initialScore: draft.initialScore,
+          secondaryScores: draft.secondaryScores,
+          coreThesis: draft.coreThesis.trim(),
+          catalysts: draft.catalysts,
+          counterEvidence: draft.counterEvidence,
+          invalidationConditions: draft.invalidationConditions,
+          evidences: draft.evidences,
+          tradePlan: draft.tradePlan,
+          provenance: draft.provenance,
+        };
+        const snapshotHash = createSnapshotFingerprint(payload);
+        added.push({
+          ...payload,
+          snapshotHash,
+          immutable: true,
+        });
+      });
+
+      if (added.length > 0) {
+        setSnapshots((prev) => [...added, ...prev]);
+      }
+      return { added, skippedDuplicateCount };
+    },
+    [snapshots, setSnapshots]
+  );
+
   const appendVerification = useCallback(
     (entry: Omit<VerificationEntry, "id" | "createdAt">): VerificationEntry => {
       const created: VerificationEntry = {
@@ -127,6 +321,34 @@ export function useResearchArchive() {
     [setVerifications]
   );
 
+  /**
+   * 更新单条档案的复盘归因备注或实盘跟踪状态（独立存储，不修改原始不可篡改快照）
+   */
+  const updateReviewOverride = useCallback(
+    (
+      snapshotId: string,
+      patch: { status?: ArchiveReviewStatus; attributionNote?: string }
+    ) => {
+      setReviewOverrides((prev) => ({
+        ...prev,
+        [snapshotId]: {
+          ...prev[snapshotId],
+          ...patch,
+          updatedAt: new Date().toISOString(),
+        },
+      }));
+    },
+    [setReviewOverrides]
+  );
+
+  const getEffectivePool = useCallback(
+    (snap: PredictionSnapshot): ResearchPool => {
+      if (reviewOverrides[snap.id]?.status === "falsified") return "eliminated";
+      return snap.pool;
+    },
+    [reviewOverrides]
+  );
+
   const poolCounts = useMemo(() => {
     const counts: Record<ResearchPool, number> = {
       formal: 0,
@@ -135,10 +357,10 @@ export function useResearchArchive() {
       eliminated: 0,
     };
     for (const s of snapshots) {
-      counts[s.pool] += 1;
+      counts[getEffectivePool(s)] += 1;
     }
     return counts;
-  }, [snapshots]);
+  }, [snapshots, getEffectivePool]);
 
   const resonances = useMemo(() => detectCrossSystemResonance(snapshots), [snapshots]);
 
@@ -150,10 +372,14 @@ export function useResearchArchive() {
   return {
     snapshots,
     verifications,
+    reviewOverrides,
     poolCounts,
     resonances,
     overallMetrics,
+    getEffectivePool,
     freezeSnapshot,
+    freezeSnapshotsBatch,
     appendVerification,
+    updateReviewOverride,
   };
 }

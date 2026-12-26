@@ -1,21 +1,30 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
+import { useRouter, useSearchParams } from "next/navigation";
 import {
   ArrowRight,
   Calendar,
   CalendarCheck2,
+  CheckCircle2,
   ClipboardList,
   Clock,
+  Layers,
   Loader2,
   Lock,
   RefreshCw,
   ShieldCheck,
   Sparkles,
 } from "lucide-react";
+import { useAppState } from "@/components/AppStateProvider";
 import { GOVERNANCE_RULES, SYSTEM_META } from "@/lib/research/catalog";
-import { useResearchArchive } from "@/lib/research/archive-store";
+import {
+  buildFreezeDraftFromRecommendation,
+  getSnapshotArchiveDate,
+  isRecommendationEligibleForFreeze,
+  useResearchArchive,
+} from "@/lib/research/archive-store";
 import type { ScanSlotId } from "@/lib/research/daily-scan-store";
 import type { PeriodReviewReport, ReviewPeriodKind } from "@/lib/research/review-engine";
 import {
@@ -38,6 +47,8 @@ const SYSTEM_ORDER: SystemId[] = [
   "chinext-20cm",
 ];
 
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
 function hubBadgeClass(tone: BadgeTone): string {
   if (tone === "danger") return "border-rose-300 bg-rose-50 text-rose-800";
   if (tone === "warn") return "border-amber-300 bg-amber-50 text-amber-900";
@@ -46,11 +57,20 @@ function hubBadgeClass(tone: BadgeTone): string {
 }
 
 export function ResearchHubView() {
-  const { snapshots } = useResearchArchive();
-  const [selectedDate, setSelectedDate] = useState<string>("");
+  const router = useRouter();
+  const searchParams = useSearchParams();
+  const { selectedResearchDate, setSelectedResearchDate, showToast } = useAppState();
+  const { snapshots, freezeSnapshotsBatch } = useResearchArchive();
+
+  const rawUrlDate = searchParams.get("date")?.trim() ?? "";
+  const urlDate = ISO_DATE_RE.test(rawUrlDate) ? rawUrlDate : "";
+
+  // URL ?date= 优先于全局状态，实现刷新保留与导航双向联动
+  const activeQueryDate = urlDate || selectedResearchDate;
+
   const [selectedSlot, setSelectedSlot] = useState<ScanSlotId | "">("");
   const [selectedMonth, setSelectedMonth] = useState<string>(() =>
-    getBeijingCurrentMonthStr()
+    activeQueryDate ? activeQueryDate.slice(0, 7) : getBeijingCurrentMonthStr()
   );
   const [activeTab, setActiveTab] = useState<SystemId | "all">("all");
 
@@ -61,11 +81,12 @@ export function ResearchHubView() {
   const [reviewReport, setReviewReport] = useState<PeriodReviewReport | null>(null);
 
   const { data, loading, error, availableDates, reload } = useLiveRecommendations({
-    date: selectedDate,
+    date: activeQueryDate,
     slot: selectedSlot,
   });
 
-  const effectiveDate = selectedDate || data?.selectedDate || "";
+  const effectiveDate = activeQueryDate || data?.selectedDate || "";
+  const effectiveSlot = selectedSlot || data?.selectedSlot || "";
   const effectiveMonth = selectedMonth || (effectiveDate ? effectiveDate.slice(0, 7) : "");
   const slotsForDate = data?.slotsForDate ?? [];
   const sourceBadge = data
@@ -73,6 +94,69 @@ export function ResearchHubView() {
     : null;
   const storageBadge = data ? resolveStorageBackendBadge(data.storageBackend) : null;
   const riskCheckedLabel = formatBeijingTimestamp(data?.riskCheckedAt, { fallback: "" });
+
+  // 将 URL 或后端解析出的最新交易日同步回全局状态，确保顶栏切换到「三池档案」时自动携带
+  useEffect(() => {
+    const syncTarget = urlDate || data?.selectedDate || "";
+    if (syncTarget && ISO_DATE_RE.test(syncTarget) && syncTarget !== selectedResearchDate) {
+      setSelectedResearchDate(syncTarget);
+    }
+  }, [urlDate, data?.selectedDate, selectedResearchDate, setSelectedResearchDate]);
+
+  const handleDateChange = (nextDate: string) => {
+    const clean = ISO_DATE_RE.test(nextDate) ? nextDate : "";
+    setSelectedResearchDate(clean);
+    setSelectedSlot("");
+    if (clean.length >= 7) setSelectedMonth(clean.slice(0, 7));
+    router.replace(clean ? `/research?date=${encodeURIComponent(clean)}` : "/research", {
+      scroll: false,
+    });
+  };
+
+  // 计算当日全部 4 大体系可入档推荐及尚未冻结数量
+  const dailyBatchStatus = useMemo(() => {
+    if (!data || !effectiveDate) {
+      return { eligibleItems: [], unfrozenItems: [], frozenCountForDate: 0 };
+    }
+    const allItems = SYSTEM_ORDER.flatMap((sid) => data.groups[sid]?.items ?? []);
+    const eligibleItems = allItems.filter(isRecommendationEligibleForFreeze);
+    const frozenKeySet = new Set<string>();
+    let frozenCountForDate = 0;
+
+    for (const s of snapshots) {
+      const sDate = getSnapshotArchiveDate(s);
+      if (sDate === effectiveDate) {
+        frozenCountForDate += 1;
+        frozenKeySet.add(`${s.stockCode.toUpperCase()}::${s.systemId}`);
+      }
+    }
+
+    const unfrozenItems = eligibleItems.filter(
+      (item) => !frozenKeySet.has(`${item.code.toUpperCase()}::${item.systemId}`)
+    );
+
+    return { eligibleItems, unfrozenItems, frozenCountForDate };
+  }, [data, effectiveDate, snapshots]);
+
+  const handleBatchFreeze = () => {
+    if (!data || !effectiveDate || dailyBatchStatus.eligibleItems.length === 0) return;
+    const drafts = dailyBatchStatus.eligibleItems.map((item) =>
+      buildFreezeDraftFromRecommendation(item, {
+        scanDate: effectiveDate,
+        slot: effectiveSlot || undefined,
+      })
+    );
+    const res = freezeSnapshotsBatch(drafts);
+    if (res.added.length > 0) {
+      showToast(
+        `已批量冻结 ${effectiveDate} 共 ${res.added.length} 只推荐入不可篡改档案${
+          res.skippedDuplicateCount > 0 ? `（跳过重复 ${res.skippedDuplicateCount} 只）` : ""
+        }`
+      );
+    } else {
+      showToast(`${effectiveDate} 全部合规推荐均已冻结入档案`);
+    }
+  };
 
   const handleRunReview = async (periodKind: ReviewPeriodKind) => {
     setReviewOpen(true);
@@ -107,6 +191,10 @@ export function ResearchHubView() {
     return SYSTEM_ORDER.flatMap((sid) => (data.groups[sid]?.items ?? []).slice(0, 2));
   })();
 
+  const archiveHref = effectiveDate
+    ? `/archive?date=${encodeURIComponent(effectiveDate)}`
+    : "/archive";
+
   return (
     <div className="space-y-6 px-4 py-5 md:px-6">
       {/* 顶栏标题 */}
@@ -116,7 +204,7 @@ export function ResearchHubView() {
             四大选股体系 · 每日定时推荐与复盘
           </h1>
           <p className="mt-1 text-sm text-slate-600">
-            交易日北京时间 <strong>18:00 / 21:00</strong> 自动定时扫描归档 · 每周六自动复盘 · 支持自然月一键复盘给建议。
+            交易日北京时间 <strong>18:00 / 21:00</strong> 自动定时扫描归档 · 每周六自动复盘 · 支持自然月一键复盘与三池档案日期联动。
           </p>
         </div>
 
@@ -140,16 +228,16 @@ export function ResearchHubView() {
           </button>
 
           <Link
-            href="/archive"
+            href={archiveHref}
             className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-slate-900 px-3.5 py-2.5 text-sm font-semibold text-white shadow-xs transition hover:bg-slate-800"
           >
             <Lock className="h-4 w-4" />
-            档案（{snapshots.length}）
+            档案（{dailyBatchStatus.frozenCountForDate}/{snapshots.length}）
           </Link>
         </div>
       </div>
 
-      {/* 日期选择 + 18:00/21:00 场次切换 + 自然月选择工具条 */}
+      {/* 日期选择 + 18:00/21:00 场次切换 + 自然月选择 + 批量冻结闭环工具条 */}
       <section className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white px-4 py-3 shadow-2xs">
         <div className="flex flex-wrap items-center gap-2.5">
           {/* 扫描日期选择 */}
@@ -160,12 +248,7 @@ export function ResearchHubView() {
               type="date"
               aria-label="选择扫描日期"
               value={effectiveDate}
-              onChange={(e) => {
-                const next = e.target.value;
-                setSelectedDate(next);
-                setSelectedSlot("");
-                if (next.length >= 7) setSelectedMonth(next.slice(0, 7));
-              }}
+              onChange={(e) => handleDateChange(e.target.value)}
               className="bg-transparent text-sm font-bold text-slate-900 focus:outline-none"
             />
           </label>
@@ -175,12 +258,7 @@ export function ResearchHubView() {
             <select
               aria-label="已归档扫描日期列表"
               value={effectiveDate}
-              onChange={(e) => {
-                const next = e.target.value;
-                setSelectedDate(next);
-                setSelectedSlot("");
-                if (next.length >= 7) setSelectedMonth(next.slice(0, 7));
-              }}
+              onChange={(e) => handleDateChange(e.target.value)}
               className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-slate-700"
             >
               {availableDates.map((d) => (
@@ -202,7 +280,7 @@ export function ResearchHubView() {
                   onClick={() => setSelectedSlot(s)}
                   className={cn(
                     "rounded-lg px-2.5 py-1 font-semibold transition",
-                    (selectedSlot || data?.selectedSlot) === s
+                    effectiveSlot === s
                       ? "bg-white text-blue-700 shadow-2xs"
                       : "text-slate-600 hover:text-slate-900"
                   )}
@@ -347,36 +425,76 @@ export function ResearchHubView() {
         </section>
       ) : null}
 
-      {/* 切换标签条 */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap gap-2">
-          <button
-            type="button"
-            onClick={() => setActiveTab("all")}
-            className={cn(
-              "rounded-full border px-4 py-1.5 text-sm font-semibold transition",
-              activeTab === "all"
-                ? "border-blue-700 bg-blue-700 text-white"
-                : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
-            )}
-          >
-            全部精选（各体系前2）
-          </button>
-          {SYSTEM_ORDER.map((sid) => (
+      {/* 扫描结果操作栏：体系切换标签 + 一键批量冻结当日推荐 + 溯源状态 */}
+      <div className="space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap gap-2">
             <button
-              key={sid}
               type="button"
-              onClick={() => setActiveTab(sid)}
+              onClick={() => setActiveTab("all")}
               className={cn(
                 "rounded-full border px-4 py-1.5 text-sm font-semibold transition",
-                activeTab === sid
+                activeTab === "all"
                   ? "border-blue-700 bg-blue-700 text-white"
                   : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
               )}
             >
-              {SYSTEM_META[sid].shortTitle}（{data?.groups[sid]?.items.length ?? 0}）
+              全部精选（各体系前2）
             </button>
-          ))}
+            {SYSTEM_ORDER.map((sid) => (
+              <button
+                key={sid}
+                type="button"
+                onClick={() => setActiveTab(sid)}
+                className={cn(
+                  "rounded-full border px-4 py-1.5 text-sm font-semibold transition",
+                  activeTab === sid
+                    ? "border-blue-700 bg-blue-700 text-white"
+                    : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
+                )}
+              >
+                {SYSTEM_META[sid].shortTitle}（{data?.groups[sid]?.items.length ?? 0}）
+              </button>
+            ))}
+          </div>
+
+          {/* 一键批量冻结当日推荐 */}
+          {data && dailyBatchStatus.eligibleItems.length > 0 ? (
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={handleBatchFreeze}
+                disabled={dailyBatchStatus.unfrozenItems.length === 0}
+                className={cn(
+                  "inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-bold shadow-2xs transition",
+                  dailyBatchStatus.unfrozenItems.length === 0
+                    ? "border border-emerald-200 bg-emerald-50 text-emerald-700"
+                    : "bg-emerald-700 text-white hover:bg-emerald-800 active:scale-95"
+                )}
+              >
+                {dailyBatchStatus.unfrozenItems.length === 0 ? (
+                  <>
+                    <CheckCircle2 className="h-3.5 w-3.5" />
+                    当日推荐已全部入档（{dailyBatchStatus.eligibleItems.length}只）
+                  </>
+                ) : (
+                  <>
+                    <Layers className="h-3.5 w-3.5" />
+                    一键批量冻结当日推荐（待入档 {dailyBatchStatus.unfrozenItems.length}/
+                    {dailyBatchStatus.eligibleItems.length} 只）
+                  </>
+                )}
+              </button>
+              {dailyBatchStatus.frozenCountForDate > 0 ? (
+                <Link
+                  href={archiveHref}
+                  className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-semibold text-blue-700 hover:bg-blue-50"
+                >
+                  查看 {effectiveDate} 档案 →
+                </Link>
+              ) : null}
+            </div>
+          ) : null}
         </div>
 
         {data && sourceBadge && storageBadge ? (
@@ -457,6 +575,8 @@ export function ResearchHubView() {
               key={item.id}
               item={item}
               showSystemBadge={activeTab === "all"}
+              scanDate={effectiveDate}
+              scanSlot={effectiveSlot}
             />
           ))}
         </div>
