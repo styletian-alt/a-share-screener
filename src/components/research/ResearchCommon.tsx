@@ -25,6 +25,7 @@ import type {
 } from "@/lib/research/types";
 import type { FreezeSnapshotDraft } from "@/lib/research/archive-store";
 import { useAppState } from "@/components/AppStateProvider";
+import { getBeijingDateStr } from "@/lib/time/beijing";
 import { cn } from "@/lib/utils";
 
 export function EvidenceBadge({ tag }: { tag: EvidenceTag }) {
@@ -249,7 +250,7 @@ export function FreezePredictionCard({
       return;
     }
 
-    const today = new Date().toISOString().slice(0, 10);
+    const today = getBeijingDateStr();
     const evidences: EvidenceItem[] = [
       {
         id: `EV-${Date.now()}`,

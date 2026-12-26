@@ -8,8 +8,11 @@
     "start": "next start",
     "lint": "eslint .",
     "typecheck": "tsc --noEmit",
+    "test": "node --import ./tests/alias-loader.mjs --test tests/research-risk-regression.test.ts tests/new-high-engine.test.ts tests/security-and-config.test.ts tests/oos-and-review-closed-loop.test.ts",
     "test:risk": "node --import ./tests/alias-loader.mjs --test tests/research-risk-regression.test.ts",
     "test:new-high": "node --import ./tests/alias-loader.mjs --test tests/new-high-engine.test.ts",
+    "test:security": "node --import ./tests/alias-loader.mjs --test tests/security-and-config.test.ts",
+    "test:quant": "node --import ./tests/alias-loader.mjs --test tests/oos-and-review-closed-loop.test.ts",
     "sync:supabase": "node scripts/supabase/sync-local-to-supabase.mjs"
   },
   "dependencies": {

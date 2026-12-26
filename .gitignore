@@ -36,6 +36,13 @@ credentials.json
 *.sqlite3-shm
 /data/local/
 
+# Runtime research snapshots & local fallback caches (persisted in Supabase in production)
+# Note: Static catalogs (a-share-codes.json, a-share-industry-map.json, chinext-20cm-latest.json) remain tracked.
+/data/research/daily-scans/
+/data/research/reviews/
+/data/research/market-discovery/
+/data/research/oos-snapshots/
+
 # Python pipeline virtualenv & caches
 scripts/pipeline/.venv/
 **/__pycache__/

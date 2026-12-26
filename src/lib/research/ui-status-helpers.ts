@@ -1,4 +1,9 @@
 import type { DataSourceKind, DataSourceMeta } from "@/lib/data/types";
+import {
+  formatBeijingDateTime,
+  getBeijingDateStr,
+  getBeijingMonthStr,
+} from "@/lib/time/beijing";
 import type { PersistenceBackend } from "./daily-scan-store";
 
 /**
@@ -12,35 +17,18 @@ import type { PersistenceBackend } from "./daily-scan-store";
 export type BadgeTone = "ok" | "warn" | "danger" | "neutral";
 
 export function getBeijingTodayDateStr(now = new Date()): string {
-  const bjMs = now.getTime() + 8 * 3600_000;
-  return new Date(bjMs).toISOString().slice(0, 10);
+  return getBeijingDateStr(now);
 }
 
 export function getBeijingCurrentMonthStr(now = new Date()): string {
-  return getBeijingTodayDateStr(now).slice(0, 7);
+  return getBeijingMonthStr(now);
 }
 
 export function formatBeijingTimestamp(
   raw: string | null | undefined,
   options?: { includeDate?: boolean; fallback?: string }
 ): string {
-  const fallback = options?.fallback ?? "未记录";
-  if (!raw || typeof raw !== "string") return fallback;
-  const d = new Date(raw);
-  if (Number.isNaN(d.getTime())) return fallback;
-  try {
-    return new Intl.DateTimeFormat("zh-CN", {
-      timeZone: "Asia/Shanghai",
-      ...(options?.includeDate === false
-        ? {}
-        : { month: "2-digit", day: "2-digit" }),
-      hour: "2-digit",
-      minute: "2-digit",
-      hour12: false,
-    }).format(d);
-  } catch {
-    return fallback;
-  }
+  return formatBeijingDateTime(raw, options);
 }
 
 export interface DataSourceBadgeInfo {

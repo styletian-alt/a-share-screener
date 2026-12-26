@@ -7,6 +7,7 @@ import {
 } from "@/lib/supabase/server";
 import type { MultiSystemRecommendationsResponse } from "./recommendation-engine";
 import { isAShareTradingDay } from "./trading-calendar";
+import { getBeijingClockParts } from "@/lib/time/beijing";
 
 export type ScanSlotId = "18:00" | "21:00" | "manual";
 export type PersistenceBackend = "supabase" | "local_json" | "none";
@@ -63,38 +64,8 @@ export function getDailyScanStorageBackend(): PersistenceBackend {
 }
 
 export function getBeijingNowInfo(date = new Date()) {
-  const formatter = new Intl.DateTimeFormat("en-CA", {
-    timeZone: "Asia/Shanghai",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    weekday: "short",
-    hour12: false,
-  });
-  const parts = formatter.formatToParts(date);
-  const pick = (t: string) => parts.find((p) => p.type === t)?.value ?? "";
-  const year = pick("year");
-  const month = pick("month");
-  const day = pick("day");
-  const hour = Number(pick("hour"));
-  const minute = Number(pick("minute"));
-  const weekdayStr = pick("weekday"); // Mon, Tue, Wed, Thu, Fri, Sat, Sun
-
-  const weekdayMap: Record<string, number> = {
-    Mon: 1,
-    Tue: 2,
-    Wed: 3,
-    Thu: 4,
-    Fri: 5,
-    Sat: 6,
-    Sun: 7,
-  };
-  const weekdayNum = weekdayMap[weekdayStr] ?? 1;
-  const dateStr = `${year}-${month}-${day}`;
-  const monthStr = `${year}-${month}`;
-  const isTradingWeekday = weekdayNum >= 1 && weekdayNum <= 5;
+  const clk = getBeijingClockParts(date);
+  const { dateStr, monthStr, hour, minute, weekdayNum, isWeekday: isTradingWeekday, isSaturday } = clk;
   const tradingCalendar = isAShareTradingDay(dateStr);
 
   let suggestedSlot: ScanSlotId = "manual";
@@ -110,7 +81,7 @@ export function getBeijingNowInfo(date = new Date()) {
     isTradingWeekday,
     isTradingDay: tradingCalendar.isTradingDay,
     nonTradingReason: tradingCalendar.isTradingDay ? null : tradingCalendar.reason,
-    isSaturday: weekdayNum === 6,
+    isSaturday,
     suggestedSlot,
   };
 }

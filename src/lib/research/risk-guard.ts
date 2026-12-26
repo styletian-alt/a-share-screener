@@ -4,6 +4,7 @@ import {
   readThsServerConfig,
   validateSafeExternalUrl,
 } from "@/lib/data/ths-config";
+import { getBeijingClockParts } from "@/lib/time/beijing";
 import type {
   LiveRecommendationItem,
   MultiSystemRecommendationsResponse,
@@ -169,24 +170,7 @@ export function classifyAnnouncementRisk(rawTitle: string): AnnouncementRiskClas
 // ============================================================================
 
 export function getBeijingTimeParts(now = new Date()) {
-  const formatter = new Intl.DateTimeFormat("en-CA", {
-    timeZone: "Asia/Shanghai",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    weekday: "short",
-    hour12: false,
-  });
-  const parts = formatter.formatToParts(now);
-  const pick = (t: string) => parts.find((p) => p.type === t)?.value ?? "";
-  const dateStr = `${pick("year")}-${pick("month")}-${pick("day")}`;
-  const hour = Number(pick("hour"));
-  const minute = Number(pick("minute"));
-  const minutesOfDay = hour * 60 + minute;
-  const weekday = pick("weekday");
-  const isWeekday = ["Mon", "Tue", "Wed", "Thu", "Fri"].includes(weekday);
+  const { dateStr, hour, minute, minutesOfDay, isWeekday } = getBeijingClockParts(now);
 
   let riskBucket = "pre_0845";
   if (minutesOfDay >= 21 * 60 + 30) riskBucket = "post_2130";

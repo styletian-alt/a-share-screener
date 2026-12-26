@@ -27,6 +27,7 @@ import {
   SystemBadge,
 } from "./ResearchCommon";
 import { useAppState } from "@/components/AppStateProvider";
+import { getBeijingDateStr } from "@/lib/time/beijing";
 import { cn } from "@/lib/utils";
 
 const POOL_TABS: Array<{ id: ResearchPool | "all"; label: string }> = [
@@ -61,7 +62,7 @@ export function ArchiveView() {
   const [verifyingSnapshotId, setVerifyingSnapshotId] = useState<string | null>(null);
 
   // 追加验证表单状态
-  const [vDate, setVDate] = useState(() => new Date().toISOString().slice(0, 10));
+  const [vDate, setVDate] = useState(() => getBeijingDateStr());
   const [vFeasible, setVFeasible] = useState(true);
   const [vSignalOk, setVSignalOk] = useState<"yes" | "no" | "unknown">("yes");
   const [vEntryPrice, setVEntryPrice] = useState("");
@@ -113,7 +114,7 @@ export function ArchiveView() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `qingpan-archive-${new Date().toISOString().slice(0, 10)}.json`;
+    a.download = `qingpan-archive-${getBeijingDateStr()}.json`;
     a.click();
     URL.revokeObjectURL(url);
     showToast("已导出不可篡改预测档案 JSON 备份");

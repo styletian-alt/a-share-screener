@@ -6,6 +6,7 @@ import {
   supabaseRestSelectAll,
   supabaseRestUpsert,
 } from "@/lib/supabase/server";
+import { getBeijingOffsetDateStr } from "@/lib/time/beijing";
 import { getBeijingNowInfo, type PersistenceBackend } from "./daily-scan-store";
 import type { FullMarketDiscoveryReport } from "./full-market-scanner";
 import type {
@@ -242,8 +243,7 @@ function meanOrNull(nums: number[]): number | null {
 
 function getBeijingLookbackDateStr(lookbackDays: number): string {
   const safeDays = Number.isFinite(lookbackDays) ? Math.max(0, lookbackDays) : 0;
-  const bjMs = Date.now() + 8 * 3600_000 - safeDays * 86400_000;
-  return new Date(bjMs).toISOString().slice(0, 10);
+  return getBeijingOffsetDateStr(-safeDays);
 }
 
 /**

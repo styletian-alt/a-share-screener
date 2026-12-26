@@ -1,3 +1,4 @@
+import { getBeijingClockParts } from "@/lib/time/beijing";
 import { MOCK_SNAPSHOT_ISO, MOCK_SNAPSHOT_LABEL, MOCK_STOCKS } from "./mock-stocks";
 import {
   FUYAO_DEFAULT_BASE_URL,
@@ -383,27 +384,9 @@ function getBeijingTimeParts(date = new Date()): {
   marketStatusLabel: string;
   cacheSeconds: number;
 } {
-  const formatter = new Intl.DateTimeFormat("zh-CN", {
-    timeZone: "Asia/Shanghai",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    weekday: "short",
-    hour12: false,
-  });
-  const parts = formatter.formatToParts(date);
-  const pick = (type: string) => parts.find((p) => p.type === type)?.value ?? "";
-  const year = pick("year");
-  const month = pick("month");
-  const day = pick("day");
-  const hour = Number(pick("hour"));
-  const minute = Number(pick("minute"));
-  const weekday = pick("weekday");
-
-  const label = `${year}-${month}-${day} ${String(hour).padStart(2, "0")}:${String(minute).padStart(2, "0")}`;
-  const isWeekend = weekday.includes("六") || weekday.includes("日");
+  const clk = getBeijingClockParts(date);
+  const { label, hour, minute, isWeekday } = clk;
+  const isWeekend = !isWeekday;
   const hhmm = hour * 100 + minute;
 
   if (isWeekend) {

@@ -24,6 +24,7 @@ import type {
   NewHighAuditReport,
   PlanAuditBundle,
 } from "@/lib/research/new-high-engine";
+import { formatBeijingDateTime } from "@/lib/time/beijing";
 import { cn } from "@/lib/utils";
 
 type SignalTab = "plan2" | "plan3" | "near_miss" | "vetoed";
@@ -31,19 +32,7 @@ type HorizonMode = "strict_t1o" | "template_t0c";
 type ClipMode = "unclipped" | "clipped_6pct";
 
 function fmtBeijingTime(iso: string): string {
-  try {
-    return new Intl.DateTimeFormat("zh-CN", {
-      timeZone: "Asia/Shanghai",
-      month: "2-digit",
-      day: "2-digit",
-      hour: "2-digit",
-      minute: "2-digit",
-      second: "2-digit",
-      hour12: false,
-    }).format(new Date(iso));
-  } catch {
-    return iso;
-  }
+  return formatBeijingDateTime(iso, { includeSeconds: true, fallback: iso });
 }
 
 function fmtPct(v: number | null | undefined, digits = 2): string {

@@ -3,6 +3,7 @@ import path from "node:path";
 import { BOARD_FULL_LABELS } from "@/lib/data/screener";
 import { getStocksSnapshot } from "@/lib/data/ths-adapter";
 import type { DataSourceMeta, StockItem } from "@/lib/data/types";
+import { getBeijingDateStr } from "@/lib/time/beijing";
 import { SENTIMENT_STAGES, SHORT_TERM_MODES } from "./catalog";
 import {
   extractExternalRadarSeedCandidates,
@@ -2017,7 +2018,7 @@ export async function generateMultiSystemRecommendations(options?: {
     else watchPatterns.push(pid);
   }
 
-  const chiNextRefDate = fullMarket?.scanDate ?? new Date(Date.now() + 8 * 3600_000).toISOString().slice(0, 10);
+  const chiNextRefDate = fullMarket?.scanDate ?? getBeijingDateStr();
   const chiNextJsonDate = chiNextReport.raw?.latest_trade_date ?? null;
   const chiNextScanIsFresh = (() => {
     if (!chiNextJsonDate || !/^\d{4}-\d{2}-\d{2}$/.test(chiNextJsonDate)) return false;

@@ -26,19 +26,23 @@ create index if not exists watchlists_user_created_idx
 
 alter table public.watchlists enable row level security;
 
+drop policy if exists "watchlists_select_own" on public.watchlists;
 create policy "watchlists_select_own"
   on public.watchlists for select to authenticated
   using ((select auth.uid()) = user_id);
 
+drop policy if exists "watchlists_insert_own" on public.watchlists;
 create policy "watchlists_insert_own"
   on public.watchlists for insert to authenticated
   with check ((select auth.uid()) = user_id);
 
+drop policy if exists "watchlists_update_own" on public.watchlists;
 create policy "watchlists_update_own"
   on public.watchlists for update to authenticated
   using ((select auth.uid()) = user_id)
   with check ((select auth.uid()) = user_id);
 
+drop policy if exists "watchlists_delete_own" on public.watchlists;
 create policy "watchlists_delete_own"
   on public.watchlists for delete to authenticated
   using ((select auth.uid()) = user_id);
@@ -60,19 +64,23 @@ create index if not exists saved_screeners_user_idx
 
 alter table public.saved_screeners enable row level security;
 
+drop policy if exists "saved_screeners_select_own" on public.saved_screeners;
 create policy "saved_screeners_select_own"
   on public.saved_screeners for select to authenticated
   using ((select auth.uid()) = user_id);
 
+drop policy if exists "saved_screeners_insert_own" on public.saved_screeners;
 create policy "saved_screeners_insert_own"
   on public.saved_screeners for insert to authenticated
   with check ((select auth.uid()) = user_id);
 
+drop policy if exists "saved_screeners_update_own" on public.saved_screeners;
 create policy "saved_screeners_update_own"
   on public.saved_screeners for update to authenticated
   using ((select auth.uid()) = user_id)
   with check ((select auth.uid()) = user_id);
 
+drop policy if exists "saved_screeners_delete_own" on public.saved_screeners;
 create policy "saved_screeners_delete_own"
   on public.saved_screeners for delete to authenticated
   using ((select auth.uid()) = user_id);
@@ -100,6 +108,7 @@ create table if not exists public.market_sentiment_daily (
 
 alter table public.market_sentiment_daily enable row level security;
 
+drop policy if exists "market_sentiment_read_authenticated" on public.market_sentiment_daily;
 create policy "market_sentiment_read_authenticated"
   on public.market_sentiment_daily for select to authenticated
   using (true);
@@ -134,18 +143,21 @@ create index if not exists prediction_snapshots_code_idx
 
 alter table public.prediction_snapshots enable row level security;
 
+drop policy if exists "prediction_snapshots_select_own" on public.prediction_snapshots;
 create policy "prediction_snapshots_select_own"
   on public.prediction_snapshots for select to authenticated
   using ((select auth.uid()) = user_id);
 
+drop policy if exists "prediction_snapshots_insert_own" on public.prediction_snapshots;
 create policy "prediction_snapshots_insert_own"
   on public.prediction_snapshots for insert to authenticated
   with check ((select auth.uid()) = user_id);
 
--- 数据库级强制不可篡改触发器：禁止修改或删除已冻结的预测档案
+-- 数据库级强制不可篡改触发器：禁止修改或删除已冻结的预测档案（固定 search_path='' 符合 Supabase 安全基线）
 create or replace function public.prevent_prediction_snapshot_mutation()
 returns trigger
 language plpgsql
+set search_path = ''
 as $$
 begin
   raise exception 'prediction_snapshots is immutable: post-hoc UPDATE or DELETE is forbidden by governance rule #9';
@@ -187,13 +199,32 @@ create index if not exists prediction_verifications_snap_idx
 
 alter table public.prediction_verifications enable row level security;
 
+drop policy if exists "prediction_verifications_select_own" on public.prediction_verifications;
 create policy "prediction_verifications_select_own"
   on public.prediction_verifications for select to authenticated
   using ((select auth.uid()) = user_id);
 
+drop policy if exists "prediction_verifications_insert_own" on public.prediction_verifications;
 create policy "prediction_verifications_insert_own"
   on public.prediction_verifications for insert to authenticated
   with check ((select auth.uid()) = user_id);
+
+-- 数据库级 Append-Only 触发器：禁止篡改或删除已追加的实盘验证记录
+create or replace function public.prevent_prediction_verification_mutation()
+returns trigger
+language plpgsql
+set search_path = ''
+as $$
+begin
+  raise exception 'prediction_verifications is append-only: UPDATE or DELETE is forbidden by governance rule #9';
+end;
+$$;
+
+drop trigger if exists trg_prediction_verifications_append_only on public.prediction_verifications;
+create trigger trg_prediction_verifications_append_only
+  before update or delete on public.prediction_verifications
+  for each row
+  execute function public.prevent_prediction_verification_mutation();
 
 -- 6. 样本外历史回测结果表（供 Python 120-250 日 walk-forward 脚本落库）
 create table if not exists public.backtest_runs (
@@ -224,6 +255,7 @@ create table if not exists public.backtest_runs (
 
 alter table public.backtest_runs enable row level security;
 
+drop policy if exists "backtest_runs_read_authenticated" on public.backtest_runs;
 create policy "backtest_runs_read_authenticated"
   on public.backtest_runs for select to authenticated
   using (true);
@@ -398,11 +430,17 @@ create table if not exists public.daily_oos_outcomes (
 create index if not exists idx_signal_snapshots_date_source
   on public.daily_signal_snapshots (scan_date desc, source_type);
 
+create index if not exists idx_signal_snapshots_date_id
+  on public.daily_signal_snapshots (scan_date desc, id desc);
+
 create index if not exists idx_signal_snapshots_symbol_date
   on public.daily_signal_snapshots (symbol, scan_date desc);
 
 create index if not exists idx_oos_outcomes_date_tradable
   on public.daily_oos_outcomes (scan_date desc, tradable_flag);
+
+create index if not exists idx_oos_outcomes_date_snapshot
+  on public.daily_oos_outcomes (scan_date desc, snapshot_id desc);
 
 create index if not exists idx_oos_outcomes_pending_t5
   on public.daily_oos_outcomes (scan_date)
@@ -431,6 +469,23 @@ create trigger trg_daily_signal_snapshots_lock_after_oos
   before update or delete on public.daily_signal_snapshots
   for each row
   execute function public.prevent_signal_mutation_after_oos();
+
+-- 数据库级防删触发器：允许 OOS 按 T+1 -> T+2 -> T+5 递进回填 UPDATE，但严禁事后 DELETE 销毁历史实盘审计记录
+create or replace function public.prevent_oos_outcome_delete()
+returns trigger
+language plpgsql
+set search_path = ''
+as $$
+begin
+  raise exception 'daily_oos_outcomes rows cannot be deleted (audit trail immutable by governance rule #9)';
+end;
+$$;
+
+drop trigger if exists trg_daily_oos_outcomes_no_delete on public.daily_oos_outcomes;
+create trigger trg_daily_oos_outcomes_no_delete
+  before delete on public.daily_oos_outcomes
+  for each row
+  execute function public.prevent_oos_outcome_delete();
 
 alter table public.market_breadth_daily enable row level security;
 alter table public.daily_signal_snapshots enable row level security;

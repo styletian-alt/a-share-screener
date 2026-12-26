@@ -32,6 +32,7 @@ import { useResearchArchive } from "@/lib/research/archive-store";
 import {
   computeAiSummaryCount,
   formatBeijingTimestamp,
+  getBeijingTodayDateStr,
   resolveDataSourceBadge,
   type BadgeTone,
 } from "@/lib/research/ui-status-helpers";
@@ -213,7 +214,7 @@ export function RecommendationCard({
   );
 
   const handleFreeze = () => {
-    const today = new Date().toISOString().slice(0, 10);
+    const today = getBeijingTodayDateStr();
     freezeSnapshot({
       systemId: item.systemId,
       pool: item.pool,
