@@ -1,6 +1,5 @@
 import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { getStocksSnapshot } from "@/lib/data/ths-adapter";
 import {
   isSupabaseServerPersistenceConfigured,
   supabaseRestSelect,
@@ -14,6 +13,12 @@ import {
   type DailyScanFile,
   type PersistenceBackend,
 } from "./daily-scan-store";
+import {
+  computeOosOutcomeFromBars,
+  computeT1MarkToMarketPct,
+  fetchDailyBarsWithAdjFactor,
+  type DailyOhlcvWithAdj,
+} from "./oos-tracker";
 import type { LiveRecommendationItem } from "./recommendation-engine";
 import type { SystemId } from "./types";
 
@@ -24,6 +29,7 @@ export type ReviewItemStatus =
   | "hit_stop_loss"
   | "realized_gain"
   | "realized_loss"
+  | "untradable"
   | "pending_t1";
 
 export interface ReviewedPickDetail {
@@ -40,7 +46,17 @@ export interface ReviewedPickDetail {
   stopLossPrice: number;
   latestPrice: number | null;
   latestMarketDate: string;
-  /** 扣除 0.25% 双边成本后的模拟净收益率(%)，未满 T+1 时严格为 null */
+  /** 真实 T+1 开盘入场价（元） */
+  t1Open?: number | null;
+  /** T+1 盘尾浮动盯市收益（%），仅参考不计入已实现胜率/均净收益 */
+  t1MtmReturnPct?: number | null;
+  /** 分级交易摩擦成本（bps） */
+  frictionBps?: number | null;
+  /** 合法实际退出交易日（T+2 或顺延非跌停日） */
+  exitTradeDate?: string | null;
+  tradableFlag?: boolean | null;
+  untradableReason?: string | null;
+  /** 严格 T+1 开盘买 -> T+2+ 合法卖出并扣除分级摩擦成本后的复权净收益率(%)；不可成交或未满 T+2 时严格为 null */
   netReturnPct: number | null;
   status: ReviewItemStatus;
   statusLabel: string;
@@ -52,6 +68,7 @@ export interface SystemReviewSummary {
   totalPicks: number;
   verifiedT1Count: number;
   pendingT1Count: number;
+  untradableCount?: number;
   winCount: number;
   hitTpCount: number;
   hitSlCount: number;
@@ -72,6 +89,7 @@ export interface PeriodReviewReport {
   totalPicks: number;
   verifiedT1Count: number;
   pendingT1Count: number;
+  untradableCount?: number;
   overallWinRatePct: number | null;
   overallAvgNetReturnPct: number | null;
   hitTakeProfitTotal: number;
@@ -115,10 +133,148 @@ interface SupabasePeriodReviewDetailRow {
 }
 
 const REVIEWS_DIR = path.join(process.cwd(), "data", "research", "reviews");
-const ROUND_TRIP_COST_PCT = 0.25;
 
 function round2(n: number): number {
   return Math.round(n * 100) / 100;
+}
+
+function inferBoardCode(boardLabel: string, code: string): string {
+  if (boardLabel.includes("北交所") || code.toUpperCase().endsWith(".BJ")) return "BSE";
+  if (boardLabel.includes("创业板") || code.startsWith("30")) return "CYB";
+  if (boardLabel.includes("科创板") || code.startsWith("68")) return "KCB";
+  if (code.startsWith("6")) return "MAIN_SH";
+  return "MAIN_SZ";
+}
+
+/**
+ * 纯函数单条复盘结算器（彻底消灭 T0 收盘未来函数与周六 -0.25% 假亏）：
+ * - 直接复用 oos-tracker.ts 的 computeOosOutcomeFromBars（真实 T+1 开盘入场、复权收益、
+ *   停牌/一字涨停/超追价上限/核按钮低开拦截、退出日一字跌停顺延与分级摩擦成本）；
+ * - 尚无 T+1 交易日（如周六复盘看周五推荐）-> 严格判 pending_t1，净收益 null；
+ * - 仅有 T+1 尚未走完 T+2（或退出日跌停封死）-> 严格判 pending_t1，仅附浮动盯市 t1MtmReturnPct，不计入已实现收益；
+ * - 不可成交（一字板/高开超上限/停牌）-> 判 untradable，不计入已实现胜率与均净收益。
+ */
+export function evaluateReviewPickFromBars(
+  entry: { scanDate: string; slot: string; item: LiveRecommendationItem },
+  bars: DailyOhlcvWithAdj[],
+  latestMarketDate: string
+): ReviewedPickDetail {
+  const { scanDate, slot, item } = entry;
+  const sorted = [...bars]
+    .filter((b) => b.date && Number.isFinite(b.close) && b.close > 0)
+    .sort((a, b) => (a.date < b.date ? -1 : 1));
+  const latestBar = sorted.length > 0 ? sorted[sorted.length - 1] : null;
+  const latestPrice = latestBar ? round2(latestBar.close) : null;
+
+  const outcome =
+    sorted.length > 0
+      ? computeOosOutcomeFromBars(
+          {
+            id: 0,
+            scan_date: scanDate,
+            symbol: item.code.toUpperCase(),
+            board: inferBoardCode(item.boardLabel, item.code),
+            t0_close: item.latestClose,
+            t0_adj_factor: 1,
+            t0_turnover_wan:
+              item.turnoverAmountBillion !== null && Number.isFinite(item.turnoverAmountBillion)
+                ? item.turnoverAmountBillion * 10_000
+                : null,
+          },
+          sorted,
+          {
+            stockName: item.name,
+            maxAcceptablePrice: item.maxAcceptablePrice,
+          }
+        )
+      : null;
+
+  let netReturnPct: number | null = null;
+  let t1MtmReturnPct: number | null = null;
+  let status: ReviewItemStatus = "pending_t1";
+  let statusLabel = "待 T+1 验证";
+  let exitTradeDate: string | null = null;
+
+  if (outcome) {
+    if (outcome.tradable_flag === false) {
+      status = "untradable";
+      statusLabel = `不可成交（${outcome.untradable_reason ?? "T+1受限"}）`;
+    } else if (outcome.tradable_flag === true) {
+      t1MtmReturnPct = computeT1MarkToMarketPct(outcome.t1_open, outcome.t1_close);
+      // 优先采用已完成的最长合法退出窗口（T+5 收盘 -> T+2 收盘 -> T+2 开盘），严禁混入非法 T+0 盯市
+      const realizedRaw =
+        outcome.t5_net_return ?? outcome.t2_net_return ?? outcome.t1_net_return;
+      exitTradeDate =
+        outcome.t5_net_return !== null
+          ? outcome.t5_trade_date
+          : outcome.t2_net_return !== null || outcome.t1_net_return !== null
+          ? outcome.t2_trade_date
+          : null;
+
+      if (realizedRaw === null || !Number.isFinite(realizedRaw)) {
+        status = "pending_t1";
+        statusLabel = outcome.t2_trade_date
+          ? "退出日跌停/停牌顺延待结"
+          : "T+1已介入·待T+2合法卖出";
+      } else {
+        netReturnPct = round2(realizedRaw * 100);
+        const tpTargetPct =
+          Number.isFinite(item.latestClose) &&
+          item.latestClose > 0 &&
+          Number.isFinite(item.takeProfitPrice) &&
+          item.takeProfitPrice > item.latestClose
+            ? ((item.takeProfitPrice - item.latestClose) / item.latestClose) * 100
+            : null;
+        const slTargetPct =
+          Number.isFinite(item.latestClose) &&
+          item.latestClose > 0 &&
+          Number.isFinite(item.stopLossPrice) &&
+          item.stopLossPrice > 0 &&
+          item.stopLossPrice < item.latestClose
+            ? ((item.stopLossPrice - item.latestClose) / item.latestClose) * 100
+            : null;
+
+        if (tpTargetPct !== null && netReturnPct >= tpTargetPct) {
+          status = "hit_take_profit";
+          statusLabel = "触达预期止盈";
+        } else if (slTargetPct !== null && netReturnPct <= slTargetPct) {
+          status = "hit_stop_loss";
+          statusLabel = "触发止损风控";
+        } else if (netReturnPct > 0) {
+          status = "realized_gain";
+          statusLabel = "T+1实盘浮盈";
+        } else {
+          status = "realized_loss";
+          statusLabel = "T+1实盘浮亏";
+        }
+      }
+    }
+  }
+
+  return {
+    scanDate,
+    slot,
+    systemId: item.systemId,
+    systemTitle: item.systemTitle,
+    code: item.code,
+    name: item.name,
+    boardLabel: item.boardLabel,
+    sector: item.sector,
+    scanClose: Number.isFinite(item.latestClose) ? item.latestClose : 0,
+    takeProfitPrice: Number.isFinite(item.takeProfitPrice) ? item.takeProfitPrice : 0,
+    stopLossPrice: Number.isFinite(item.stopLossPrice) ? item.stopLossPrice : 0,
+    latestPrice,
+    latestMarketDate,
+    t1Open: outcome?.t1_open ?? null,
+    t1MtmReturnPct,
+    frictionBps: outcome?.friction_bps ?? null,
+    exitTradeDate,
+    tradableFlag: outcome?.tradable_flag ?? null,
+    untradableReason: outcome?.untradable_reason ?? null,
+    netReturnPct,
+    status,
+    statusLabel,
+  };
 }
 
 function getWeekRangeEndingAt(refDateStr: string): { startDate: string; endDate: string } {
@@ -152,6 +308,7 @@ export async function generatePeriodReview(params: {
   month?: string; // YYYY-MM
   referenceDate?: string; // YYYY-MM-DD
   persist?: boolean;
+  barsFetcher?: (symbol: string, barCount: number) => Promise<DailyOhlcvWithAdj[]>;
 }): Promise<PeriodReviewReport> {
   const bj = getBeijingNowInfo();
   const refDate =
@@ -189,88 +346,65 @@ export async function generatePeriodReview(params: {
     }
   }
 
-  // 拉取当前最新真实行情用于 T+1 实盘核验
-  const latestPriceByCode = new Map<string, number>();
-  let latestMarketDate = bj.dateStr;
+  // Batch 3A P0：基于全量真实日 K（不复权+后复权）走统一 OOS 真实 T+1 口径结算：
+  // 1. 彻底取消 100 股截断，拉取周期内全部去重标的前后复权日线；
+  // 2. latestMarketDate 严格取真实 K 线最新交易日（消灭周六拿服务器时钟当最新交易日导致周五误判 -0.25% 假亏）；
+  // 3. 彻底消灭 T0 收盘买入未来函数，按 T+1 开盘介入 + 分级摩擦 + T+2+ 合法退出结算。
+  const barsFetcher = params.barsFetcher ?? fetchDailyBarsWithAdjFactor;
+  const distinctCodes = Array.from(allCodes);
+  const barsByCode = new Map<string, DailyOhlcvWithAdj[]>();
+  let latestBarDate = "";
 
-  if (allCodes.size > 0) {
-    // Batch 1+2 P0：显式传入 stockCodes 且禁止 MOCK_STOCKS 降级，避免网络异常用假行情结算复盘
-    const snap = await getStocksSnapshot({
-      mode: "auto",
-      stockCodes: Array.from(allCodes).slice(0, 100),
-      allowMockFallback: false,
-    });
-    if (snap.meta.source === "mock") {
-      throw new Error("周期复盘严禁使用 MOCK_STOCKS 演示行情结算，已按 Fail-Closed 中止");
-    }
-    if (snap.meta.asOfLabel && /^\d{4}-\d{2}-\d{2}/.test(snap.meta.asOfLabel)) {
-      latestMarketDate = snap.meta.asOfLabel.slice(0, 10);
-    }
-    for (const s of snap.items) {
-      latestPriceByCode.set(s.code.toUpperCase(), s.latestPrice);
-    }
+  if (distinctCodes.length > 0) {
+    let cursor = 0;
+    const concurrency = 8;
+    const barCount = params.periodKind === "monthly" ? 65 : 30;
+
+    const worker = async () => {
+      while (cursor < distinctCodes.length) {
+        const sym = distinctCodes[cursor++];
+        const bars = await barsFetcher(sym, barCount);
+        if (bars.length > 0) {
+          barsByCode.set(sym, bars);
+          for (const b of bars) {
+            if (b.date && /^\d{4}-\d{2}-\d{2}$/.test(b.date) && b.date > latestBarDate) {
+              latestBarDate = b.date;
+            }
+          }
+        }
+      }
+    };
+    await Promise.all(
+      Array.from({ length: Math.min(concurrency, distinctCodes.length) }, () => worker())
+    );
   }
 
-  // 逐条评估（严格遵守 T+1：只有 scanDate < latestMarketDate 才记入已完成 T+1 验证）
+  const latestMarketDate =
+    latestBarDate || (scannedDates.length > 0 ? scannedDates[scannedDates.length - 1] : refDate);
+
   const details: ReviewedPickDetail[] = [];
   const sectorCount = new Map<string, number>();
 
   for (const entry of rawEntries) {
-    const { scanDate, slot, item } = entry;
-    sectorCount.set(item.sector, (sectorCount.get(item.sector) ?? 0) + 1);
-
-    const latestPrice = latestPriceByCode.get(item.code.toUpperCase()) ?? null;
-    const hasT1Market = scanDate < latestMarketDate && latestPrice !== null && item.latestClose > 0;
-
-    let netReturnPct: number | null = null;
-    let status: ReviewItemStatus = "pending_t1";
-    let statusLabel = "待 T+1 验证";
-
-    if (hasT1Market && latestPrice !== null) {
-      const grossPct = ((latestPrice - item.latestClose) / item.latestClose) * 100;
-      netReturnPct = round2(grossPct - ROUND_TRIP_COST_PCT);
-
-      if (latestPrice >= item.takeProfitPrice) {
-        status = "hit_take_profit";
-        statusLabel = "触达预期止盈";
-      } else if (latestPrice <= item.stopLossPrice) {
-        status = "hit_stop_loss";
-        statusLabel = "触发止损风控";
-      } else if (netReturnPct > 0) {
-        status = "realized_gain";
-        statusLabel = "区间浮盈";
-      } else {
-        status = "realized_loss";
-        statusLabel = "区间浮亏";
-      }
-    }
-
-    details.push({
-      scanDate,
-      slot,
-      systemId: item.systemId,
-      systemTitle: item.systemTitle,
-      code: item.code,
-      name: item.name,
-      boardLabel: item.boardLabel,
-      sector: item.sector,
-      scanClose: item.latestClose,
-      takeProfitPrice: item.takeProfitPrice,
-      stopLossPrice: item.stopLossPrice,
-      latestPrice,
-      latestMarketDate,
-      netReturnPct,
-      status,
-      statusLabel,
-    });
+    sectorCount.set(entry.item.sector, (sectorCount.get(entry.item.sector) ?? 0) + 1);
+    const bars = barsByCode.get(entry.item.code.toUpperCase()) ?? [];
+    details.push(evaluateReviewPickFromBars(entry, bars, latestMarketDate));
   }
 
-  // 分体系汇总
+  // 分体系汇总（仅将已完成合法 T+2+ 卖出的可成交样本计入已验证胜率与均净收益，排除 untradable 与 pending_t1）
+  const isVerifiedDetail = (d: ReviewedPickDetail) =>
+    d.status !== "pending_t1" &&
+    d.status !== "untradable" &&
+    d.netReturnPct !== null &&
+    Number.isFinite(d.netReturnPct);
+
   const bySystem: SystemReviewSummary[] = (
     ["short-term", "value-reval", "ai-industry", "chinext-20cm"] as SystemId[]
   ).map((sid) => {
     const rows = details.filter((d) => d.systemId === sid);
-    const verified = rows.filter((d) => d.status !== "pending_t1" && d.netReturnPct !== null);
+    const verified = rows.filter(isVerifiedDetail);
+    const untradable = rows.filter((d) => d.status === "untradable").length;
+    const pending = rows.filter((d) => d.status === "pending_t1").length;
     const wins = verified.filter((d) => (d.netReturnPct ?? 0) > 0);
     const hitTp = verified.filter((d) => d.status === "hit_take_profit").length;
     const hitSl = verified.filter((d) => d.status === "hit_stop_loss").length;
@@ -280,7 +414,8 @@ export async function generatePeriodReview(params: {
       title: SYSTEM_META[sid].shortTitle,
       totalPicks: rows.length,
       verifiedT1Count: verified.length,
-      pendingT1Count: rows.length - verified.length,
+      pendingT1Count: pending,
+      untradableCount: untradable,
       winCount: wins.length,
       hitTpCount: hitTp,
       hitSlCount: hitSl,
@@ -294,7 +429,9 @@ export async function generatePeriodReview(params: {
     };
   });
 
-  const verifiedAll = details.filter((d) => d.status !== "pending_t1" && d.netReturnPct !== null);
+  const verifiedAll = details.filter(isVerifiedDetail);
+  const untradableAll = details.filter((d) => d.status === "untradable").length;
+  const pendingAll = details.filter((d) => d.status === "pending_t1").length;
   const winsAll = verifiedAll.filter((d) => (d.netReturnPct ?? 0) > 0);
   const overallWinRatePct =
     verifiedAll.length > 0 ? round2((winsAll.length / verifiedAll.length) * 100) : null;
@@ -327,7 +464,7 @@ export async function generatePeriodReview(params: {
     );
   } else {
     conclusions.push(
-      `[K] 本周期共覆盖 ${dailyFiles.length} 个扫描日期（${scannedDates[0]} 至 ${scannedDates[scannedDates.length - 1]}），累计产出四大体系推荐 ${details.length} 条。`
+      `[K] 本周期共覆盖 ${dailyFiles.length} 个扫描日期（${scannedDates[0]} 至 ${scannedDates[scannedDates.length - 1]}），累计产出四大体系推荐 ${details.length} 条（真实行情最新交易日 ${latestMarketDate}）。`
     );
 
     if (topSectorMentions.length > 0) {
@@ -341,18 +478,18 @@ export async function generatePeriodReview(params: {
 
     if (verifiedAll.length === 0) {
       conclusions.push(
-        `[G] 截至最新交易日 ${latestMarketDate}，上述 ${details.length} 条记录均处于当日扫描、尚无后续 T+1 收盘价阶段，按规范不虚构盘中或事后收益。`
+        `[G] 截至真实最新交易日 ${latestMarketDate}，上述 ${details.length} 条记录中尚无已完成「T+1 开盘介入 → T+2 及以上合法卖出」的可成交结算样本（待验证 ${pendingAll} 条，不可成交 ${untradableAll} 条），按规范绝不拿 T0 收盘价或盘尾盯市虚构收益。`
       );
       suggestions.push(
-        "下一交易日收盘（18:00 与 21:00 定时扫描）后，系统将自动以真实次日及后续收盘价回填 T+1 胜率、触达止盈/止损率与扣费后净收益。"
+        "待后续交易日走完 T+1 开盘入场与 T+2 合法退出后，系统将自动以复权日线与分级交易摩擦成本（20–45 bps）回填真实胜率与净收益。"
       );
       suggestions.push(
         "当前建议优先关注跨 2–3 套体系共振标的，严格遵守预期买入区间下沿低吸、高开超上限不追的纪律。"
       );
-      dataGaps.push("尚需至少 1 个后续完整交易日收盘数据方可结算 T+1 实际收益");
+      dataGaps.push("尚需后续完整 T+1/T+2 交易日日线方可按真实 A 股 T+1 交收口径结算收益");
     } else {
       conclusions.push(
-        `[C] 已完成 T+1 实盘核验 ${verifiedAll.length} 条（另有 ${details.length - verifiedAll.length} 条待次日验证）：整体模拟胜率 ${overallWinRatePct}%，扣除 0.25% 成本后平均净收益 ${overallAvgNetReturnPct !== null && overallAvgNetReturnPct > 0 ? "+" : ""}${overallAvgNetReturnPct}%，触达预期止盈 ${hitTakeProfitTotal} 次、触发止损 ${hitStopLossTotal} 次。`
+        `[C] 已完成真实 T+1 实盘核验 ${verifiedAll.length} 条（另剔除不可成交 ${untradableAll} 条、待 T+2 结算 ${pendingAll} 条）：严格 T+1 开盘买入、复权扣除分级摩擦成本（20–45 bps）后胜率 ${overallWinRatePct}%，平均净收益 ${overallAvgNetReturnPct !== null && overallAvgNetReturnPct > 0 ? "+" : ""}${overallAvgNetReturnPct}%，触达预期止盈 ${hitTakeProfitTotal} 次、触发止损 ${hitStopLossTotal} 次。`
       );
 
       const rankedSystems = [...bySystem]
@@ -407,7 +544,8 @@ export async function generatePeriodReview(params: {
     scannedDates,
     totalPicks: details.length,
     verifiedT1Count: verifiedAll.length,
-    pendingT1Count: details.length - verifiedAll.length,
+    pendingT1Count: pendingAll,
+    untradableCount: untradableAll,
     overallWinRatePct,
     overallAvgNetReturnPct,
     hitTakeProfitTotal,

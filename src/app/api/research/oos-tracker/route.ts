@@ -17,7 +17,7 @@ export const dynamic = "force-dynamic";
 export const maxDuration = 60;
 
 /**
- * GET /api/research/oos-tracker?days=45
+ * GET /api/research/oos-tracker?days=60
  * 返回 Milestone 3 样本外实盘追踪报告：
  * - market_breadth_daily 每日全市场宽度与三级熔断日志
  * - core_pool vs radar_external A/B 对照统计
@@ -26,8 +26,8 @@ export const maxDuration = 60;
 export async function GET(request: Request) {
   try {
     const { searchParams } = new URL(request.url);
-    const daysRaw = Number(searchParams.get("days") ?? 45);
-    const days = Number.isFinite(daysRaw) ? Math.max(7, Math.min(180, daysRaw)) : 45;
+    const daysRaw = Number(searchParams.get("days") ?? 60);
+    const days = Number.isFinite(daysRaw) ? Math.max(7, Math.min(180, daysRaw)) : 60;
     const report = await getOosClosedLoopReport(days);
     return NextResponse.json(report, { headers: { "Cache-Control": "no-store" } });
   } catch (err) {
@@ -89,10 +89,10 @@ export async function POST(request: Request) {
     }
 
     if (action === "backfill" || action === "both") {
-      backfillResult = await backfillOosOutcomes({ lookbackDays: 21, maxSnapshots: 400 });
+      backfillResult = await backfillOosOutcomes({ lookbackDays: 35, maxSnapshots: 5000 });
     }
 
-    const report = await getOosClosedLoopReport(45);
+    const report = await getOosClosedLoopReport(60);
 
     return NextResponse.json(
       {

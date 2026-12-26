@@ -130,7 +130,7 @@ export async function GET(request: Request) {
         oosErrors.push(`freeze: ${msg}`);
         return null;
       }),
-      backfillOosOutcomes({ lookbackDays: 21, maxSnapshots: 400 }).catch((err) => {
+      backfillOosOutcomes({ lookbackDays: 35, maxSnapshots: 5000 }).catch((err) => {
         const msg = err instanceof Error ? err.message : String(err);
         console.error(`[cron/daily-scan] backfillOosOutcomes 失败: ${msg}`);
         oosErrors.push(`backfill: ${msg}`);

@@ -122,6 +122,65 @@ export async function supabaseRestSelect<T>(
 }
 
 /**
+ * 分页全量查询 Supabase PostgREST 表数据，彻底规避 PostgREST 默认 db-max-rows=1000 静默截断。
+ * 要求调用方在 baseQueryParams 中提供确定性 order=...（如 order=scan_date.desc,id.desc）。
+ * 若任意分页失败则返回 null（Fail-Closed，绝不拿半截分页伪装全量数据）。
+ */
+export async function supabaseRestSelectAll<T>(
+  table: string,
+  baseQueryParams: string,
+  options?: {
+    pageSize?: number;
+    maxRows?: number;
+    timeoutMs?: number;
+    fetchPageImpl?: (offset: number, limit: number) => Promise<T[] | null>;
+  }
+): Promise<T[] | null> {
+  const pageSize = Math.max(1, Math.min(1000, Math.round(options?.pageSize ?? 1000)));
+  const maxRows = Math.max(pageSize, Math.round(options?.maxRows ?? 10000));
+  const timeoutMs = options?.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+
+  // 移除调用方可能残留的 limit/offset 参数，由分页循环统一控制
+  const cleanedParts = baseQueryParams
+    .replace(/^\?/, "")
+    .split("&")
+    .filter((part) => part && !/^limit=/i.test(part) && !/^offset=/i.test(part));
+  const baseQs = cleanedParts.join("&");
+
+  const all: T[] = [];
+  let offset = 0;
+
+  while (all.length < maxRows) {
+    const remaining = maxRows - all.length;
+    const take = Math.min(pageSize, remaining);
+    const page = options?.fetchPageImpl
+      ? await options.fetchPageImpl(offset, take)
+      : await supabaseRestSelect<T>(
+          table,
+          `${baseQs ? `${baseQs}&` : ""}limit=${take}&offset=${offset}`,
+          timeoutMs
+        );
+
+    if (page === null) {
+      if (offset > 0) {
+        console.warn(
+          `[supabase] SELECT_ALL ${table} aborted at offset=${offset} due to page failure`
+        );
+      }
+      return null;
+    }
+
+    all.push(...page);
+    if (page.length < take) {
+      break;
+    }
+    offset += page.length;
+  }
+
+  return all;
+}
+
+/**
  * Upsert 写入 Supabase PostgREST 表；返回 true 表示云端落库成功，false 表示失败需降级。
  */
 export async function supabaseRestUpsert(
