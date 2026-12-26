@@ -12,11 +12,39 @@ import { getBeijingClockParts } from "@/lib/time/beijing";
 export type ScanSlotId = "18:00" | "21:00" | "manual";
 export type PersistenceBackend = "supabase" | "local_json" | "none";
 
-export interface DailyScanSlotRecord {
+export interface DailyScanVersionMeta {
+  versionId: string;
+  scanDate: string;
+  slot: ScanSlotId;
+  savedAt: string;
+  trigger: "scheduled" | "manual";
+  scannedValidCount: number;
+  catalogTotal: number;
+  coarseCandidateCount: number;
+  riskVetoedCount: number;
+  totalRecommended: number;
+  totalWatchCandidates: number;
+  isComplete: boolean;
+  scanMode: "full_market_2stage" | "dual_pool_legacy";
+}
+
+interface DailyScanStoredVersionEntry {
+  versionId: string;
   slot: ScanSlotId;
   savedAt: string;
   trigger: "scheduled" | "manual";
   data: MultiSystemRecommendationsResponse;
+}
+
+type StoredDailyScanPayload = MultiSystemRecommendationsResponse & {
+  versionHistory?: DailyScanStoredVersionEntry[];
+};
+
+export interface DailyScanSlotRecord {
+  slot: ScanSlotId;
+  savedAt: string;
+  trigger: "scheduled" | "manual";
+  data: StoredDailyScanPayload;
 }
 
 export interface DailyScanFile {
@@ -27,6 +55,8 @@ export interface DailyScanFile {
   storageBackend?: PersistenceBackend;
   persistedToCloud?: boolean;
   persistedToLocal?: boolean;
+  /** 若本次扫描结果不完整且云端已有完整快照，为防止残缺覆盖完整快照而跳过写库 */
+  skippedOverwriteBecauseIncomplete?: boolean;
 }
 
 export interface DailyScanDateSummary {
@@ -44,7 +74,7 @@ interface SupabaseDailyScanRow {
   trigger_type: "scheduled" | "manual";
   source_kind?: string;
   total_recommended?: number;
-  payload_json: MultiSystemRecommendationsResponse;
+  payload_json: StoredDailyScanPayload;
   saved_at: string;
 }
 
@@ -58,6 +88,155 @@ interface SupabaseDailyScanSummaryRow {
 
 const DAILY_SCANS_DIR = path.join(process.cwd(), "data", "research", "daily-scans");
 const VALID_SLOTS = new Set<ScanSlotId>(["18:00", "21:00", "manual"]);
+const MAX_VERSIONS_PER_SLOT = 5;
+
+export function stripDailyScanVersionHistory(
+  data: StoredDailyScanPayload | MultiSystemRecommendationsResponse
+): MultiSystemRecommendationsResponse {
+  const clone = { ...data } as StoredDailyScanPayload;
+  delete clone.versionHistory;
+  return clone;
+}
+
+export function isCompleteFullMarketDailyScan(
+  data: MultiSystemRecommendationsResponse | null | undefined
+): boolean {
+  if (!data?.fullMarketFunnel) return false;
+  return (
+    data.fullMarketFunnel.mode === "full_market_2stage" &&
+    Boolean(data.fullMarketFunnel.isComplete)
+  );
+}
+
+function countTotalWatchCandidates(data: MultiSystemRecommendationsResponse): number {
+  return (
+    (data.groups["short-term"]?.watchItems?.length ?? 0) +
+    (data.groups["value-reval"]?.watchItems?.length ?? 0) +
+    (data.groups["ai-industry"]?.watchItems?.length ?? 0) +
+    (data.groups["chinext-20cm"]?.watchItems?.length ?? 0)
+  );
+}
+
+function toVersionMeta(params: {
+  scanDate: string;
+  slot: ScanSlotId;
+  savedAt: string;
+  trigger: "scheduled" | "manual";
+  data: MultiSystemRecommendationsResponse;
+}): DailyScanVersionMeta {
+  const f = params.data.fullMarketFunnel;
+  const versionId = params.data.versionId || params.data.generatedAt || params.savedAt;
+  return {
+    versionId,
+    scanDate: params.scanDate,
+    slot: params.slot,
+    savedAt: params.savedAt,
+    trigger: params.trigger,
+    scannedValidCount: f?.scannedValidCount ?? params.data.universeTotal,
+    catalogTotal: f?.catalogTotal ?? params.data.universeTotal,
+    coarseCandidateCount: f?.coarseCandidateCount ?? params.data.universeTotal,
+    riskVetoedCount:
+      f?.riskVetoedCount ?? params.data.dualPoolSummary?.cninfoRiskVetoedCount ?? 0,
+    totalRecommended: countTotalRecommended(params.data),
+    totalWatchCandidates: countTotalWatchCandidates(params.data),
+    isComplete: f ? Boolean(f.isComplete) : false,
+    scanMode: f?.mode ?? "dual_pool_legacy",
+  };
+}
+
+export function listDailyScanVersionsForFile(file: DailyScanFile): DailyScanVersionMeta[] {
+  const dedup = new Map<string, DailyScanVersionMeta>();
+
+  for (const slotKey of Object.keys(file.slots) as ScanSlotId[]) {
+    const rec = file.slots[slotKey];
+    if (!rec?.data) continue;
+    const headData = stripDailyScanVersionHistory(rec.data);
+    const headMeta = toVersionMeta({
+      scanDate: file.date,
+      slot: rec.slot,
+      savedAt: rec.savedAt,
+      trigger: rec.trigger,
+      data: headData,
+    });
+    dedup.set(`${rec.slot}::${headMeta.versionId}`, headMeta);
+
+    for (const hist of rec.data.versionHistory ?? []) {
+      if (!hist?.data) continue;
+      const histClean = stripDailyScanVersionHistory(hist.data);
+      const histMeta = toVersionMeta({
+        scanDate: file.date,
+        slot: hist.slot ?? rec.slot,
+        savedAt: hist.savedAt,
+        trigger: hist.trigger ?? rec.trigger,
+        data: { ...histClean, versionId: hist.versionId },
+      });
+      const key = `${histMeta.slot}::${histMeta.versionId}`;
+      if (!dedup.has(key)) {
+        dedup.set(key, histMeta);
+      }
+    }
+  }
+
+  return Array.from(dedup.values()).sort((a, b) =>
+    a.savedAt < b.savedAt ? 1 : a.savedAt > b.savedAt ? -1 : 0
+  );
+}
+
+export function pickDailyScanVersionFromFile(
+  file: DailyScanFile,
+  options?: { slot?: ScanSlotId | null; versionId?: string | null }
+): {
+  slot: ScanSlotId;
+  versionId: string;
+  savedAt: string;
+  trigger: "scheduled" | "manual";
+  data: MultiSystemRecommendationsResponse;
+  isHistoricalVersion: boolean;
+} | null {
+  const wantedVersion = options?.versionId?.trim();
+  if (wantedVersion) {
+    for (const slotKey of Object.keys(file.slots) as ScanSlotId[]) {
+      const rec = file.slots[slotKey];
+      if (!rec?.data) continue;
+      const headVid = rec.data.versionId || rec.data.generatedAt || rec.savedAt;
+      if (headVid === wantedVersion) {
+        return {
+          slot: rec.slot,
+          versionId: headVid,
+          savedAt: rec.savedAt,
+          trigger: rec.trigger,
+          data: stripDailyScanVersionHistory(rec.data),
+          isHistoricalVersion: false,
+        };
+      }
+      const histHit = (rec.data.versionHistory ?? []).find(
+        (h) => h.versionId === wantedVersion
+      );
+      if (histHit) {
+        return {
+          slot: histHit.slot ?? rec.slot,
+          versionId: histHit.versionId,
+          savedAt: histHit.savedAt,
+          trigger: histHit.trigger ?? rec.trigger,
+          data: stripDailyScanVersionHistory(histHit.data),
+          isHistoricalVersion: true,
+        };
+      }
+    }
+  }
+
+  const picked = getPrimaryDataFromDailyFile(file, options?.slot);
+  if (!picked) return null;
+  const cleanData = stripDailyScanVersionHistory(picked.record.data);
+  return {
+    slot: picked.slot,
+    versionId: cleanData.versionId || cleanData.generatedAt || picked.record.savedAt,
+    savedAt: picked.record.savedAt,
+    trigger: picked.record.trigger,
+    data: cleanData,
+    isHistoricalVersion: false,
+  };
+}
 
 export function getDailyScanStorageBackend(): PersistenceBackend {
   return isSupabaseServerPersistenceConfigured() ? "supabase" : "local_json";
@@ -215,12 +394,72 @@ export async function saveDailyScanSnapshot(params: {
   slot: ScanSlotId;
   trigger: "scheduled" | "manual";
   data: MultiSystemRecommendationsResponse;
+  preventOverwriteCompleteWithIncomplete?: boolean;
 }): Promise<DailyScanFile> {
   const bj = getBeijingNowInfo();
   const dateStr = params.dateStr && isValidDateStr(params.dateStr) ? params.dateStr : bj.dateStr;
   const nowIso = new Date().toISOString();
+  const guardIncomplete = params.preventOverwriteCompleteWithIncomplete ?? true;
 
   const existing = await readDailyScanFile(dateStr);
+  const existingSlotRec = existing?.slots[params.slot];
+
+  // 完整性保护：若同日同槽位已有完整全市场快照，严禁被不完整扫描覆盖！
+  const incomingIsIncompleteFullMarket =
+    params.data.fullMarketFunnel?.mode === "full_market_2stage" &&
+    !params.data.fullMarketFunnel.isComplete;
+  if (
+    guardIncomplete &&
+    existing &&
+    existingSlotRec?.data &&
+    isCompleteFullMarketDailyScan(existingSlotRec.data) &&
+    incomingIsIncompleteFullMarket
+  ) {
+    return {
+      ...existing,
+      skippedOverwriteBecauseIncomplete: true,
+    };
+  }
+
+  const cleanIncoming: MultiSystemRecommendationsResponse = {
+    ...stripDailyScanVersionHistory(params.data),
+    versionId: params.data.versionId || params.data.generatedAt || nowIso,
+  };
+
+  // 构建同槽位历史版本链（最多保留最近 5 版，支持同日多次重扫版本回看）
+  const priorHistory: DailyScanStoredVersionEntry[] = [];
+  if (existingSlotRec?.data) {
+    const prevClean = stripDailyScanVersionHistory(existingSlotRec.data);
+    const prevVid =
+      prevClean.versionId || prevClean.generatedAt || existingSlotRec.savedAt;
+    if (prevVid !== cleanIncoming.versionId) {
+      priorHistory.push({
+        versionId: prevVid,
+        slot: existingSlotRec.slot,
+        savedAt: existingSlotRec.savedAt,
+        trigger: existingSlotRec.trigger,
+        data: prevClean,
+      });
+    }
+    for (const h of existingSlotRec.data.versionHistory ?? []) {
+      if (
+        h?.versionId &&
+        h.versionId !== cleanIncoming.versionId &&
+        !priorHistory.some((x) => x.versionId === h.versionId)
+      ) {
+        priorHistory.push({
+          ...h,
+          data: stripDailyScanVersionHistory(h.data),
+        });
+      }
+    }
+  }
+
+  const payloadToPersist: StoredDailyScanPayload = {
+    ...cleanIncoming,
+    versionHistory: priorHistory.slice(0, MAX_VERSIONS_PER_SLOT - 1),
+  };
+
   const next: DailyScanFile = {
     date: dateStr,
     updatedAt: nowIso,
@@ -231,7 +470,7 @@ export async function saveDailyScanSnapshot(params: {
         slot: params.slot,
         savedAt: nowIso,
         trigger: params.trigger,
-        data: params.data,
+        data: payloadToPersist,
       },
     },
   };
@@ -245,9 +484,9 @@ export async function saveDailyScanSnapshot(params: {
         scan_date: dateStr,
         slot: params.slot,
         trigger_type: params.trigger,
-        source_kind: params.data.dataSource.source,
-        total_recommended: countTotalRecommended(params.data),
-        payload_json: params.data,
+        source_kind: cleanIncoming.dataSource.source,
+        total_recommended: countTotalRecommended(cleanIncoming),
+        payload_json: payloadToPersist,
         saved_at: nowIso,
         updated_at: nowIso,
       },

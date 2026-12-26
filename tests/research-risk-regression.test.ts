@@ -19,9 +19,17 @@ import {
   evaluateValueTrapAndCashQuality,
 } from "@/lib/research/scorers";
 import {
+  coarseScreenFullMarketCandidates,
   evaluateShortTermSingleCandidate,
   type MultiSystemRecommendationsResponse,
 } from "@/lib/research/recommendation-engine";
+import {
+  isCompleteFullMarketDailyScan,
+  listDailyScanVersionsForFile,
+  pickDailyScanVersionFromFile,
+  type DailyScanFile,
+} from "@/lib/research/daily-scan-store";
+import type { RawMarketQuote } from "@/lib/research/full-market-scanner";
 import { RESEARCH_PROFILE_BY_CODE, type ResearchStockProfile } from "@/lib/research/universe";
 
 function makeStock(overrides: Partial<StockItem>): StockItem {
@@ -727,4 +735,526 @@ test("Case 6 [边界回归]: capTag 全覆盖互斥五分区、动态 52 周压�
   const now2140 = new Date("2026-12-25T21:40:00+08:00");
   assert.equal(isRiskCheckStale("2026-12-25T21:05:00+08:00", now2140).stale, true);
   assert.equal(isRiskCheckStale("2026-12-25T21:32:00+08:00", now2140).stale, false);
+});
+
+// ============================================================================
+// 用例 7：两阶段全市场漏斗 Stage-1 粗筛（剔除 ST/停牌/一字板/排雷黑名单 + 四大体系分流）
+// ============================================================================
+test("Case 7 [全市场两阶段漏斗]: Stage-1 粗筛正确剔除 ST/停牌/一字/黑名单并按四大体系分流保留核心池", () => {
+  const quotes: RawMarketQuote[] = [
+    // 1. 短线强动量主板股（应入 short-term）
+    {
+      code: "600111.SH",
+      symbol: "600111",
+      name: "稀土先锋",
+      board: "MAIN_SH",
+      latestPrice: 24.5,
+      prevClose: 23.0,
+      openPrice: 23.1,
+      highPrice: 24.8,
+      lowPrice: 22.9,
+      changePct: 6.52,
+      amplitude: 8.26,
+      turnoverAmountBillion: 12.6,
+      turnoverRatePct: 8.4,
+      peTtm: 35,
+      pb: 3.1,
+      floatCapBillion: 140,
+      totalCapBillion: 150,
+      isSt: false,
+      isSuspended: false,
+    },
+    // 2. 低估值中小盘右侧企稳（应入 value-reval）
+    {
+      code: "002111.SZ",
+      symbol: "002111",
+      name: "稳健装备",
+      board: "MAIN_SZ",
+      latestPrice: 15.2,
+      prevClose: 15.0,
+      openPrice: 15.05,
+      highPrice: 15.35,
+      lowPrice: 14.95,
+      changePct: 1.33,
+      amplitude: 2.67,
+      turnoverAmountBillion: 2.8,
+      turnoverRatePct: 2.1,
+      peTtm: 14.5,
+      pb: 1.8,
+      floatCapBillion: 88,
+      totalCapBillion: 95,
+      isSt: false,
+      isSuspended: false,
+    },
+    // 3. AI 算力/半导体产业股（应入 ai-industry）
+    {
+      code: "688111.SH",
+      symbol: "688111",
+      name: "光模块算力",
+      board: "KCB",
+      latestPrice: 82.0,
+      prevClose: 80.0,
+      openPrice: 80.5,
+      highPrice: 83.0,
+      lowPrice: 79.8,
+      changePct: 2.5,
+      amplitude: 4.0,
+      turnoverAmountBillion: 9.5,
+      turnoverRatePct: 4.2,
+      peTtm: 48,
+      pb: 5.6,
+      floatCapBillion: 180,
+      totalCapBillion: 220,
+      isSt: false,
+      isSuspended: false,
+    },
+    // 4. 创业板 20CM 活跃先锋（应入 chinext-20cm & short-term）
+    {
+      code: "300777.SZ",
+      symbol: "300777",
+      name: "创业板弹性",
+      board: "CYB",
+      latestPrice: 36.0,
+      prevClose: 30.0,
+      openPrice: 31.2,
+      highPrice: 36.0,
+      lowPrice: 30.8,
+      changePct: 20.0,
+      amplitude: 17.33,
+      turnoverAmountBillion: 11.4,
+      turnoverRatePct: 14.5,
+      peTtm: 42,
+      pb: 4.8,
+      floatCapBillion: 75,
+      totalCapBillion: 80,
+      isSt: false,
+      isSuspended: false,
+    },
+    // 5. ST 标的（必须剔除）
+    {
+      code: "000004.SZ",
+      symbol: "000004",
+      name: "*ST国华",
+      board: "MAIN_SZ",
+      latestPrice: 12.0,
+      prevClose: 11.4,
+      openPrice: 11.5,
+      highPrice: 12.0,
+      lowPrice: 11.4,
+      changePct: 5.26,
+      amplitude: 5.26,
+      turnoverAmountBillion: 4.2,
+      turnoverRatePct: 10.0,
+      peTtm: 15,
+      pb: 2.0,
+      floatCapBillion: 50,
+      totalCapBillion: 55,
+      isSt: true,
+      isSuspended: false,
+    },
+    // 6. 一字涨停不可成交（不得进入短线与创业板 20CM 粗筛）
+    {
+      code: "300999.SZ",
+      symbol: "300999",
+      name: "一字加速",
+      board: "CYB",
+      latestPrice: 24.0,
+      prevClose: 20.0,
+      openPrice: 24.0,
+      highPrice: 24.0,
+      lowPrice: 24.0,
+      changePct: 20.0,
+      amplitude: 0.0,
+      turnoverAmountBillion: 6.0,
+      turnoverRatePct: 5.0,
+      peTtm: 30,
+      pb: 4.2,
+      floatCapBillion: 80,
+      totalCapBillion: 90,
+      isSt: false,
+      isSuspended: false,
+    },
+    // 7. 排雷黑名单标的（必须跳过）
+    {
+      code: "600888.SH",
+      symbol: "600888",
+      name: "立案黑名单",
+      board: "MAIN_SH",
+      latestPrice: 18.0,
+      prevClose: 16.5,
+      openPrice: 16.8,
+      highPrice: 18.1,
+      lowPrice: 16.7,
+      changePct: 9.09,
+      amplitude: 8.48,
+      turnoverAmountBillion: 8.8,
+      turnoverRatePct: 11.0,
+      peTtm: 18,
+      pb: 2.2,
+      floatCapBillion: 70,
+      totalCapBillion: 75,
+      isSt: false,
+      isSuspended: false,
+    },
+  ];
+
+  const industryMap = new Map<string, string>([
+    ["688111.SH", "半导体"],
+    ["600111.SH", "小金属"],
+    ["002111.SZ", "通用设备"],
+    ["300777.SZ", "通信设备"],
+  ]);
+
+  const res = coarseScreenFullMarketCandidates({
+    allQuotes: quotes,
+    catalogTotal: 5225,
+    officialIndustryMap: industryMap,
+    chiNextScanCodes: new Set(["300777.SZ"]),
+    riskBlacklistCodes: new Set(["600888.SH"]),
+    radarSeedCodes: new Set(),
+    coreCodes: new Set(["600519.SH"]),
+  });
+
+  assert.equal(res.scannedValidCount, 6, "ST 股不计入有效非 ST 实扫家数");
+  assert.ok(res.selectedStage2Codes.includes("600519.SH"), "核心池代码必须无条件保留");
+  assert.ok(res.selectedStage2Codes.includes("600111.SH"), "短线强势标的应命中粗筛");
+  assert.ok(res.selectedStage2Codes.includes("002111.SZ"), "中小盘低估值应命中价值粗筛");
+  assert.ok(res.selectedStage2Codes.includes("688111.SH"), "AI/半导体应命中产业粗筛");
+  assert.ok(res.selectedStage2Codes.includes("300777.SZ"), "创业板 20CM 应命中粗筛");
+  assert.equal(res.selectedStage2Codes.includes("000004.SZ"), false, "ST 严禁入 Stage-2");
+  assert.equal(res.selectedStage2Codes.includes("300999.SZ"), false, "一字板严禁入短线/20CM粗筛");
+  assert.equal(res.selectedStage2Codes.includes("600888.SH"), false, "黑名单严禁入 Stage-2");
+  assert.ok(res.perSystemCoarseCounts["short-term"] >= 2);
+  assert.ok(res.perSystemCoarseCounts["value-reval"] >= 1);
+  assert.ok(res.perSystemCoarseCounts["ai-industry"] >= 1);
+  assert.ok(res.perSystemCoarseCounts["chinext-20cm"] >= 1);
+});
+
+// ============================================================================
+// 用例 8：Level 2 熔断解耦（正式建议严守 0 只，同时留存观察候选；排雷股严禁进观察候选）
+// ============================================================================
+test("Case 8 [熔断解耦与风控复检]: Level 2 熔断下策略达标股转入观察候选且正式为 null；排雷股绝不进观察候选", () => {
+  const strongStock = makeStock({
+    code: "300888.SZ",
+    symbol: "300888",
+    name: "硬核算力龙头",
+    board: "CYB",
+    latestPrice: 45.0,
+    changePct: 10.5,
+    amplitude: 12.4,
+    turnoverAmount: 18.5,
+    turnoverRate: 11.2,
+    marketCap: 120,
+    floatMarketCap: 95,
+    peTtm: 32,
+    pb: 4.1,
+    pcfTtm: 25,
+    high52w: 72,
+    low52w: 22,
+    sparkline5d: [38.0, 39.2, 40.1, 40.72, 45.0],
+  });
+  const prof: ResearchStockProfile = {
+    code: "300888.SZ",
+    name: "硬核算力龙头",
+    board: "CYB",
+    sector: "AI算力",
+    hypeLogic: "AI 算力核心主线放量突破",
+    structuralRisks: "短线波动风险",
+  };
+  const cleanAudit: StockRiskAuditResult = {
+    code: "300888.SZ",
+    status: "verified_clean",
+    riskCheckedAt: new Date().toISOString(),
+    riskEvents: [],
+  };
+
+  // 8a. Level 2 熔断开启：passed 必须为 false、item 必须为 null（正式仓位安全），但 blockedOnlyByCircuitBreaker=true 且输出 watchItem
+  const resBlocked = evaluateShortTermSingleCandidate({
+    stock: strongStock,
+    profile: prof,
+    riskAudit: cleanAudit,
+    financials: {
+      code: "300888.SZ",
+      ok: true,
+      reportPeriod: "2026三季报",
+      weightedAvgRoe: 18.2,
+      deductWeightedAvgRoe: 16.5,
+      grossMargin: 42.0,
+      netMargin: 19.8,
+      debtToAssetRatio: 31.0,
+    },
+    themeName: "AI算力与光通信",
+    themeStockCount: 6,
+    themeRank: 1,
+    isThemeEbbing: false,
+    rankInTheme: 0,
+    isMaxAmtInTheme: true,
+    detectedStage: "退潮期",
+    recommendedModes: ["M1", "M2"],
+    weightRegime: "divergence_repair",
+    weightRegimeLabel: "分歧/修复期权重",
+    effectiveMaxPosLabel: "0%（强制熔断空仓）",
+    largeCapAvgPct: -1.5,
+    smallCapAvgPct: -2.0,
+    sampleCircuitBreaker: true,
+    stageIsForcedEmpty: true,
+  });
+
+  assert.equal(resBlocked.passed, false, "Level 2 熔断期正式建议必须拦截");
+  assert.equal(resBlocked.item, null, "Level 2 熔断期正式 item 必须为 null");
+  assert.equal(resBlocked.positionRiskFactor, 0, "Level 2 熔断期正式仓位系数必须为 0");
+  assert.equal(resBlocked.blockedOnlyByCircuitBreaker, true);
+  assert.ok(resBlocked.watchItem, "策略达标但仅被 Level 2 熔断拦截时应输出观察候选 watchItem");
+  assert.equal(resBlocked.watchItem?.circuitBlockedByLevel, 2);
+  assert.equal(resBlocked.watchItem?.positionRiskFactor, 0);
+
+  // 8b. 若同时命中公告排雷，绝不可进入观察候选 watchItem！
+  const vetoedAudit: StockRiskAuditResult = {
+    code: "300888.SZ",
+    status: "risk_vetoed",
+    riskCheckedAt: new Date().toISOString(),
+    riskEvents: [
+      {
+        title: "关于收到证监会立案告知书的公告",
+        category: "regulatory_enforcement",
+        categoryLabel: "立案调查",
+        matchedKeyword: "立案告知书",
+        announcementDate: "2026-12-25",
+        pdfUrl: "https://example.com/a.pdf",
+      },
+    ],
+  };
+  const resVetoed = evaluateShortTermSingleCandidate({
+    stock: strongStock,
+    profile: prof,
+    riskAudit: vetoedAudit,
+    themeName: "AI算力与光通信",
+    themeStockCount: 6,
+    themeRank: 1,
+    isThemeEbbing: false,
+    rankInTheme: 0,
+    isMaxAmtInTheme: true,
+    detectedStage: "退潮期",
+    recommendedModes: ["M1", "M2"],
+    weightRegime: "divergence_repair",
+    weightRegimeLabel: "分歧/修复期权重",
+    effectiveMaxPosLabel: "0%（强制熔断空仓）",
+    largeCapAvgPct: -1.5,
+    smallCapAvgPct: -2.0,
+    sampleCircuitBreaker: true,
+    stageIsForcedEmpty: true,
+  });
+
+  assert.equal(resVetoed.passed, false);
+  assert.equal(resVetoed.blockedOnlyByCircuitBreaker, false);
+  assert.equal(resVetoed.watchItem, null, "公告排雷股绝不可混入观察候选");
+
+  // 8c. 增量风控复检必须同步撤销 watchItems 中命中新增利空的标的
+  const mockResp: MultiSystemRecommendationsResponse = {
+    generatedAt: "2026-12-26T10:00:00.000Z",
+    dataSource: {
+      source: "public_live",
+      requestedMode: "auto",
+      asOf: "2026-12-26T10:00:00.000Z",
+      asOfLabel: "2026-12-26 18:00",
+      marketStatusLabel: "盘后",
+      fallbackUsed: false,
+      fallbackReason: null,
+      requestId: null,
+      partialNotice: null,
+      totalCount: 5028,
+      thsEnvConfigured: true,
+    },
+    universeTotal: 150,
+    groups: {
+      "short-term": {
+        systemId: "short-term",
+        title: "最强交易机会 V1.1",
+        horizon: "1-5日",
+        focusSummary: "test",
+        scannedCount: 50,
+        items: [],
+        watchItems: [resBlocked.watchItem!],
+        rawMatchedCount: 1,
+        circuitBlockedCount: 1,
+        emptyReasonKind: "circuit_breaker_blocked",
+        methodologyNote: "test",
+      },
+      "value-reval": {
+        systemId: "value-reval",
+        title: "价值重估",
+        horizon: "3-12月",
+        focusSummary: "test",
+        scannedCount: 50,
+        items: [],
+        methodologyNote: "test",
+      },
+      "ai-industry": {
+        systemId: "ai-industry",
+        title: "AI新产业",
+        horizon: "3-36月",
+        focusSummary: "test",
+        scannedCount: 50,
+        items: [],
+        methodologyNote: "test",
+      },
+      "chinext-20cm": {
+        systemId: "chinext-20cm",
+        title: "创业板20CM",
+        horizon: "1-5日",
+        focusSummary: "test",
+        scannedCount: 50,
+        items: [],
+        methodologyNote: "test",
+      },
+    },
+    crossSystemResonances: [],
+    disclaimer: "test",
+  };
+  const rechecked = applyIncrementalRiskRecheckToRecommendations(
+    mockResp,
+    new Map([["300888.SZ", vetoedAudit]]),
+    "2026-12-26T14:00:00.000Z"
+  );
+  assert.equal(
+    rechecked.updated.groups["short-term"].watchItems?.[0]?.tradePlanRevoked,
+    true,
+    "增量风控复检必须同步撤销观察候选中的新增风险标的"
+  );
+});
+
+// ============================================================================
+// 用例 9：同日历史快照版本回看与完整性判定
+// ============================================================================
+test("Case 9 [快照版本与完整性]: listDailyScanVersionsForFile 与 pickDailyScanVersionFromFile 正确按时间戳切换版本", () => {
+  const baseResp = (
+    versionId: string,
+    scannedValidCount: number,
+    isComplete: boolean
+  ): MultiSystemRecommendationsResponse => ({
+    generatedAt: versionId,
+    versionId,
+    dataSource: {
+      source: "public_live",
+      requestedMode: "auto",
+      asOf: versionId,
+      asOfLabel: "2026-12-26 18:00",
+      marketStatusLabel: "盘后",
+      fallbackUsed: false,
+      fallbackReason: null,
+      requestId: null,
+      partialNotice: null,
+      totalCount: scannedValidCount,
+      thsEnvConfigured: true,
+    },
+    universeTotal: 150,
+    fullMarketFunnel: {
+      mode: "full_market_2stage",
+      catalogTotal: 5225,
+      scannedValidCount,
+      coarseCandidateCount: 165,
+      stage2EvaluatedCount: 148,
+      riskVetoedCount: 4,
+      riskUnavailableCount: 0,
+      scanDurationMs: 12400,
+      isComplete,
+      completenessReason: isComplete ? null : "不完整",
+      perSystemCoarseCounts: {
+        "short-term": 36,
+        "value-reval": 32,
+        "ai-industry": 32,
+        "chinext-20cm": 32,
+      },
+    },
+    groups: {
+      "short-term": {
+        systemId: "short-term",
+        title: "最强交易机会 V1.1",
+        horizon: "1-5日",
+        focusSummary: "test",
+        scannedCount: 36,
+        items: [],
+        watchItems: [],
+        methodologyNote: "test",
+      },
+      "value-reval": {
+        systemId: "value-reval",
+        title: "价值重估",
+        horizon: "3-12月",
+        focusSummary: "test",
+        scannedCount: 32,
+        items: [],
+        methodologyNote: "test",
+      },
+      "ai-industry": {
+        systemId: "ai-industry",
+        title: "AI新产业",
+        horizon: "3-36月",
+        focusSummary: "test",
+        scannedCount: 32,
+        items: [],
+        methodologyNote: "test",
+      },
+      "chinext-20cm": {
+        systemId: "chinext-20cm",
+        title: "创业板20CM",
+        horizon: "1-5日",
+        focusSummary: "test",
+        scannedCount: 32,
+        items: [],
+        methodologyNote: "test",
+      },
+    },
+    crossSystemResonances: [],
+    disclaimer: "test",
+  });
+
+  const v1 = baseResp("2026-12-26T10:00:00.000Z", 5020, true);
+  const v2 = baseResp("2026-12-26T13:00:00.000Z", 5035, true);
+  const incomplete = baseResp("2026-12-26T13:30:00.000Z", 2100, false);
+
+  assert.equal(isCompleteFullMarketDailyScan(v2), true);
+  assert.equal(isCompleteFullMarketDailyScan(incomplete), false);
+
+  const file: DailyScanFile = {
+    date: "2026-12-26",
+    updatedAt: "2026-12-26T13:00:00.000Z",
+    latestSlot: "21:00",
+    slots: {
+      "21:00": {
+        slot: "21:00",
+        savedAt: "2026-12-26T13:00:00.000Z",
+        trigger: "manual",
+        data: {
+          ...v2,
+          versionHistory: [
+            {
+              versionId: "2026-12-26T10:00:00.000Z",
+              slot: "21:00",
+              savedAt: "2026-12-26T10:00:00.000Z",
+              trigger: "manual",
+              data: v1,
+            },
+          ],
+        },
+      },
+    },
+  };
+
+  const versions = listDailyScanVersionsForFile(file);
+  assert.equal(versions.length, 2, "应列出主版本 + 历史版本共 2 条");
+  assert.equal(versions[0].versionId, "2026-12-26T13:00:00.000Z");
+  assert.equal(versions[1].versionId, "2026-12-26T10:00:00.000Z");
+
+  const pickedOld = pickDailyScanVersionFromFile(file, {
+    versionId: "2026-12-26T10:00:00.000Z",
+  });
+  assert.ok(pickedOld);
+  assert.equal(pickedOld?.isHistoricalVersion, true);
+  assert.equal(pickedOld?.data.fullMarketFunnel?.scannedValidCount, 5020);
+  assert.equal(
+    "versionHistory" in (pickedOld?.data as unknown as Record<string, unknown>),
+    false,
+    "返回给前端的数据必须剥离 versionHistory 避免体积膨胀"
+  );
 });

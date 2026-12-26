@@ -212,7 +212,7 @@ export interface FullMarketDiscoveryReport {
 export const FULL_MARKET_MIN_COVERAGE_RATIO = 0.9;
 export const CHINEXT_MIN_COVERAGE_RATIO = 0.85;
 
-interface CompactCodeRecord {
+export interface CompactCodeRecord {
   c: string;
   s: string;
   n: string;
@@ -272,7 +272,7 @@ function parseFinite(raw: string | undefined): number | null {
   return Number.isFinite(n) ? n : null;
 }
 
-async function loadAShareCatalog(): Promise<CompactCodeRecord[]> {
+export async function loadAShareCatalog(): Promise<CompactCodeRecord[]> {
   if (cachedCodes) return cachedCodes;
   const raw = await readFile(CODES_FILE, "utf-8");
   const parsed = JSON.parse(raw) as { items?: CompactCodeRecord[] };
@@ -847,7 +847,7 @@ async function fetchCninfoStatutoryEvents(
   };
 }
 
-function computeFullMarketBreadth(
+export function computeFullMarketBreadth(
   totalCatalog: number,
   quotes: RawMarketQuote[]
 ): FullMarketBreadth {
@@ -1016,7 +1016,7 @@ function computeFullMarketBreadth(
   };
 }
 
-function computeChiNextRealBreadth(
+export function computeChiNextRealBreadth(
   quotes: RawMarketQuote[],
   globalCircuitBreakerLevel: 0 | 1 | 2
 ): ChiNextFullMarketBreadth {

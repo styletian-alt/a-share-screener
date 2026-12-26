@@ -4,16 +4,20 @@ import React, { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import {
+  AlertTriangle,
   ArrowRight,
   Calendar,
   CalendarCheck2,
   CheckCircle2,
   ClipboardList,
   Clock,
+  Eye,
+  History,
   Layers,
   Loader2,
   Lock,
   RefreshCw,
+  ShieldAlert,
   ShieldCheck,
   Sparkles,
 } from "lucide-react";
@@ -64,15 +68,18 @@ export function ResearchHubView() {
 
   const rawUrlDate = searchParams.get("date")?.trim() ?? "";
   const urlDate = ISO_DATE_RE.test(rawUrlDate) ? rawUrlDate : "";
+  const urlVersion = searchParams.get("version")?.trim() ?? "";
 
   // URL ?date= 优先于全局状态，实现刷新保留与导航双向联动
   const activeQueryDate = urlDate || selectedResearchDate;
 
   const [selectedSlot, setSelectedSlot] = useState<ScanSlotId | "">("");
+  const [selectedVersion, setSelectedVersion] = useState<string>(urlVersion);
   const [selectedMonth, setSelectedMonth] = useState<string>(() =>
     activeQueryDate ? activeQueryDate.slice(0, 7) : getBeijingCurrentMonthStr()
   );
   const [activeTab, setActiveTab] = useState<SystemId | "all">("all");
+  const [viewMode, setViewMode] = useState<"formal" | "watch">("formal");
 
   // 周六复盘 / 自然月复盘抽屉状态
   const [reviewOpen, setReviewOpen] = useState(false);
@@ -80,20 +87,41 @@ export function ResearchHubView() {
   const [reviewError, setReviewError] = useState<string | null>(null);
   const [reviewReport, setReviewReport] = useState<PeriodReviewReport | null>(null);
 
-  const { data, loading, error, availableDates, reload } = useLiveRecommendations({
+  const {
+    data,
+    loading,
+    error,
+    rescanning,
+    rescanError,
+    rescanNotice,
+    cooldownSec,
+    availableDates,
+    rescanFullMarket,
+  } = useLiveRecommendations({
     date: activeQueryDate,
     slot: selectedSlot,
+    version: selectedVersion,
   });
 
   const effectiveDate = activeQueryDate || data?.selectedDate || "";
   const effectiveSlot = selectedSlot || data?.selectedSlot || "";
+  const effectiveVersion = selectedVersion || data?.selectedVersionId || "";
   const effectiveMonth = selectedMonth || (effectiveDate ? effectiveDate.slice(0, 7) : "");
   const slotsForDate = data?.slotsForDate ?? [];
+  const versionsForDate = data?.versionsForDate ?? [];
   const sourceBadge = data
     ? resolveDataSourceBadge(data.dataSource, data.selectedDate)
     : null;
   const storageBadge = data ? resolveStorageBackendBadge(data.storageBackend) : null;
   const riskCheckedLabel = formatBeijingTimestamp(data?.riskCheckedAt, { fallback: "" });
+
+  const funnel = data?.fullMarketFunnel ?? null;
+  const isCompleteFullMarket = Boolean(
+    funnel?.mode === "full_market_2stage" && funnel.isComplete
+  );
+  const isLegacyDualPool = Boolean(data && (!funnel || funnel.mode === "dual_pool_legacy"));
+  const rescanDisabled =
+    rescanning || loading || (cooldownSec > 0 && isCompleteFullMarket);
 
   // 将 URL 或后端解析出的最新交易日同步回全局状态，确保顶栏切换到「三池档案」时自动携带
   useEffect(() => {
@@ -107,19 +135,52 @@ export function ResearchHubView() {
     const clean = ISO_DATE_RE.test(nextDate) ? nextDate : "";
     setSelectedResearchDate(clean);
     setSelectedSlot("");
+    setSelectedVersion("");
     if (clean.length >= 7) setSelectedMonth(clean.slice(0, 7));
     router.replace(clean ? `/research?date=${encodeURIComponent(clean)}` : "/research", {
       scroll: false,
     });
   };
 
-  // 计算当日全部 4 大体系可入档推荐及尚未冻结数量
+  const handleVersionChange = (nextVersion: string) => {
+    setSelectedVersion(nextVersion);
+    if (effectiveDate) {
+      const sp = new URLSearchParams();
+      sp.set("date", effectiveDate);
+      if (nextVersion) sp.set("version", nextVersion);
+      router.replace(`/research?${sp.toString()}`, { scroll: false });
+    }
+  };
+
+  const handleTriggerFullMarketRescan = () => {
+    void rescanFullMarket({
+      force: true,
+      onCompleted: (payload) => {
+        setSelectedVersion("");
+        if (payload.selectedDate && ISO_DATE_RE.test(payload.selectedDate)) {
+          setSelectedResearchDate(payload.selectedDate);
+          router.replace(`/research?date=${encodeURIComponent(payload.selectedDate)}`, {
+            scroll: false,
+          });
+        }
+      },
+    });
+  };
+
+  // 计算当日全部 4 大体系正式可入档推荐及观察候选总数
   const dailyBatchStatus = useMemo(() => {
     if (!data || !effectiveDate) {
-      return { eligibleItems: [], unfrozenItems: [], frozenCountForDate: 0 };
+      return {
+        eligibleItems: [],
+        unfrozenItems: [],
+        frozenCountForDate: 0,
+        totalFormalCount: 0,
+        totalWatchCount: 0,
+      };
     }
-    const allItems = SYSTEM_ORDER.flatMap((sid) => data.groups[sid]?.items ?? []);
-    const eligibleItems = allItems.filter(isRecommendationEligibleForFreeze);
+    const allFormalItems = SYSTEM_ORDER.flatMap((sid) => data.groups[sid]?.items ?? []);
+    const allWatchItems = SYSTEM_ORDER.flatMap((sid) => data.groups[sid]?.watchItems ?? []);
+    const eligibleItems = allFormalItems.filter(isRecommendationEligibleForFreeze);
     const frozenKeySet = new Set<string>();
     let frozenCountForDate = 0;
 
@@ -135,7 +196,13 @@ export function ResearchHubView() {
       (item) => !frozenKeySet.has(`${item.code.toUpperCase()}::${item.systemId}`)
     );
 
-    return { eligibleItems, unfrozenItems, frozenCountForDate };
+    return {
+      eligibleItems,
+      unfrozenItems,
+      frozenCountForDate,
+      totalFormalCount: allFormalItems.length,
+      totalWatchCount: allWatchItems.length,
+    };
   }, [data, effectiveDate, snapshots]);
 
   const handleBatchFreeze = () => {
@@ -149,12 +216,12 @@ export function ResearchHubView() {
     const res = freezeSnapshotsBatch(drafts);
     if (res.added.length > 0) {
       showToast(
-        `已批量冻结 ${effectiveDate} 共 ${res.added.length} 只推荐入不可篡改档案${
+        `已批量冻结 ${effectiveDate} 共 ${res.added.length} 只正式推荐入不可篡改档案${
           res.skippedDuplicateCount > 0 ? `（跳过重复 ${res.skippedDuplicateCount} 只）` : ""
         }`
       );
     } else {
-      showToast(`${effectiveDate} 全部合规推荐均已冻结入档案`);
+      showToast(`${effectiveDate} 全部合规正式推荐均已冻结入档案`);
     }
   };
 
@@ -185,11 +252,23 @@ export function ResearchHubView() {
 
   const displayedItems = (() => {
     if (!data) return [];
+    if (viewMode === "watch") {
+      if (activeTab !== "all") {
+        return data.groups[activeTab]?.watchItems ?? [];
+      }
+      return SYSTEM_ORDER.flatMap((sid) => data.groups[sid]?.watchItems ?? []);
+    }
     if (activeTab !== "all") {
       return data.groups[activeTab]?.items ?? [];
     }
     return SYSTEM_ORDER.flatMap((sid) => (data.groups[sid]?.items ?? []).slice(0, 2));
   })();
+
+  const activeGroup = activeTab !== "all" ? data?.groups[activeTab] ?? null : null;
+  const activeTabWatchCount =
+    activeTab === "all"
+      ? dailyBatchStatus.totalWatchCount
+      : data?.groups[activeTab]?.watchItems?.length ?? 0;
 
   const archiveHref = effectiveDate
     ? `/archive?date=${encodeURIComponent(effectiveDate)}`
@@ -201,10 +280,10 @@ export function ResearchHubView() {
       <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
         <div>
           <h1 className="text-2xl font-bold tracking-tight text-slate-900">
-            四大选股体系 · 每日定时推荐与复盘
+            四大选股体系 · 全市场两阶段漏斗扫描与复盘
           </h1>
           <p className="mt-1 text-sm text-slate-600">
-            交易日北京时间 <strong>18:00 / 21:00</strong> 自动定时扫描归档 · 每周六自动复盘 · 支持自然月一键复盘与三池档案日期联动。
+            第一阶段全量粗筛沪深 <strong>~5,225 股</strong>，第二阶段对候选池执行四大体系精算、EV/凯利测算与 30 日法定公告排雷 · 支持 <strong>18:00 / 21:00</strong> 云端归档与熔断解耦对照。
           </p>
         </div>
 
@@ -237,7 +316,7 @@ export function ResearchHubView() {
         </div>
       </div>
 
-      {/* 日期选择 + 18:00/21:00 场次切换 + 自然月选择 + 批量冻结闭环工具条 */}
+      {/* 日期选择 + 历史快照版本 + 18:00/21:00 场次 + 全市场重扫工具条 */}
       <section className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white px-4 py-3 shadow-2xs">
         <div className="flex flex-wrap items-center gap-2.5">
           {/* 扫描日期选择 */}
@@ -263,10 +342,40 @@ export function ResearchHubView() {
             >
               {availableDates.map((d) => (
                 <option key={d.date} value={d.date}>
-                  {d.date}（{d.slots.join(" / ")} · {d.totalRecommended}只）
+                  {d.date}（{d.slots.join(" / ")} · 正式{d.totalRecommended}只）
                 </option>
               ))}
             </select>
+          ) : null}
+
+          {/* 同日历史快照版本下拉菜单 */}
+          {versionsForDate.length > 0 ? (
+            <label className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-xs">
+              <History className="h-3.5 w-3.5 text-indigo-700 shrink-0" />
+              <span className="font-semibold text-slate-600">历史快照版本</span>
+              <select
+                aria-label="选择历史快照版本"
+                value={effectiveVersion || versionsForDate[0]?.versionId || ""}
+                onChange={(e) => handleVersionChange(e.target.value)}
+                className="bg-transparent font-bold text-slate-800 focus:outline-none"
+              >
+                {versionsForDate.map((v) => (
+                  <option key={`${v.slot}-${v.versionId}`} value={v.versionId}>
+                    {formatBeijingTimestamp(v.savedAt, { includeDate: false })} ·{" "}
+                    {v.slot === "18:00"
+                      ? "18:00首扫"
+                      : v.slot === "21:00"
+                      ? "21:00复核"
+                      : "手动重扫"}{" "}
+                    ·{" "}
+                    {v.scanMode === "full_market_2stage"
+                      ? `${v.isComplete ? "✅" : "⚠️"}${v.scannedValidCount}/${v.catalogTotal}只`
+                      : `旧版${v.scannedValidCount}只`}{" "}
+                    (正{v.totalRecommended}/观{v.totalWatchCandidates})
+                  </option>
+                ))}
+              </select>
+            </label>
           ) : null}
 
           {/* 当日 18:00 / 21:00 场次切换 */}
@@ -277,7 +386,10 @@ export function ResearchHubView() {
                 <button
                   key={s}
                   type="button"
-                  onClick={() => setSelectedSlot(s)}
+                  onClick={() => {
+                    setSelectedSlot(s);
+                    setSelectedVersion("");
+                  }}
                   className={cn(
                     "rounded-lg px-2.5 py-1 font-semibold transition",
                     effectiveSlot === s
@@ -307,22 +419,58 @@ export function ResearchHubView() {
 
           <button
             type="button"
-            onClick={reload}
-            disabled={loading}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+            onClick={handleTriggerFullMarketRescan}
+            disabled={rescanDisabled}
+            className={cn(
+              "inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-bold shadow-2xs transition disabled:opacity-50",
+              !isCompleteFullMarket && data
+                ? "bg-amber-600 text-white hover:bg-amber-700"
+                : "bg-blue-700 text-white hover:bg-blue-800"
+            )}
           >
-            <RefreshCw className={cn("h-3.5 w-3.5", loading ? "animate-spin" : "")} />
-            立即刷新扫描
+            <RefreshCw className={cn("h-3.5 w-3.5", rescanning ? "animate-spin" : "")} />
+            {rescanning
+              ? "全市场扫描中 (5,225股)..."
+              : cooldownSec > 0 && isCompleteFullMarket
+              ? `冷却中 ${cooldownSec}s`
+              : isLegacyDualPool
+              ? "立即升级全市场扫描 (5,225股)"
+              : !isCompleteFullMarket && data
+              ? "补全重扫全市场 (5,225股)"
+              : "立即刷新扫描 (全市场5,225股)"}
           </button>
         </div>
       </section>
 
-      {/* 四大体系状态概览卡片 */}
+      {/* 全市场重扫成功 / 降级 / 失败反馈横幅 */}
+      {rescanNotice ? (
+        <div
+          className={cn(
+            "rounded-2xl border px-4 py-3 text-xs font-semibold",
+            rescanNotice.startsWith("⚠️")
+              ? "border-amber-300 bg-amber-50 text-amber-950"
+              : "border-emerald-200 bg-emerald-50 text-emerald-950"
+          )}
+        >
+          {rescanNotice}
+        </div>
+      ) : null}
+      {rescanError ? (
+        <div className="flex items-center gap-2 rounded-2xl border border-rose-300 bg-rose-50 px-4 py-3 text-xs font-semibold text-rose-900">
+          <ShieldAlert className="h-4 w-4 shrink-0 text-rose-700" />
+          <span>{rescanError}</span>
+        </div>
+      ) : null}
+
+      {/* 四大体系状态概览卡片（明确区分 正式建议 vs 熔断拦截观察候选 / 策略本身0命中） */}
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
         {SYSTEM_ORDER.map((sid) => {
           const m = SYSTEM_META[sid];
           const grp = data?.groups[sid];
+          const formalCount = grp?.items.length ?? 0;
+          const watchCount = grp?.watchItems?.length ?? 0;
           const isSelected = activeTab === sid;
+
           return (
             <div
               key={sid}
@@ -337,11 +485,58 @@ export function ResearchHubView() {
                   <span className="text-xs font-medium text-slate-500">{m.horizon}</span>
                 </div>
                 <div className="mt-3 flex items-baseline justify-between">
-                  <span className="text-sm font-semibold text-slate-700">当日推荐</span>
-                  <span className="text-2xl font-extrabold text-blue-700 tabular-nums">
-                    {loading ? "..." : `${grp?.items.length ?? 0} 只`}
+                  <span className="text-sm font-semibold text-slate-700">正式建议</span>
+                  <span
+                    className={cn(
+                      "text-2xl font-extrabold tabular-nums",
+                      formalCount > 0 ? "text-blue-700" : "text-slate-400"
+                    )}
+                  >
+                    {loading ? "..." : `${formalCount} 只`}
                   </span>
                 </div>
+
+                {/* 0 推荐根因或观察候选显式角标 */}
+                {!loading && grp ? (
+                  <div className="mt-2 min-h-[24px]">
+                    {grp.emptyReasonKind === "circuit_breaker_blocked" && watchCount > 0 ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setActiveTab(sid);
+                          setViewMode("watch");
+                        }}
+                        className="inline-flex items-center gap-1 rounded-lg border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-bold text-amber-900 hover:bg-amber-100"
+                      >
+                        <AlertTriangle className="h-3 w-3 shrink-0 text-amber-700" />
+                        被熔断拦截（原始命中 {watchCount} 只）→
+                      </button>
+                    ) : grp.emptyReasonKind === "no_strategy_match" ? (
+                      <span className="inline-flex items-center rounded-lg border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] font-semibold text-slate-600">
+                        策略本身无符合条件标的（原始 0 只）
+                      </span>
+                    ) : grp.emptyReasonKind === "risk_source_degraded" ? (
+                      <span className="inline-flex items-center rounded-lg border border-rose-200 bg-rose-50 px-2 py-0.5 text-[11px] font-semibold text-rose-800">
+                        风控源降级拦截（Fail-Closed）
+                      </span>
+                    ) : watchCount > 0 ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setActiveTab(sid);
+                          setViewMode("watch");
+                        }}
+                        className="inline-flex items-center gap-1 rounded-lg border border-amber-200 bg-amber-50/70 px-2 py-0.5 text-[11px] font-semibold text-amber-900 hover:bg-amber-100"
+                      >
+                        另有 {watchCount} 只观察候选 →
+                      </button>
+                    ) : (
+                      <span className="text-[11px] text-slate-500">
+                        一阶段粗筛 {grp.scannedCount} 只
+                      </span>
+                    )}
+                  </div>
+                ) : null}
               </div>
 
               <div className="mt-3 flex items-center justify-between border-t border-slate-100 pt-2.5 text-xs">
@@ -350,7 +545,7 @@ export function ResearchHubView() {
                   onClick={() => setActiveTab(isSelected ? "all" : sid)}
                   className="font-semibold text-blue-700 hover:underline"
                 >
-                  {isSelected ? "显示全部精选" : "只看本体系推荐"}
+                  {isSelected ? "显示全部精选" : "只看本体系"}
                 </button>
                 <Link
                   href={m.href}
@@ -365,7 +560,7 @@ export function ResearchHubView() {
         })}
       </div>
 
-      {/* 全市场 5,028 股真实宽度接管熔断 & 双池闭环状态条 */}
+      {/* 全市场两阶段漏斗真实口径 & 宽度熔断状态条 */}
       {data?.shortTermMarketContext?.breadthSource === "full_market_5200" ? (
         <section
           className={cn(
@@ -382,11 +577,18 @@ export function ResearchHubView() {
               全市场 {data.shortTermMarketContext.fullMarketMetrics?.totalActiveNonSt ?? 5000}+ 股真实宽度接管
             </span>
             <span className="font-bold">
-              Level {data.shortTermMarketContext.circuitBreakerLevel ?? 0} · {data.shortTermMarketContext.stage}（短线仓位上限 {data.shortTermMarketContext.maxPositionLabel}）
+              Level {data.shortTermMarketContext.circuitBreakerLevel ?? 0} · {data.shortTermMarketContext.stage}（短线正式仓位上限 {data.shortTermMarketContext.maxPositionLabel}）
             </span>
-            {data.dualPoolSummary ? (
+            {funnel?.mode === "full_market_2stage" ? (
+              <span className="font-semibold text-slate-800">
+                ｜ 全市场扫描 {funnel.scannedValidCount} / {funnel.catalogTotal} 只 · 粗筛候选{" "}
+                {funnel.coarseCandidateCount} 只 · 排雷拦截 {funnel.riskVetoedCount} 只
+              </span>
+            ) : data.dualPoolSummary ? (
               <span className="text-slate-700">
-                ｜ 双池同台：核心池 {data.dualPoolSummary.corePoolEvaluated} + 池外雷达 {data.dualPoolSummary.radarExternalEvaluated}（池外入选 {data.dualPoolSummary.radarExternalRecommended} 只，巨潮排雷拦截 {data.dualPoolSummary.cninfoRiskVetoedCount} 只）
+                ｜ 旧版双池快照：核心池 {data.dualPoolSummary.corePoolEvaluated} + 池外雷达{" "}
+                {data.dualPoolSummary.radarExternalEvaluated}（排雷拦截{" "}
+                {data.dualPoolSummary.cninfoRiskVetoedCount} 只）
               </span>
             ) : null}
           </div>
@@ -394,13 +596,13 @@ export function ResearchHubView() {
             href="/research/discovery"
             className="font-bold underline underline-offset-2 hover:opacity-80"
           >
-            查看 OOS 追踪与 A/B 闭环 →
+            查看全市场雷达与 OOS 闭环 →
           </Link>
         </section>
       ) : null}
 
-      {/* 跨模型共振条 */}
-      {data && data.crossSystemResonances.length > 0 ? (
+      {/* 跨模型共振条（仅基于正式建议） */}
+      {data && data.crossSystemResonances.length > 0 && viewMode === "formal" ? (
         <section className="rounded-2xl border border-indigo-200 bg-indigo-50/40 p-4">
           <div className="flex flex-wrap items-center gap-2 text-sm font-bold text-indigo-950">
             <Sparkles className="h-4.5 w-4.5 text-indigo-700" />
@@ -425,8 +627,52 @@ export function ResearchHubView() {
         </section>
       ) : null}
 
-      {/* 扫描结果操作栏：体系切换标签 + 一键批量冻结当日推荐 + 溯源状态 */}
-      <div className="space-y-2.5">
+      {/* 扫描结果操作栏：正式建议 / 观察候选 切换 + 体系标签 + 一键批量冻结 + 漏斗与云端状态 */}
+      <div className="space-y-3">
+        {/* 正式建议 vs 观察候选 主视角切换条 */}
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-slate-200 bg-slate-50/90 px-3.5 py-2.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setViewMode("formal")}
+              className={cn(
+                "inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-1.5 text-xs font-bold transition",
+                viewMode === "formal"
+                  ? "border-blue-700 bg-blue-700 text-white shadow-2xs"
+                  : "border-slate-200 bg-white text-slate-700 hover:bg-slate-100"
+              )}
+            >
+              <ShieldCheck className="h-3.5 w-3.5" />
+              正式建议（受熔断控制 · {dailyBatchStatus.totalFormalCount} 只）
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode("watch")}
+              className={cn(
+                "inline-flex items-center gap-1.5 rounded-xl border px-3.5 py-1.5 text-xs font-bold transition",
+                viewMode === "watch"
+                  ? "border-amber-600 bg-amber-600 text-white shadow-2xs"
+                  : "border-amber-200 bg-amber-50 text-amber-950 hover:bg-amber-100"
+              )}
+            >
+              <Eye className="h-3.5 w-3.5" />
+              观察候选（忽略熔断，仅看策略本身命中 · {dailyBatchStatus.totalWatchCount} 只）
+            </button>
+          </div>
+
+          {viewMode === "watch" ? (
+            <span className="text-xs font-semibold text-amber-900">
+              ⚠️ 仅展示被 Level 2 熔断/体制拦截但策略与公告排雷均达标的候选，严禁直接按正式仓位追高
+            </span>
+          ) : dailyBatchStatus.totalWatchCount > 0 ? (
+            <span className="text-xs font-medium text-slate-600">
+              短线/20CM 当前有{" "}
+              <strong className="text-amber-800">{dailyBatchStatus.totalWatchCount} 只</strong>{" "}
+              策略命中标的被熔断拦截，可切至「观察候选」复盘核验
+            </span>
+          ) : null}
+        </div>
+
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap gap-2">
             <button
@@ -439,27 +685,35 @@ export function ResearchHubView() {
                   : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
               )}
             >
-              全部精选（各体系前2）
+              {viewMode === "watch"
+                ? `全部观察候选（${dailyBatchStatus.totalWatchCount}）`
+                : "全部精选（各体系前2）"}
             </button>
-            {SYSTEM_ORDER.map((sid) => (
-              <button
-                key={sid}
-                type="button"
-                onClick={() => setActiveTab(sid)}
-                className={cn(
-                  "rounded-full border px-4 py-1.5 text-sm font-semibold transition",
-                  activeTab === sid
-                    ? "border-blue-700 bg-blue-700 text-white"
-                    : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
-                )}
-              >
-                {SYSTEM_META[sid].shortTitle}（{data?.groups[sid]?.items.length ?? 0}）
-              </button>
-            ))}
+            {SYSTEM_ORDER.map((sid) => {
+              const cnt =
+                viewMode === "watch"
+                  ? data?.groups[sid]?.watchItems?.length ?? 0
+                  : data?.groups[sid]?.items.length ?? 0;
+              return (
+                <button
+                  key={sid}
+                  type="button"
+                  onClick={() => setActiveTab(sid)}
+                  className={cn(
+                    "rounded-full border px-4 py-1.5 text-sm font-semibold transition",
+                    activeTab === sid
+                      ? "border-blue-700 bg-blue-700 text-white"
+                      : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
+                  )}
+                >
+                  {SYSTEM_META[sid].shortTitle}（{cnt}）
+                </button>
+              );
+            })}
           </div>
 
-          {/* 一键批量冻结当日推荐 */}
-          {data && dailyBatchStatus.eligibleItems.length > 0 ? (
+          {/* 一键批量冻结当日正式推荐 */}
+          {data && dailyBatchStatus.eligibleItems.length > 0 && viewMode === "formal" ? (
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
@@ -475,7 +729,7 @@ export function ResearchHubView() {
                 {dailyBatchStatus.unfrozenItems.length === 0 ? (
                   <>
                     <CheckCircle2 className="h-3.5 w-3.5" />
-                    当日推荐已全部入档（{dailyBatchStatus.eligibleItems.length}只）
+                    当日正式推荐已全部入档（{dailyBatchStatus.eligibleItems.length}只）
                   </>
                 ) : (
                   <>
@@ -497,12 +751,33 @@ export function ResearchHubView() {
           ) : null}
         </div>
 
+        {/* 真实扫描漏斗口径 + 数据源 + 风控 + 云端持久化状态栏 */}
         {data && sourceBadge && storageBadge ? (
-          <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-slate-500">
-            <span>
+          <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-slate-600">
+            <span className="font-semibold text-slate-800">
               {data.fromArchive ? "归档快照" : "实时扫描"} · {data.selectedDate ?? "--"}（
-              {data.selectedSlot ?? "--"}）· 扫描 {data.universeTotal} 只
+              {data.selectedSlot ?? "--"}）·{" "}
+              {funnel?.mode === "full_market_2stage"
+                ? `全市场扫描 ${funnel.scannedValidCount} / ${funnel.catalogTotal} 只 · 粗筛候选 ${funnel.coarseCandidateCount} 只 · 排雷拦截 ${funnel.riskVetoedCount} 只`
+                : `旧版双池扫描 ${data.universeTotal} 只`}
             </span>
+
+            {funnel?.mode === "full_market_2stage" ? (
+              funnel.isComplete ? (
+                <span className="rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-700">
+                  ✅ 全市场完整（{(funnel.scanDurationMs / 1000).toFixed(1)}s）
+                </span>
+              ) : (
+                <span className="rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-900">
+                  ⚠️ 快照不完整（{funnel.scannedValidCount}/{funnel.catalogTotal} 只），建议重扫补全
+                </span>
+              )
+            ) : (
+              <span className="rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-900">
+                ⚠️ 旧版非全市场快照，点击右上角重扫升级 5,225 股漏斗
+              </span>
+            )}
+
             <span
               className={cn(
                 "rounded-full border px-2 py-0.5 text-[11px] font-semibold",
@@ -560,19 +835,42 @@ export function ResearchHubView() {
       ) : displayedItems.length === 0 ? (
         <div className="rounded-2xl border border-dashed border-rose-300 bg-rose-50/40 p-10 text-center text-sm text-slate-700">
           <div className="font-bold text-rose-800">
-            {data?.shortTermMarketContext?.circuitBreakerTriggered
-              ? "当前市场触发 Level 2 空仓熔断防守（推荐列表为 0 只）"
-              : "当前筛选条件下暂无达标候选标的（0 只输出）"}
+            {viewMode === "watch"
+              ? activeTab !== "all"
+                ? `${SYSTEM_META[activeTab].shortTitle}：忽略熔断后策略本身亦无符合条件的标的（原始命中 0 只）`
+                : "忽略熔断后，当前暂无被熔断拦截的观察候选标的（0 只）"
+              : activeGroup?.emptyReasonKind === "circuit_breaker_blocked"
+              ? `${activeGroup.title}：正式建议为 0 只 — 被 Level 2 熔断/弱势体制拦截（原始命中 ${
+                  activeGroup.circuitBlockedCount ?? activeTabWatchCount
+                } 只）`
+              : activeGroup?.emptyReasonKind === "no_strategy_match"
+              ? `${activeGroup.title}：策略本身无符合条件标的（原始命中 0 只）`
+              : activeGroup?.emptyReasonKind === "risk_source_degraded"
+              ? `${activeGroup.title}：公告风控源降级拦截（Fail-Closed · 0 只输出）`
+              : data?.shortTermMarketContext?.circuitBreakerTriggered
+              ? "当前市场触发 Level 2 空仓熔断防守（正式推荐为 0 只）"
+              : "策略本身无符合条件标的（0 只输出）"}
           </div>
-          <p className="mt-1 text-xs text-slate-600">
-            严守空仓优先原则：当市场熔断、风控源异常拦截或无标的通过硬门控时，系统坚持 0 只输出，绝不凑数或用假数据兜底。
+          <p className="mt-1.5 text-xs text-slate-600">
+            {activeGroup?.emptyReasonDetail ??
+              "严守空仓优先原则：当市场触发熔断、公告风控异常或无标的满足策略量化门槛时，正式建议坚持 0 只输出，绝不凑数。"}
           </p>
+          {viewMode === "formal" && activeTabWatchCount > 0 ? (
+            <button
+              type="button"
+              onClick={() => setViewMode("watch")}
+              className="mt-4 inline-flex items-center gap-1.5 rounded-xl bg-amber-600 px-4 py-2 text-xs font-bold text-white shadow-2xs hover:bg-amber-700"
+            >
+              <Eye className="h-3.5 w-3.5" />
+              切换至「观察候选」查看这 {activeTabWatchCount} 只策略命中标的 →
+            </button>
+          ) : null}
         </div>
       ) : (
         <div className="space-y-4">
           {displayedItems.map((item) => (
             <RecommendationCard
-              key={item.id}
+              key={`${viewMode}-${item.id}`}
               item={item}
               showSystemBadge={activeTab === "all"}
               scanDate={effectiveDate}

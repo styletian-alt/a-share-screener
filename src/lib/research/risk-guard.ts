@@ -1039,6 +1039,9 @@ export function collectRecommendationCodes(
     for (const it of data.groups[sid]?.items ?? []) {
       codes.add(it.code.toUpperCase());
     }
+    for (const it of data.groups[sid]?.watchItems ?? []) {
+      codes.add(it.code.toUpperCase());
+    }
   }
   const ai = data.aiIndustryRankings;
   if (ai) {
@@ -1185,9 +1188,24 @@ export function applyIncrementalRiskRecheckToRecommendations(
       return res.nextItem;
     });
 
+    const nextWatchItems = grp.watchItems
+      ? grp.watchItems.map((item) => {
+          const codeKey = item.code.toUpperCase();
+          const res = applyRiskAuditToCardItem(item, auditMap.get(codeKey), riskCheckedAt);
+          if (res.outcome === "vetoed") {
+            blockedCodes.add(codeKey);
+          } else if (res.outcome === "degraded") {
+            blockedCodes.add(codeKey);
+            degradedCodes.add(codeKey);
+          }
+          return res.nextItem;
+        })
+      : undefined;
+
     nextGroups[sid] = {
       ...grp,
       items: nextItems,
+      ...(nextWatchItems ? { watchItems: nextWatchItems } : {}),
     };
   }
 

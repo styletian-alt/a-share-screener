@@ -17,6 +17,7 @@ import {
 import { SHORT_TERM_MODES } from "@/lib/research/catalog";
 import type {
   DailyScanDateSummary,
+  DailyScanVersionMeta,
   PersistenceBackend,
   ScanSlotId,
 } from "@/lib/research/daily-scan-store";
@@ -48,17 +49,28 @@ import { cn } from "@/lib/utils";
 export interface RecommendationsApiPayload extends MultiSystemRecommendationsResponse {
   selectedDate?: string;
   selectedSlot?: ScanSlotId;
+  selectedVersionId?: string;
   slotSavedAt?: string;
   slotsForDate?: ScanSlotId[];
+  versionsForDate?: DailyScanVersionMeta[];
   availableDates?: DailyScanDateSummary[];
   fromArchive?: boolean;
+  fromCache?: boolean;
+  cacheReason?: string;
+  cacheMessage?: string;
   storageBackend?: PersistenceBackend;
   persistedToCloud?: boolean;
+  persistedToLocal?: boolean;
+  skippedOverwriteBecauseIncomplete?: boolean;
+  scanStatus?: "success" | "incomplete" | "failed";
+  scanDurationMs?: number;
 }
 
-/** 客户端按 date+slot 缓存，避免切换四大子页面时重复等待拉取 */
+/** 客户端按 date+slot+version 缓存，避免切换四大子页面时重复等待拉取 */
 const recsCache = new Map<string, { payload: RecommendationsApiPayload; atMs: number }>();
 const CLIENT_CACHE_TTL_MS = 60_000;
+const RESCAN_COOLDOWN_SEC = 60;
+const RESCAN_COOLDOWN_STORAGE_KEY = "research_recs_rescan_cooldown_until_ms";
 
 function getFreshCachedPayload(cacheKey: string): RecommendationsApiPayload | null {
   const hit = recsCache.get(cacheKey);
@@ -68,6 +80,35 @@ function getFreshCachedPayload(cacheKey: string): RecommendationsApiPayload | nu
     return null;
   }
   return hit.payload;
+}
+
+function readCooldownRemainingSec(): number {
+  if (typeof window === "undefined") return 0;
+  try {
+    const raw = window.sessionStorage.getItem(RESCAN_COOLDOWN_STORAGE_KEY);
+    if (!raw) return 0;
+    const until = Number(raw);
+    if (!Number.isFinite(until)) return 0;
+    return Math.max(0, Math.ceil((until - Date.now()) / 1000));
+  } catch {
+    return 0;
+  }
+}
+
+function writeCooldownUntilSec(sec: number): void {
+  if (typeof window === "undefined") return;
+  try {
+    if (sec <= 0) {
+      window.sessionStorage.removeItem(RESCAN_COOLDOWN_STORAGE_KEY);
+    } else {
+      window.sessionStorage.setItem(
+        RESCAN_COOLDOWN_STORAGE_KEY,
+        String(Date.now() + sec * 1000)
+      );
+    }
+  } catch {
+    // 忽略隐私模式存储限制
+  }
 }
 
 function badgeClassByTone(tone: BadgeTone): string {
@@ -87,10 +128,12 @@ interface RecsFetchState {
 export function useLiveRecommendations(options?: {
   date?: string;
   slot?: ScanSlotId | "";
+  version?: string;
 }) {
   const dateParam = options?.date?.trim() ?? "";
   const slotParam = options?.slot ?? "";
-  const cacheKey = `${dateParam || "today"}::${slotParam || "default"}`;
+  const versionParam = options?.version?.trim() ?? "";
+  const cacheKey = `${dateParam || "today"}::${slotParam || "default"}::${versionParam || "latest"}`;
 
   // 每次渲染按当前 cacheKey 校验新鲜缓存，彻底消灭“切回已缓存日期不更新 / 切到新日期残留旧数据”的界面欺骗
   const cachedPayload = getFreshCachedPayload(cacheKey);
@@ -104,17 +147,41 @@ export function useLiveRecommendations(options?: {
   const [availableDates, setAvailableDates] = useState<DailyScanDateSummary[]>(
     () => cachedPayload?.availableDates ?? []
   );
+  const [rescanning, setRescanning] = useState(false);
+  const [rescanError, setRescanError] = useState<string | null>(null);
+  const [rescanNotice, setRescanNotice] = useState<string | null>(null);
+  const [cooldownSec, setCooldownSec] = useState(0);
+
+  // 客户端挂起后再恢复 sessionStorage 冷却倒计时，避免 SSR hydration mismatch 与同步 setState
+  useEffect(() => {
+    const t = window.setTimeout(() => {
+      const rem = readCooldownRemainingSec();
+      if (rem > 0) setCooldownSec(rem);
+    }, 0);
+    return () => window.clearTimeout(t);
+  }, []);
+
+  useEffect(() => {
+    if (cooldownSec <= 0) return;
+    const timer = window.setInterval(() => {
+      const rem = readCooldownRemainingSec();
+      setCooldownSec(rem);
+      if (rem <= 0) window.clearInterval(timer);
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [cooldownSec]);
 
   const buildUrl = useCallback(
     (force: boolean) => {
       const sp = new URLSearchParams();
       if (dateParam) sp.set("date", dateParam);
       if (slotParam) sp.set("slot", slotParam);
+      if (versionParam) sp.set("version", versionParam);
       if (force) sp.set("force", "true");
       const qs = sp.toString();
       return `/api/research/recommendations${qs ? `?${qs}` : ""}`;
     },
-    [dateParam, slotParam]
+    [dateParam, slotParam, versionParam]
   );
 
   useEffect(() => {
@@ -150,25 +217,86 @@ export function useLiveRecommendations(options?: {
     };
   }, [cacheKey, buildUrl]);
 
-  const reload = useCallback(async () => {
-    recsCache.delete(cacheKey);
-    setState({ key: cacheKey, data: null, loading: true, error: null });
-    try {
-      const res = await fetch(buildUrl(true), { cache: "no-store" });
-      const json = (await res.json()) as RecommendationsApiPayload & { error?: string };
-      if (json.availableDates) setAvailableDates(json.availableDates);
-      if (!res.ok || json.error) throw new Error(json.error || `HTTP ${res.status}`);
-      recsCache.set(cacheKey, { payload: json, atMs: Date.now() });
-      setState({ key: cacheKey, data: json, loading: false, error: null });
-    } catch (err) {
-      setState({
-        key: cacheKey,
-        data: null,
-        loading: false,
-        error: err instanceof Error ? err.message : "实时推荐加载失败",
-      });
-    }
-  }, [buildUrl, cacheKey]);
+  /**
+   * 通过 Next.js 服务端代理 POST /api/research/recommendations/rescan 触发真正的两阶段全市场（~5,225股）扫描并持久化至 Supabase：
+   * - 扫描期间保留上一条完整快照可见，失败时不清空界面；
+   * - 扫描完整成功后启动 60 秒前端防连点冷却；残缺或失败允许立即重试。
+   */
+  const rescanFullMarket = useCallback(
+    async (opts?: { force?: boolean; onCompleted?: (payload: RecommendationsApiPayload) => void }) => {
+      if (rescanning) return;
+      setRescanning(true);
+      setRescanError(null);
+      setRescanNotice(null);
+      try {
+        const res = await fetch("/api/research/recommendations/rescan", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          cache: "no-store",
+          body: JSON.stringify({
+            force: opts?.force ?? true,
+            slot: slotParam || undefined,
+          }),
+        });
+        const json = (await res.json().catch(() => ({}))) as RecommendationsApiPayload & {
+          error?: string;
+          retryAfterSec?: number;
+        };
+        if (json.availableDates) setAvailableDates(json.availableDates);
+        if (!res.ok || json.error) {
+          if (res.status === 429 && json.retryAfterSec) {
+            const wait = Math.min(60, Math.max(10, json.retryAfterSec));
+            writeCooldownUntilSec(wait);
+            setCooldownSec(wait);
+          }
+          throw new Error(json.error || `全市场扫描失败（HTTP ${res.status}）`);
+        }
+
+        // 清空旧客户端缓存并写入最新全市场扫描结果
+        recsCache.clear();
+        const nextKey = `${json.selectedDate || dateParam || "today"}::${json.selectedSlot || slotParam || "default"}::latest`;
+        recsCache.set(cacheKey, { payload: json, atMs: Date.now() });
+        recsCache.set(nextKey, { payload: json, atMs: Date.now() });
+        setState({ key: cacheKey, data: json, loading: false, error: null });
+
+        const funnel = json.fullMarketFunnel;
+        const durationSec = ((json.scanDurationMs ?? funnel?.scanDurationMs ?? 0) / 1000).toFixed(1);
+        if (json.fromCache && json.cacheMessage) {
+          setRescanNotice(json.cacheMessage);
+          writeCooldownUntilSec(RESCAN_COOLDOWN_SEC);
+          setCooldownSec(RESCAN_COOLDOWN_SEC);
+        } else if (json.skippedOverwriteBecauseIncomplete || (funnel && !funnel.isComplete)) {
+          setRescanNotice(
+            `⚠️ 本次扫描不完整（仅 ${funnel?.scannedValidCount ?? json.universeTotal} / ${
+              funnel?.catalogTotal ?? 5225
+            } 只），已按保护策略保留云端已有完整快照，建议稍后重试补全。`
+          );
+          writeCooldownUntilSec(0);
+          setCooldownSec(0);
+        } else {
+          setRescanNotice(
+            `✅ 全市场扫描成功：实扫 ${funnel?.scannedValidCount ?? json.universeTotal} / ${
+              funnel?.catalogTotal ?? 5225
+            } 只 · 粗筛候选 ${funnel?.coarseCandidateCount ?? json.universeTotal} 只 · 排雷拦截 ${
+              funnel?.riskVetoedCount ?? 0
+            } 只（耗时 ${durationSec}s · ${
+              json.persistedToCloud ? "已归档至 Supabase 云端" : "已更新本地快照"
+            }）`
+          );
+          writeCooldownUntilSec(RESCAN_COOLDOWN_SEC);
+          setCooldownSec(RESCAN_COOLDOWN_SEC);
+        }
+
+        opts?.onCompleted?.(json);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "全市场扫描请求失败";
+        setRescanError(`❌ 扫描失败（${msg}），当前继续展示上一条可用快照。`);
+      } finally {
+        setRescanning(false);
+      }
+    },
+    [cacheKey, dateParam, rescanning, slotParam]
+  );
 
   const effectiveData =
     cachedPayload ?? (state.key === cacheKey ? state.data : null);
@@ -185,8 +313,13 @@ export function useLiveRecommendations(options?: {
     data: effectiveData,
     loading: effectiveLoading,
     error: effectiveError,
+    rescanning,
+    rescanError,
+    rescanNotice,
+    cooldownSec,
     availableDates: effectiveData?.availableDates ?? availableDates,
-    reload: () => void reload(),
+    reload: () => void rescanFullMarket({ force: true }),
+    rescanFullMarket,
   };
 }
 
@@ -300,6 +433,7 @@ export function RecommendationCard({
       item.riskSourceStatus === "risk_vetoed" ||
       item.riskSourceStatus === "degraded_blocked"
   );
+  const isCircuitWatch = Boolean(item.circuitBlockedByLevel);
   const checkedAtLabel = formatBeijingTimestamp(item.riskCheckedAt);
   const finPeriodLabel =
     item.financialReportPeriod ||
@@ -313,6 +447,8 @@ export function RecommendationCard({
         "rounded-2xl border p-5 shadow-2xs transition",
         isRevokedOrBlocked
           ? "border-rose-300 bg-rose-50/30"
+          : isCircuitWatch
+          ? "border-amber-300 bg-amber-50/25 hover:border-amber-400"
           : "border-slate-200 bg-white hover:border-blue-300"
       )}
     >
@@ -334,9 +470,16 @@ export function RecommendationCard({
             </span>
             {showSystemBadge ? <SystemBadge systemId={item.systemId} /> : null}
             <PoolBadge pool={item.pool} />
+            {isCircuitWatch ? (
+              <span className="rounded-full border border-amber-400 bg-amber-100 px-2.5 py-0.5 text-[11px] font-bold text-amber-950">
+                {item.circuitBlockedByLevel === 2
+                  ? "观察候选 · 被 Level 2 熔断拦截"
+                  : "观察候选 · 警戒门槛收紧"}
+              </span>
+            ) : null}
             {item.sourceType === "radar_external" ? (
               <span className="rounded-full bg-emerald-700 px-2.5 py-0.5 text-[11px] font-bold text-white">
-                72股池外雷达新发现
+                {item.radarTag || "全市场漏斗新发现"}
               </span>
             ) : null}
           </div>
@@ -491,6 +634,14 @@ export function RecommendationCard({
           )}
         </div>
       </div>
+
+      {/* 熔断观察解耦提示条 */}
+      {isCircuitWatch && item.circuitBlockedReason ? (
+        <div className="mt-3 flex flex-wrap items-center gap-2 rounded-xl border border-amber-300 bg-amber-100/70 px-3.5 py-2 text-xs font-semibold text-amber-950">
+          <AlertTriangle className="h-4 w-4 shrink-0 text-amber-700" />
+          <span>{item.circuitBlockedReason}</span>
+        </div>
+      ) : null}
 
       {/* P1 风控透明化状态条：公告风控核验时间 + 风控源状态 + 同花顺财报报告期 */}
       <div
@@ -1040,20 +1191,46 @@ function ChiNextV11ContextBanner({ ctx }: { ctx: ChiNextMarketContext }) {
 export function SystemRecommendationsSection({ systemId }: { systemId: SystemId }) {
   const { selectedResearchDate, setSelectedResearchDate } = useAppState();
   const [selectedSlot, setSelectedSlot] = useState<ScanSlotId | "">("");
+  const [selectedVersion, setSelectedVersion] = useState<string>("");
   const [aiRankTab, setAiRankTab] = useState<AiRankTabId | "summary">("summary");
-  const { data, loading, error, availableDates, reload } = useLiveRecommendations({
+  const [viewMode, setViewMode] = useState<"formal" | "watch">("formal");
+  const {
+    data,
+    loading,
+    error,
+    rescanning,
+    rescanError,
+    rescanNotice,
+    cooldownSec,
+    availableDates,
+    rescanFullMarket,
+  } = useLiveRecommendations({
     date: selectedResearchDate,
     slot: selectedSlot,
+    version: selectedVersion,
   });
   const effectiveDate = selectedResearchDate || data?.selectedDate || "";
   const effectiveSlot = selectedSlot || data?.selectedSlot || "";
   const group = data?.groups[systemId];
   const slotsForDate = data?.slotsForDate ?? [];
+  const versionsForDate = data?.versionsForDate ?? [];
   const sourceBadge = data
     ? resolveDataSourceBadge(data.dataSource, data.selectedDate)
     : null;
+  const watchItems = group?.watchItems ?? [];
+  const supportsCircuitToggle =
+    systemId === "short-term" || systemId === "chinext-20cm" || watchItems.length > 0;
+  const isCompleteFullMarket = Boolean(
+    data?.fullMarketFunnel?.mode === "full_market_2stage" &&
+      data?.fullMarketFunnel?.isComplete
+  );
+  const rescanDisabled =
+    rescanning || loading || (cooldownSec > 0 && isCompleteFullMarket);
 
   const renderedItems = (() => {
+    if (viewMode === "watch" && supportsCircuitToggle) {
+      return watchItems;
+    }
     if (systemId === "ai-industry" && data?.aiIndustryRankings && aiRankTab !== "summary") {
       if (aiRankTab === "certainty") return data.aiIndustryRankings.certaintyTop;
       if (aiRankTab === "highOdds") return data.aiIndustryRankings.highOddsTop;
@@ -1069,8 +1246,10 @@ export function SystemRecommendationsSection({ systemId }: { systemId: SystemId 
         <div>
           <div className="flex flex-wrap items-center gap-2">
             <h2 className="text-lg font-bold text-slate-900">
-              {effectiveDate ? `${effectiveDate} 推荐标的` : "今日实时推荐标的"}（
-              {group ? group.items.length : "--"} 只）
+              {effectiveDate ? `${effectiveDate} ` : "今日"}
+              {viewMode === "watch" && supportsCircuitToggle
+                ? `观察候选（忽略熔断 · ${watchItems.length} 只）`
+                : `正式建议（${group ? group.items.length : "--"} 只）`}
             </h2>
             {data && sourceBadge ? (
               <span
@@ -1084,6 +1263,14 @@ export function SystemRecommendationsSection({ systemId }: { systemId: SystemId 
                 {data.selectedSlot ? ` (${data.selectedSlot})` : ""}
               </span>
             ) : null}
+            {data?.fullMarketFunnel?.mode === "full_market_2stage" ? (
+              <span className="rounded-full border border-indigo-200 bg-indigo-50 px-2.5 py-0.5 text-xs font-semibold text-indigo-800">
+                全市场扫描 {data.fullMarketFunnel.scannedValidCount} /{" "}
+                {data.fullMarketFunnel.catalogTotal} 只 · 粗筛候选{" "}
+                {data.fullMarketFunnel.coarseCandidateCount} 只 · 排雷拦截{" "}
+                {data.fullMarketFunnel.riskVetoedCount} 只
+              </span>
+            ) : null}
             {sourceBadge?.staleWarning ? (
               <span className="rounded-full border border-amber-300 bg-amber-50 px-2.5 py-0.5 text-xs font-semibold text-amber-900">
                 {sourceBadge.staleWarning}
@@ -1091,7 +1278,7 @@ export function SystemRecommendationsSection({ systemId }: { systemId: SystemId 
             ) : null}
           </div>
           <p className="mt-1 text-sm text-slate-600">
-            {group?.focusSummary ?? "正在基于同花顺实时行情扫描本体系符合条件标的..."}
+            {group?.focusSummary ?? "正在基于两阶段全市场漏斗扫描本体系符合条件标的..."}
           </p>
         </div>
 
@@ -1105,6 +1292,7 @@ export function SystemRecommendationsSection({ systemId }: { systemId: SystemId 
               onChange={(e) => {
                 setSelectedResearchDate(e.target.value);
                 setSelectedSlot("");
+                setSelectedVersion("");
               }}
               className="bg-transparent text-sm font-medium text-slate-800 focus:outline-none"
             />
@@ -1117,12 +1305,30 @@ export function SystemRecommendationsSection({ systemId }: { systemId: SystemId 
               onChange={(e) => {
                 setSelectedResearchDate(e.target.value);
                 setSelectedSlot("");
+                setSelectedVersion("");
               }}
               className="rounded-xl border border-slate-200 bg-white px-2.5 py-2 text-xs font-medium text-slate-700"
             >
               {availableDates.map((d) => (
                 <option key={d.date} value={d.date}>
                   {d.date}（{d.slots.join("/")}）
+                </option>
+              ))}
+            </select>
+          ) : null}
+
+          {versionsForDate.length > 0 ? (
+            <select
+              aria-label="历史快照版本"
+              value={selectedVersion || data?.selectedVersionId || versionsForDate[0]?.versionId || ""}
+              onChange={(e) => setSelectedVersion(e.target.value)}
+              className="rounded-xl border border-slate-200 bg-white px-2.5 py-2 text-xs font-medium text-slate-700"
+            >
+              {versionsForDate.map((v) => (
+                <option key={`${v.slot}-${v.versionId}`} value={v.versionId}>
+                  {formatBeijingTimestamp(v.savedAt, { includeDate: false })} · {v.slot} ·{" "}
+                  {v.scannedValidCount}/{v.catalogTotal}只（正{v.totalRecommended}/观
+                  {v.totalWatchCandidates}）
                 </option>
               ))}
             </select>
@@ -1135,7 +1341,10 @@ export function SystemRecommendationsSection({ systemId }: { systemId: SystemId 
                 <button
                   key={s}
                   type="button"
-                  onClick={() => setSelectedSlot(s)}
+                  onClick={() => {
+                    setSelectedSlot(s);
+                    setSelectedVersion("");
+                  }}
                   className={cn(
                     "rounded-lg px-2 py-0.5 font-semibold",
                     (selectedSlot || data?.selectedSlot) === s
@@ -1151,15 +1360,74 @@ export function SystemRecommendationsSection({ systemId }: { systemId: SystemId 
 
           <button
             type="button"
-            onClick={reload}
-            disabled={loading}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-sm font-semibold text-slate-700 hover:bg-slate-100 disabled:opacity-50"
+            onClick={() =>
+              void rescanFullMarket({
+                force: true,
+                onCompleted: () => setSelectedVersion(""),
+              })
+            }
+            disabled={rescanDisabled}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-blue-200 bg-blue-50 px-3.5 py-2 text-sm font-semibold text-blue-800 hover:bg-blue-100 disabled:opacity-50"
           >
-            <RefreshCw className={cn("h-4 w-4", loading ? "animate-spin" : "")} />
-            重新扫描
+            <RefreshCw className={cn("h-4 w-4", rescanning ? "animate-spin" : "")} />
+            {rescanning
+              ? "全市场扫描中..."
+              : cooldownSec > 0 && isCompleteFullMarket
+              ? `冷却中 ${cooldownSec}s`
+              : !isCompleteFullMarket && data
+              ? "补全全市场重扫"
+              : "全市场重扫"}
           </button>
         </div>
       </div>
+
+      {rescanNotice ? (
+        <div className="rounded-xl border border-emerald-200 bg-emerald-50/80 px-4 py-2.5 text-xs font-semibold text-emerald-900">
+          {rescanNotice}
+        </div>
+      ) : null}
+      {rescanError ? (
+        <div className="rounded-xl border border-rose-300 bg-rose-50 px-4 py-2.5 text-xs font-semibold text-rose-900">
+          {rescanError}
+        </div>
+      ) : null}
+
+      {/* 熔断解耦双视角切换（正式建议 vs 观察候选） */}
+      {supportsCircuitToggle && data ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border border-slate-200 bg-slate-50/80 px-4 py-2.5">
+          <div className="inline-flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setViewMode("formal")}
+              className={cn(
+                "rounded-full border px-3.5 py-1 text-xs font-bold transition",
+                viewMode === "formal"
+                  ? "border-blue-700 bg-blue-700 text-white"
+                  : "border-slate-200 bg-white text-slate-700 hover:bg-slate-100"
+              )}
+            >
+              正式建议（受熔断控制 · {group?.items.length ?? 0}）
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode("watch")}
+              className={cn(
+                "rounded-full border px-3.5 py-1 text-xs font-bold transition",
+                viewMode === "watch"
+                  ? "border-amber-600 bg-amber-600 text-white"
+                  : "border-amber-200 bg-amber-50 text-amber-900 hover:bg-amber-100"
+              )}
+            >
+              观察候选（忽略熔断，仅看策略本身命中 · {watchItems.length}）
+            </button>
+          </div>
+          {group?.emptyReasonDetail ? (
+            <span className="text-xs font-semibold text-rose-800">
+              {group.emptyReasonDetail}
+            </span>
+          ) : null}
+        </div>
+      ) : null}
 
       {systemId === "short-term" && data?.shortTermMarketContext ? (
         <ShortTermV11ContextBanner ctx={data.shortTermMarketContext} />
@@ -1191,19 +1459,35 @@ export function SystemRecommendationsSection({ systemId }: { systemId: SystemId 
       ) : renderedItems.length === 0 ? (
         <div className="rounded-2xl border border-dashed border-rose-300 bg-rose-50/40 p-8 text-center text-sm text-slate-700">
           <div className="font-bold text-rose-800">
-            {systemId === "short-term" && data?.shortTermMarketContext?.circuitBreakerTriggered
-              ? "已触发空仓熔断防守（推荐列表为 0 只）"
-              : "当前筛选条件下暂无达标候选标的（0 只输出）"}
+            {viewMode === "watch"
+              ? "忽略熔断后，策略本身亦无符合条件的观察候选（原始命中 0 只）"
+              : group?.emptyReasonKind === "circuit_breaker_blocked"
+              ? `正式建议为 0 只：被 Level 2 熔断/弱势体制拦截（原始策略命中 ${
+                  group.circuitBlockedCount ?? watchItems.length
+                } 只）`
+              : group?.emptyReasonKind === "risk_source_degraded"
+              ? "公告风控源不可用，已按 Fail-Closed 拦截全部候选（0 只输出）"
+              : "策略本身无符合条件标的（原始命中 0 只）"}
           </div>
           <p className="mt-1 text-xs text-slate-600">
-            严守空仓优先原则与规范第 11 条：情绪退潮、触发熔断或未通过实证/价值陷阱门控时允许输出为空，严禁凑数。
+            {group?.emptyReasonDetail ??
+              "严守空仓优先原则与规范第 11 条：情绪退潮、触发熔断或未通过实证/价值陷阱门控时允许输出为空，严禁凑数。"}
           </p>
+          {viewMode === "formal" && watchItems.length > 0 ? (
+            <button
+              type="button"
+              onClick={() => setViewMode("watch")}
+              className="mt-3 inline-flex items-center gap-1.5 rounded-xl bg-amber-600 px-4 py-2 text-xs font-bold text-white shadow-2xs hover:bg-amber-700"
+            >
+              切换查看「观察候选」（{watchItems.length} 只策略命中标的） →
+            </button>
+          ) : null}
         </div>
       ) : (
         <div className="space-y-4">
           {renderedItems.map((item) => (
             <RecommendationCard
-              key={item.id}
+              key={`${viewMode}-${item.id}`}
               item={item}
               scanDate={effectiveDate}
               scanSlot={effectiveSlot}
