@@ -11,6 +11,7 @@ import {
   Radar,
   RefreshCw,
   Settings2,
+  Timer,
   TrendingUp,
 } from "lucide-react";
 import { useAppState } from "./AppStateProvider";
@@ -18,7 +19,7 @@ import { StockDetailSheet } from "./StockDetailSheet";
 import { DataSettingsSheet } from "./DataSettingsSheet";
 import { cn } from "@/lib/utils";
 
-type NavAccent = "brand" | "emerald" | "violet";
+type NavAccent = "brand" | "amber" | "emerald" | "violet";
 
 const NAV_ITEMS: ReadonlyArray<{
   href: string;
@@ -28,6 +29,7 @@ const NAV_ITEMS: ReadonlyArray<{
   accent: NavAccent;
 }> = [
   { href: "/research", label: "四大投研", shortLabel: "投研", icon: Compass, accent: "brand" },
+  { href: "/auction", label: "竞价决断", shortLabel: "竞价", icon: Timer, accent: "amber" },
   { href: "/archive", label: "三池档案", shortLabel: "档案", icon: Lock, accent: "brand" },
   { href: "/high-dividend", label: "高股息", shortLabel: "高股息", icon: Coins, accent: "brand" },
   {
@@ -77,6 +79,11 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   };
 
   const getDesktopNavStyle = (accent: NavAccent, active: boolean) => {
+    if (accent === "amber") {
+      return active
+        ? "bg-amber-50 text-amber-800"
+        : "text-slate-600 hover:bg-amber-50/70 hover:text-amber-900";
+    }
     if (accent === "emerald") {
       return active
         ? "bg-emerald-50 text-emerald-700"
@@ -93,6 +100,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   };
 
   const getMobileNavActiveColor = (accent: NavAccent) => {
+    if (accent === "amber") return "text-amber-700";
     if (accent === "emerald") return "text-emerald-700";
     if (accent === "violet") return "text-violet-700";
     return "text-[var(--brand)]";
@@ -156,7 +164,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             </button>
           </div>
 
-          {/* 桌面端统一单行主导航：四大投研 | 三池档案 | 高股息 | 全市场雷达 | 新高审计 */}
+          {/* 桌面端统一单行主导航：四大投研 | 竞价决断 | 三池档案 | 高股息 | 全市场雷达 | 新高审计 */}
           <nav aria-label="主导航" className="hidden items-center gap-1 md:flex">
             {NAV_ITEMS.map((item) => {
               const Icon = item.icon;
@@ -167,13 +175,18 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                   href={resolveNavHref(item.href)}
                   aria-current={active ? "page" : undefined}
                   className={cn(
-                    "inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-2 text-[14px] font-semibold transition lg:px-3.5 lg:text-[15px]",
+                    "inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-2 text-[14px] font-semibold transition lg:px-3 lg:text-[14.5px]",
                     getDesktopNavStyle(item.accent, active)
                   )}
                 >
                   <Icon className="h-4 w-4 shrink-0" />
                   <span>{item.label}</span>
-                  {item.accent === "emerald" ? (
+                  {item.accent === "amber" ? (
+                    <span
+                      aria-hidden="true"
+                      className="h-1.5 w-1.5 rounded-full bg-amber-500"
+                    />
+                  ) : item.accent === "emerald" ? (
                     <span
                       aria-hidden="true"
                       className="h-1.5 w-1.5 rounded-full bg-emerald-500"
@@ -224,12 +237,12 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </footer>
       </main>
 
-      {/* 手机端底部 5 Tab 导航 */}
+      {/* 手机端底部 6 Tab 导航 */}
       <nav
         aria-label="移动端主导航"
         className="fixed inset-x-0 bottom-0 z-30 border-t border-[var(--border-subtle)] bg-white/95 backdrop-blur-md pb-safe md:hidden"
       >
-        <div className="grid grid-cols-5">
+        <div className="grid grid-cols-6">
           {NAV_ITEMS.map((item) => {
             const Icon = item.icon;
             const active = isNavItemActive(item.href);
@@ -245,7 +258,12 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               >
                 <span className="relative">
                   <Icon className="h-5 w-5" strokeWidth={active ? 2.3 : 1.9} />
-                  {item.accent === "emerald" ? (
+                  {item.accent === "amber" ? (
+                    <span
+                      aria-hidden="true"
+                      className="absolute -right-1 -top-0.5 h-1.5 w-1.5 rounded-full bg-amber-500"
+                    />
+                  ) : item.accent === "emerald" ? (
                     <span
                       aria-hidden="true"
                       className="absolute -right-1 -top-0.5 h-1.5 w-1.5 rounded-full bg-emerald-500"
