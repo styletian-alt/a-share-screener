@@ -14,7 +14,7 @@ import { generateMultiSystemRecommendations } from "@/lib/research/recommendatio
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
-export const maxDuration = 60;
+export const maxDuration = 300;
 
 /**
  * GET /api/research/oos-tracker?days=60

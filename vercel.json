@@ -16,8 +16,8 @@
       "schedule": "0 13 * * 1-5"
     },
     {
-      "path": "/api/cron/risk-recheck?slot=21:30",
-      "schedule": "30 13 * * 1-5"
+      "path": "/api/cron/risk-recheck?slot=22:00",
+      "schedule": "0 14 * * 1-5"
     },
     {
       "path": "/api/cron/weekly-review",

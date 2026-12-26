@@ -53,41 +53,47 @@ export function parseDataMode(raw: string | undefined | null): DataMode {
   return raw?.trim().toLowerCase() === "mock" ? "mock" : "auto";
 }
 
+function readNonEmptyEnv(key: string): string | undefined {
+  const raw = process.env[key];
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
+}
+
 export function readThsServerConfig(): ResolvedThsServerConfig {
-  const authMode = parseAuthMode(process.env.THS_AUTH_MODE);
-  const envBaseUrl = (process.env.THS_API_BASE_URL ?? "").trim().replace(/\/+$/, "");
+  const authMode = parseAuthMode(readNonEmptyEnv("THS_AUTH_MODE"));
+  const envBaseUrl = (readNonEmptyEnv("THS_API_BASE_URL") ?? "").replace(/\/+$/, "");
   // 官方 fuyao 模式下若未显式填写 Base URL，默认使用 https://fuyao.aicubes.cn
   const baseUrl = envBaseUrl || (authMode === "fuyao" ? FUYAO_DEFAULT_BASE_URL : "");
 
   const defaultQuotesPath =
     authMode === "fuyao" ? FUYAO_PRICES_SNAPSHOT_PATH : "/api/v1/quotes";
-  const quotesPathRaw = (process.env.THS_API_QUOTES_PATH ?? defaultQuotesPath).trim();
+  const quotesPathRaw = readNonEmptyEnv("THS_API_QUOTES_PATH") ?? defaultQuotesPath;
   const quotesPath = quotesPathRaw.startsWith("/") ? quotesPathRaw : `/${quotesPathRaw}`;
 
-  const tokenPathRaw = (process.env.THS_API_TOKEN_PATH ?? "/api/v1/get_access_token").trim();
+  const tokenPathRaw = readNonEmptyEnv("THS_API_TOKEN_PATH") ?? "/api/v1/get_access_token";
   const tokenPath = tokenPathRaw.startsWith("/") ? tokenPathRaw : `/${tokenPathRaw}`;
 
   const defaultHeader = authMode === "fuyao" ? "X-api-key" : "X-API-Key";
-  const authHeaderName =
-    (process.env.THS_API_AUTH_HEADER ?? defaultHeader).trim() || defaultHeader;
+  const authHeaderName = readNonEmptyEnv("THS_API_AUTH_HEADER") ?? defaultHeader;
 
-  // 兼容官方仓库推荐的 HITHINK_FINANCE_API_KEY 以及通用 THS_API_TOKEN
-  const apiToken = (
-    process.env.HITHINK_FINANCE_API_KEY ??
-    process.env.THS_API_TOKEN ??
-    ""
-  ).trim();
-  const refreshToken = (process.env.THS_REFRESH_TOKEN ?? "").trim();
+  // 兼容官方仓库推荐的 HITHINK_FINANCE_API_KEY 以及通用 THS_API_TOKEN（空串绝不短路回退！）
+  const apiToken =
+    readNonEmptyEnv("HITHINK_FINANCE_API_KEY") ??
+    readNonEmptyEnv("THS_API_TOKEN") ??
+    "";
+  const refreshToken = readNonEmptyEnv("THS_REFRESH_TOKEN") ?? "";
 
-  const stockCodes = (process.env.THS_API_STOCK_CODES ?? "")
+  const stockCodes = (readNonEmptyEnv("THS_API_STOCK_CODES") ?? "")
     .split(",")
     .map((s) => s.trim().toUpperCase())
     .filter(Boolean);
 
   const fetch52wHistory =
-    (process.env.THS_FETCH_52W_HISTORY ?? "").trim().toLowerCase() === "true";
+    (readNonEmptyEnv("THS_FETCH_52W_HISTORY") ?? "").toLowerCase() === "true";
 
-  const timeoutRaw = Number(process.env.THS_API_TIMEOUT_MS ?? 7000);
+  const timeoutStr = readNonEmptyEnv("THS_API_TIMEOUT_MS");
+  const timeoutRaw = timeoutStr !== undefined ? Number(timeoutStr) : 7000;
   const timeoutMs = Number.isFinite(timeoutRaw)
     ? Math.min(15000, Math.max(1500, Math.round(timeoutRaw)))
     : 7000;

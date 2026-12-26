@@ -90,8 +90,24 @@ export function GovernanceNoticeBanner({
     <details className="rounded-xl border border-slate-200 bg-white px-4 py-3 shadow-2xs">
       <summary className="flex cursor-pointer list-none flex-wrap items-center justify-between gap-2 text-sm text-slate-700">
         <div className="flex flex-wrap items-center gap-2.5">
-          <ShieldCheck className="h-4 w-4 text-emerald-600 shrink-0" />
-          <span className="font-semibold text-slate-900">{sourceLabel}</span>
+          <ShieldCheck
+            className={cn(
+              "h-4 w-4 shrink-0",
+              meta.source === "mock"
+                ? "text-rose-600"
+                : meta.fallbackUsed
+                ? "text-amber-600"
+                : "text-emerald-600"
+            )}
+          />
+          <span
+            className={cn(
+              "font-semibold",
+              meta.source === "mock" ? "text-rose-800" : "text-slate-900"
+            )}
+          >
+            {meta.source === "mock" ? `${sourceLabel}（非实盘行情）` : sourceLabel}
+          </span>
           <span className="text-slate-500">· {meta.asOfLabel}</span>
           <span className="text-slate-500">· {meta.totalCount} 只标的</span>
         </div>

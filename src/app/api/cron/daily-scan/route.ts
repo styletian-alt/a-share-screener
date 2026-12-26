@@ -15,10 +15,11 @@ import {
   freezeDailySignalSnapshots,
 } from "@/lib/research/oos-tracker";
 import { generateMultiSystemRecommendations } from "@/lib/research/recommendation-engine";
+import { verifyRealMarketTradingDay } from "@/lib/research/trading-calendar";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
-export const maxDuration = 60;
+export const maxDuration = 300;
 
 /**
  * GET /api/cron/daily-scan?slot=18:00|21:00
@@ -40,15 +41,21 @@ export async function GET(request: Request) {
   const bj = getBeijingNowInfo();
   const force = searchParams.get("force") === "true";
 
-  if (!bj.isTradingWeekday && !force) {
-    return NextResponse.json(
-      {
-        ok: true,
-        skipped: true,
-        reason: `当前北京时间 ${bj.dateStr} 为周末非交易日，跳过常规交易日定时扫描（传 ?force=true 可强制执行）。`,
-      },
-      { headers: { "Cache-Control": "no-store" } }
-    );
+  if (!force) {
+    const tradingCheck = await verifyRealMarketTradingDay(bj.dateStr, {
+      checkLiveIndex: true,
+    });
+    if (!tradingCheck.isRealTradingDay) {
+      return NextResponse.json(
+        {
+          ok: true,
+          skipped: true,
+          latestIndexDate: tradingCheck.latestIndexDate,
+          reason: `非交易日跳过常规盘后扫描：${tradingCheck.reason}（传 ?force=true 可强制执行）。`,
+        },
+        { headers: { "Cache-Control": "no-store" } }
+      );
+    }
   }
 
   const rawSlot = searchParams.get("slot");

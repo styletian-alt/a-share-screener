@@ -8,7 +8,7 @@ import { generatePeriodReview } from "@/lib/research/review-engine";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
-export const maxDuration = 60;
+export const maxDuration = 300;
 
 /**
  * GET /api/cron/weekly-review

@@ -6,6 +6,7 @@ import {
   supabaseRestUpsert,
 } from "@/lib/supabase/server";
 import type { MultiSystemRecommendationsResponse } from "./recommendation-engine";
+import { isAShareTradingDay } from "./trading-calendar";
 
 export type ScanSlotId = "18:00" | "21:00" | "manual";
 export type PersistenceBackend = "supabase" | "local_json" | "none";
@@ -94,6 +95,7 @@ export function getBeijingNowInfo(date = new Date()) {
   const dateStr = `${year}-${month}-${day}`;
   const monthStr = `${year}-${month}`;
   const isTradingWeekday = weekdayNum >= 1 && weekdayNum <= 5;
+  const tradingCalendar = isAShareTradingDay(dateStr);
 
   let suggestedSlot: ScanSlotId = "manual";
   if (hour >= 20) suggestedSlot = "21:00";
@@ -106,6 +108,8 @@ export function getBeijingNowInfo(date = new Date()) {
     minute,
     weekdayNum,
     isTradingWeekday,
+    isTradingDay: tradingCalendar.isTradingDay,
+    nonTradingReason: tradingCalendar.isTradingDay ? null : tradingCalendar.reason,
     isSaturday: weekdayNum === 6,
     suggestedSlot,
   };

@@ -21,7 +21,7 @@ import {
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
-export const maxDuration = 60;
+export const maxDuration = 300;
 
 function parseSlot(raw: string | null): ScanSlotId | null {
   if (raw === "18:00" || raw === "21:00" || raw === "manual") return raw;

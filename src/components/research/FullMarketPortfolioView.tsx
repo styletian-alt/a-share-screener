@@ -26,6 +26,11 @@ import type {
   PortfolioAllocationReport,
   PortfolioRiskProfile,
 } from "@/lib/research/portfolio-engine";
+import {
+  formatBeijingTimestamp,
+  getBeijingTodayDateStr,
+  resolveStorageBackendBadge,
+} from "@/lib/research/ui-status-helpers";
 import { cn } from "@/lib/utils";
 
 type RadarSubTab = "catalyst" | "breakout" | "value" | "risk_mine";
@@ -143,10 +148,13 @@ export function FullMarketPortfolioView() {
   const [discoveryError, setDiscoveryError] = useState<string | null>(null);
 
   const [capitalInput, setCapitalInput] = useState("100000");
+  const [debouncedCapital, setDebouncedCapital] = useState("100000");
   const [riskProfile, setRiskProfile] = useState<PortfolioRiskProfile>("balanced");
-  const [portfolio, setPortfolio] = useState<PortfolioAllocationReport | null>(null);
-  const [portfolioLoading, setPortfolioLoading] = useState(true);
-  const [portfolioError, setPortfolioError] = useState<string | null>(null);
+  const [portfolioState, setPortfolioState] = useState<{
+    key: string;
+    data: PortfolioAllocationReport | null;
+    error: string | null;
+  }>({ key: "", data: null, error: null });
 
   const [oosReport, setOosReport] = useState<OosClosedLoopReport | null>(null);
   const [oosLoading, setOosLoading] = useState(true);
@@ -221,7 +229,7 @@ export function FullMarketPortfolioView() {
 
   useEffect(() => {
     let cancelled = false;
-    fetch("/api/research/oos-tracker?days=45", { cache: "no-store" })
+    fetch("/api/research/oos-tracker?days=60", { cache: "no-store" })
       .then(async (res) => {
         const json = (await res.json()) as OosClosedLoopReport & { error?: string };
         if (!res.ok || json.error) throw new Error(json.error || `HTTP ${res.status}`);
@@ -267,34 +275,55 @@ export function FullMarketPortfolioView() {
     };
   }, []);
 
+  // 总资金输入框 450ms 防抖，杜绝逐字击键高频轰炸 /api/research/portfolio 60日K线重计算接口
   useEffect(() => {
-    let cancelled = false;
-    const capNum = Math.max(10_000, Number(capitalInput) || 100_000);
+    const timer = setTimeout(() => {
+      setDebouncedCapital(capitalInput);
+    }, 450);
+    return () => clearTimeout(timer);
+  }, [capitalInput]);
+
+  const portfolioQueryKey = `${debouncedCapital}::${riskProfile}`;
+  const portfolioLoading = portfolioState.key !== portfolioQueryKey;
+  const portfolio = portfolioState.key === portfolioQueryKey ? portfolioState.data : null;
+  const portfolioError = portfolioState.key === portfolioQueryKey ? portfolioState.error : null;
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const capNum = Math.max(10_000, Number(debouncedCapital) || 100_000);
     fetch(`/api/research/portfolio?capital=${capNum}&profile=${riskProfile}`, {
       cache: "no-store",
+      signal: controller.signal,
     })
       .then(async (res) => {
         const json = (await res.json()) as PortfolioAllocationReport & { error?: string };
         if (!res.ok || json.error) throw new Error(json.error || `HTTP ${res.status}`);
-        if (!cancelled) {
-          setPortfolio(json);
-          setPortfolioError(null);
-        }
+        setPortfolioState({ key: portfolioQueryKey, data: json, error: null });
       })
       .catch((err) => {
-        if (!cancelled) {
-          setPortfolioError(err instanceof Error ? err.message : "组合相关性计算失败");
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setPortfolioLoading(false);
+        if (controller.signal.aborted) return;
+        setPortfolioState({
+          key: portfolioQueryKey,
+          data: null,
+          error: err instanceof Error ? err.message : "组合相关性计算失败",
+        });
       });
     return () => {
-      cancelled = true;
+      controller.abort();
     };
-  }, [capitalInput, riskProfile]);
+  }, [debouncedCapital, riskProfile, portfolioQueryKey]);
 
   const b = discovery?.breadth;
+  const todayBeijing = getBeijingTodayDateStr();
+  const isDiscoveryStale = Boolean(
+    discovery?.scanDate && /^\d{4}-\d{2}-\d{2}$/.test(discovery.scanDate) && discovery.scanDate < todayBeijing
+  );
+  const discoveryStorageBadge = discovery
+    ? resolveStorageBackendBadge(discovery.storageBackend)
+    : null;
+  const discoveryTimeLabel = formatBeijingTimestamp(discovery?.generatedAt);
+  const portfolioTimeLabel = formatBeijingTimestamp(portfolio?.generatedAt);
+  const oosTimeLabel = formatBeijingTimestamp(oosReport?.generatedAt);
 
   return (
     <div className="space-y-6 px-4 py-5 md:px-6">
@@ -414,12 +443,39 @@ export function FullMarketPortfolioView() {
                     >
                       {b.circuitBreakerTriggered ? "已触发全市场熔断（0%）" : "未触发全市场熔断"}
                     </span>
-                    <span className="rounded-full border border-slate-200 bg-slate-50 px-2.5 py-0.5 font-semibold text-slate-600">
-                      {discovery.storageBackend === "supabase" ? "Supabase 云端持久化" : "本地 JSON"} ·{" "}
-                      {discovery.scanDate} · 耗时 {(discovery.scanDurationMs / 1000).toFixed(1)}s
+                    <span
+                      className={cn(
+                        "rounded-full border px-2.5 py-0.5 font-semibold",
+                        discoveryStorageBadge?.tone === "danger"
+                          ? "border-rose-300 bg-rose-50 text-rose-800"
+                          : "border-slate-200 bg-slate-50 text-slate-600"
+                      )}
+                    >
+                      {discoveryStorageBadge?.label ?? "本地 JSON"} · {discovery.scanDate}（更新于{" "}
+                      {discoveryTimeLabel}）· 耗时 {(discovery.scanDurationMs / 1000).toFixed(1)}s
                     </span>
+                    {isDiscoveryStale ? (
+                      <span className="rounded-full border border-amber-300 bg-amber-50 px-2.5 py-0.5 font-bold text-amber-900">
+                        历史/非当日快照（早于 {todayBeijing}）
+                      </span>
+                    ) : null}
                   </div>
                 </div>
+
+                {discovery.cninfoRiskSourceStatus && discovery.cninfoRiskSourceStatus !== "ok" ? (
+                  <div className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-2.5 text-xs text-amber-950">
+                    <strong className="inline-flex items-center gap-1 text-amber-900">
+                      <AlertTriangle className="h-4 w-4 shrink-0" />
+                      公告风控源处于降级状态（{discovery.cninfoRiskSourceStatus}）：
+                    </strong>
+                    <span className="ml-1">
+                      未通过逐股 30 日双源排雷核验的候选已按 Fail-Closed 自动移出展示池。
+                      {discovery.cninfoRiskSourceErrors && discovery.cninfoRiskSourceErrors.length > 0
+                        ? ` 详情：${discovery.cninfoRiskSourceErrors[0]}`
+                        : ""}
+                    </span>
+                  </div>
+                ) : null}
 
                 {/* 6 项全市场大字 KPI */}
                 <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
@@ -673,6 +729,19 @@ export function FullMarketPortfolioView() {
             </div>
           ) : portfolio ? (
             <>
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
+                <span>
+                  数据时间戳（北京时间）：<strong className="text-slate-800">{portfolioTimeLabel}</strong>
+                  {" · "}
+                  回溯样本 {portfolio.lookbackTradingDays} 个交易日
+                </span>
+                <span className="rounded-full border border-indigo-200 bg-indigo-50 px-2.5 py-0.5 font-semibold text-indigo-800">
+                  {portfolio.calibrationMode === "REALIZED_OOS_PNL"
+                    ? "实盘 OOS 净值相关性模式"
+                    : `60日篮子代理模式（OOS ${portfolio.oosResolvedDays}/${portfolio.calibrationMinDays} 日）`}
+                </span>
+              </div>
+
               {/* 1. 组合总仓位与现金期权储备 KPI */}
               <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
                 <div className="rounded-2xl border border-slate-200 bg-white p-4">
@@ -950,7 +1019,8 @@ export function FullMarketPortfolioView() {
                 Milestone 3 样本外实盘验证与凯利自动校准闭环
               </h2>
               <p className="mt-0.5 text-xs text-slate-500">
-                对应云端三表 `market_breadth_daily`、`daily_signal_snapshots`（OOS 写入后触发器防篡改锁定）、`daily_oos_outcomes`（T+1 可成交性 + T+2 合法卖出 + T+5 净收益）。
+                对应云端三表 `market_breadth_daily`、`daily_signal_snapshots`（OOS 写入后触发器防篡改锁定）、`daily_oos_outcomes`（T+1 可成交性 + T+2 合法卖出 + T+5 净收益）
+                {oosReport ? ` · 报告更新于北京时间 ${oosTimeLabel}` : ""}。
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">

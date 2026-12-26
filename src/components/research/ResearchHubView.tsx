@@ -18,6 +18,13 @@ import { GOVERNANCE_RULES, SYSTEM_META } from "@/lib/research/catalog";
 import { useResearchArchive } from "@/lib/research/archive-store";
 import type { ScanSlotId } from "@/lib/research/daily-scan-store";
 import type { PeriodReviewReport, ReviewPeriodKind } from "@/lib/research/review-engine";
+import {
+  formatBeijingTimestamp,
+  getBeijingCurrentMonthStr,
+  resolveDataSourceBadge,
+  resolveStorageBackendBadge,
+  type BadgeTone,
+} from "@/lib/research/ui-status-helpers";
 import type { SystemId } from "@/lib/research/types";
 import { SystemBadge } from "./ResearchCommon";
 import { RecommendationCard, useLiveRecommendations } from "./RecommendationPanel";
@@ -31,12 +38,19 @@ const SYSTEM_ORDER: SystemId[] = [
   "chinext-20cm",
 ];
 
+function hubBadgeClass(tone: BadgeTone): string {
+  if (tone === "danger") return "border-rose-300 bg-rose-50 text-rose-800";
+  if (tone === "warn") return "border-amber-300 bg-amber-50 text-amber-900";
+  if (tone === "ok") return "border-emerald-200 bg-emerald-50 text-emerald-700";
+  return "border-slate-200 bg-slate-50 text-slate-600";
+}
+
 export function ResearchHubView() {
   const { snapshots } = useResearchArchive();
   const [selectedDate, setSelectedDate] = useState<string>("");
   const [selectedSlot, setSelectedSlot] = useState<ScanSlotId | "">("");
   const [selectedMonth, setSelectedMonth] = useState<string>(() =>
-    new Date().toISOString().slice(0, 7)
+    getBeijingCurrentMonthStr()
   );
   const [activeTab, setActiveTab] = useState<SystemId | "all">("all");
 
@@ -54,6 +68,11 @@ export function ResearchHubView() {
   const effectiveDate = selectedDate || data?.selectedDate || "";
   const effectiveMonth = selectedMonth || (effectiveDate ? effectiveDate.slice(0, 7) : "");
   const slotsForDate = data?.slotsForDate ?? [];
+  const sourceBadge = data
+    ? resolveDataSourceBadge(data.dataSource, data.selectedDate)
+    : null;
+  const storageBadge = data ? resolveStorageBackendBadge(data.storageBackend) : null;
+  const riskCheckedLabel = formatBeijingTimestamp(data?.riskCheckedAt, { fallback: "" });
 
   const handleRunReview = async (periodKind: ReviewPeriodKind) => {
     setReviewOpen(true);
@@ -316,7 +335,9 @@ export function ResearchHubView() {
                 className="inline-flex items-center gap-2 rounded-xl border border-indigo-200 bg-white px-3 py-1.5 text-sm"
               >
                 <span className="font-bold text-slate-900">{r.name}</span>
-                <span className="font-mono text-xs text-slate-500">¥{r.latestClose.toFixed(2)}</span>
+                <span className="font-mono text-xs text-slate-500">
+                  ¥{Number.isFinite(r.latestClose) ? r.latestClose.toFixed(2) : "--"}
+                </span>
                 <span className="rounded-full bg-indigo-700 px-2 py-0.5 text-[11px] font-bold text-white">
                   {r.systems.length}体系共振
                 </span>
@@ -358,14 +379,25 @@ export function ResearchHubView() {
           ))}
         </div>
 
-        {data ? (
+        {data && sourceBadge && storageBadge ? (
           <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-slate-500">
             <span>
-              {data.fromArchive ? "归档快照" : "实时扫描"} · {data.selectedDate}（
-              {data.selectedSlot}）·{" "}
-              {data.dataSource.source === "ths" ? "同花顺官方实时" : "公开实时"} · 扫描{" "}
-              {data.universeTotal} 只
+              {data.fromArchive ? "归档快照" : "实时扫描"} · {data.selectedDate ?? "--"}（
+              {data.selectedSlot ?? "--"}）· 扫描 {data.universeTotal} 只
             </span>
+            <span
+              className={cn(
+                "rounded-full border px-2 py-0.5 text-[11px] font-semibold",
+                hubBadgeClass(sourceBadge.tone)
+              )}
+            >
+              {sourceBadge.label}
+            </span>
+            {sourceBadge.staleWarning ? (
+              <span className="rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-900">
+                {sourceBadge.staleWarning}
+              </span>
+            ) : null}
             <span
               className={cn(
                 "rounded-full border px-2 py-0.5 text-[11px] font-semibold",
@@ -378,7 +410,7 @@ export function ResearchHubView() {
               )}
             >
               {data.riskSourceStatus === "verified_clean"
-                ? `公告风控已核验${data.riskCheckedAt ? ` (${new Intl.DateTimeFormat("zh-CN", { timeZone: "Asia/Shanghai", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", hour12: false }).format(new Date(data.riskCheckedAt))})` : ""}`
+                ? `公告风控已核验${riskCheckedLabel ? ` (${riskCheckedLabel})` : ""}`
                 : data.riskSourceStatus === "degraded_blocked"
                 ? "风控源降级拦截（Fail-Closed）"
                 : data.riskSourceStatus === "partial_degraded"
@@ -388,12 +420,10 @@ export function ResearchHubView() {
             <span
               className={cn(
                 "rounded-full border px-2 py-0.5 text-[11px] font-semibold",
-                data.storageBackend === "supabase"
-                  ? "border-emerald-200 bg-emerald-50 text-emerald-700"
-                  : "border-slate-200 bg-slate-50 text-slate-600"
+                hubBadgeClass(storageBadge.tone)
               )}
             >
-              {data.storageBackend === "supabase" ? "Supabase 云端存储" : "本地 JSON 降级"}
+              {storageBadge.label}
             </span>
           </div>
         ) : null}
@@ -408,6 +438,17 @@ export function ResearchHubView() {
       ) : error ? (
         <div className="rounded-2xl border border-amber-200 bg-amber-50 p-5 text-sm text-amber-900">
           {error}
+        </div>
+      ) : displayedItems.length === 0 ? (
+        <div className="rounded-2xl border border-dashed border-rose-300 bg-rose-50/40 p-10 text-center text-sm text-slate-700">
+          <div className="font-bold text-rose-800">
+            {data?.shortTermMarketContext?.circuitBreakerTriggered
+              ? "当前市场触发 Level 2 空仓熔断防守（推荐列表为 0 只）"
+              : "当前筛选条件下暂无达标候选标的（0 只输出）"}
+          </div>
+          <p className="mt-1 text-xs text-slate-600">
+            严守空仓优先原则：当市场熔断、风控源异常拦截或无标的通过硬门控时，系统坚持 0 只输出，绝不凑数或用假数据兜底。
+          </p>
         </div>
       ) : (
         <div className="space-y-4">

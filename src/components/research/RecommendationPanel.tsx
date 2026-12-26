@@ -29,6 +29,12 @@ import type {
   ValueMarketContext,
 } from "@/lib/research/recommendation-engine";
 import { useResearchArchive } from "@/lib/research/archive-store";
+import {
+  computeAiSummaryCount,
+  formatBeijingTimestamp,
+  resolveDataSourceBadge,
+  type BadgeTone,
+} from "@/lib/research/ui-status-helpers";
 import type { AiRankTabId, SystemId } from "@/lib/research/types";
 import { PoolBadge, SystemBadge } from "./ResearchCommon";
 import { useAppState } from "@/components/AppStateProvider";
@@ -49,6 +55,30 @@ export interface RecommendationsApiPayload extends MultiSystemRecommendationsRes
 const recsCache = new Map<string, { payload: RecommendationsApiPayload; atMs: number }>();
 const CLIENT_CACHE_TTL_MS = 60_000;
 
+function getFreshCachedPayload(cacheKey: string): RecommendationsApiPayload | null {
+  const hit = recsCache.get(cacheKey);
+  if (!hit) return null;
+  if (Date.now() - hit.atMs >= CLIENT_CACHE_TTL_MS) {
+    recsCache.delete(cacheKey);
+    return null;
+  }
+  return hit.payload;
+}
+
+function badgeClassByTone(tone: BadgeTone): string {
+  if (tone === "danger") return "border-rose-300 bg-rose-50 text-rose-800";
+  if (tone === "warn") return "border-amber-300 bg-amber-50 text-amber-900";
+  if (tone === "ok") return "border-emerald-200 bg-emerald-50 text-emerald-700";
+  return "border-slate-200 bg-slate-50 text-slate-600";
+}
+
+interface RecsFetchState {
+  key: string;
+  data: RecommendationsApiPayload | null;
+  loading: boolean;
+  error: string | null;
+}
+
 export function useLiveRecommendations(options?: {
   date?: string;
   slot?: ScanSlotId | "";
@@ -57,19 +87,18 @@ export function useLiveRecommendations(options?: {
   const slotParam = options?.slot ?? "";
   const cacheKey = `${dateParam || "today"}::${slotParam || "default"}`;
 
-  const [data, setData] = useState<RecommendationsApiPayload | null>(() => {
-    const hit = recsCache.get(cacheKey);
-    return hit && Date.now() - hit.atMs < CLIENT_CACHE_TTL_MS ? hit.payload : null;
-  });
-  const [loading, setLoading] = useState<boolean>(() => {
-    const hit = recsCache.get(cacheKey);
-    return !(hit && Date.now() - hit.atMs < CLIENT_CACHE_TTL_MS);
-  });
-  const [error, setError] = useState<string | null>(null);
-  const [availableDates, setAvailableDates] = useState<DailyScanDateSummary[]>(() => {
-    const hit = recsCache.get(cacheKey);
-    return hit?.payload.availableDates ?? [];
-  });
+  // 每次渲染按当前 cacheKey 校验新鲜缓存，彻底消灭“切回已缓存日期不更新 / 切到新日期残留旧数据”的界面欺骗
+  const cachedPayload = getFreshCachedPayload(cacheKey);
+
+  const [state, setState] = useState<RecsFetchState>(() => ({
+    key: cacheKey,
+    data: cachedPayload,
+    loading: !cachedPayload,
+    error: null,
+  }));
+  const [availableDates, setAvailableDates] = useState<DailyScanDateSummary[]>(
+    () => cachedPayload?.availableDates ?? []
+  );
 
   const buildUrl = useCallback(
     (force: boolean) => {
@@ -84,63 +113,74 @@ export function useLiveRecommendations(options?: {
   );
 
   useEffect(() => {
-    const hit = recsCache.get(cacheKey);
-    if (hit && Date.now() - hit.atMs < CLIENT_CACHE_TTL_MS) {
+    const hit = getFreshCachedPayload(cacheKey);
+    if (hit) {
       return;
     }
-    let cancelled = false;
-    fetch(buildUrl(false), { cache: "no-store" })
+    const controller = new AbortController();
+    fetch(buildUrl(false), { cache: "no-store", signal: controller.signal })
       .then(async (res) => {
         const json = (await res.json()) as RecommendationsApiPayload & { error?: string };
         if (json.availableDates) {
-          if (!cancelled) setAvailableDates(json.availableDates);
+          setAvailableDates(json.availableDates);
         }
         if (!res.ok || json.error) {
           throw new Error(json.error || `HTTP ${res.status}`);
         }
         recsCache.set(cacheKey, { payload: json, atMs: Date.now() });
-        if (!cancelled) {
-          setData(json);
-          setError(null);
-        }
+        setState({ key: cacheKey, data: json, loading: false, error: null });
       })
       .catch((err) => {
-        if (!cancelled) {
-          setData(null);
-          setError(err instanceof Error ? err.message : "实时推荐加载失败");
-        }
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
+        if (controller.signal.aborted) return;
+        setState({
+          key: cacheKey,
+          data: null,
+          loading: false,
+          error: err instanceof Error ? err.message : "实时推荐加载失败",
+        });
       });
 
     return () => {
-      cancelled = true;
+      controller.abort();
     };
   }, [cacheKey, buildUrl]);
 
   const reload = useCallback(async () => {
-    setLoading(true);
-    setError(null);
+    recsCache.delete(cacheKey);
+    setState({ key: cacheKey, data: null, loading: true, error: null });
     try {
       const res = await fetch(buildUrl(true), { cache: "no-store" });
       const json = (await res.json()) as RecommendationsApiPayload & { error?: string };
       if (json.availableDates) setAvailableDates(json.availableDates);
       if (!res.ok || json.error) throw new Error(json.error || `HTTP ${res.status}`);
       recsCache.set(cacheKey, { payload: json, atMs: Date.now() });
-      setData(json);
+      setState({ key: cacheKey, data: json, loading: false, error: null });
     } catch (err) {
-      setError(err instanceof Error ? err.message : "实时推荐加载失败");
-    } finally {
-      setLoading(false);
+      setState({
+        key: cacheKey,
+        data: null,
+        loading: false,
+        error: err instanceof Error ? err.message : "实时推荐加载失败",
+      });
     }
   }, [buildUrl, cacheKey]);
 
+  const effectiveData =
+    cachedPayload ?? (state.key === cacheKey ? state.data : null);
+  const effectiveLoading = cachedPayload
+    ? false
+    : state.key !== cacheKey || state.loading;
+  const effectiveError = cachedPayload
+    ? null
+    : state.key === cacheKey
+    ? state.error
+    : null;
+
   return {
-    data,
-    loading,
-    error,
-    availableDates: data?.availableDates ?? availableDates,
+    data: effectiveData,
+    loading: effectiveLoading,
+    error: effectiveError,
+    availableDates: effectiveData?.availableDates ?? availableDates,
     reload: () => void reload(),
   };
 }
@@ -148,6 +188,7 @@ export function useLiveRecommendations(options?: {
 interface InlineRoeState {
   loading: boolean;
   loaded: boolean;
+  error: string | null;
   reportPeriod: string | null;
   roe: number | null;
   deductRoe: number | null;
@@ -243,10 +284,11 @@ export function RecommendationCard({
   };
 
   const handleLoadRoe = async () => {
-    if (roeState?.loading || roeState?.loaded) return;
+    if (roeState?.loading || (roeState?.loaded && !roeState?.error)) return;
     setRoeState({
       loading: true,
       loaded: false,
+      error: null,
       reportPeriod: null,
       roe: null,
       deductRoe: null,
@@ -255,9 +297,12 @@ export function RecommendationCard({
       notice: null,
     });
     try {
-      const res = await fetch(`/api/stocks/${encodeURIComponent(item.code)}/financials`);
-      const json = (await res.json()) as {
+      const res = await fetch(`/api/stocks/${encodeURIComponent(item.code)}/financials`, {
+        cache: "no-store",
+      });
+      const json = (await res.json().catch(() => ({}))) as {
         ok?: boolean;
+        error?: string;
         reportPeriod?: string | null;
         weightedAvgRoe?: number | null;
         deductWeightedAvgRoe?: number | null;
@@ -265,9 +310,13 @@ export function RecommendationCard({
         netMargin?: number | null;
         notice?: string;
       };
+      if (!res.ok || json.ok === false) {
+        throw new Error(json.error || json.notice || `同花顺财报接口返回异常（HTTP ${res.status}）`);
+      }
       setRoeState({
         loading: false,
         loaded: true,
+        error: null,
         reportPeriod: json.reportPeriod ?? null,
         roe: json.weightedAvgRoe ?? null,
         deductRoe: json.deductWeightedAvgRoe ?? null,
@@ -275,16 +324,17 @@ export function RecommendationCard({
         netMargin: json.netMargin ?? null,
         notice: json.notice ?? null,
       });
-    } catch {
+    } catch (err) {
       setRoeState({
         loading: false,
-        loaded: true,
+        loaded: false,
+        error: err instanceof Error ? err.message : "同花顺财务指标拉取失败，请稍后重试",
         reportPeriod: null,
         roe: null,
         deductRoe: null,
         grossMargin: null,
         netMargin: null,
-        notice: "财务指标拉取失败",
+        notice: null,
       });
     }
   };
@@ -295,19 +345,7 @@ export function RecommendationCard({
       item.riskSourceStatus === "risk_vetoed" ||
       item.riskSourceStatus === "degraded_blocked"
   );
-  const checkedAtLabel = (() => {
-    if (!item.riskCheckedAt) return "未记录";
-    const d = new Date(item.riskCheckedAt);
-    if (Number.isNaN(d.getTime())) return "未记录";
-    return new Intl.DateTimeFormat("zh-CN", {
-      timeZone: "Asia/Shanghai",
-      month: "2-digit",
-      day: "2-digit",
-      hour: "2-digit",
-      minute: "2-digit",
-      hour12: false,
-    }).format(d);
-  })();
+  const checkedAtLabel = formatBeijingTimestamp(item.riskCheckedAt);
   const finPeriodLabel =
     item.financialReportPeriod ||
     item.financialSnapshot?.reportPeriod ||
@@ -690,8 +728,15 @@ export function RecommendationCard({
         ) : null}
       </div>
 
-      {/* 同花顺单股财务指标按需展示条 */}
-      {roeState?.loaded ? (
+      {/* 同花顺单股财务指标按需展示条（显式暴露接口报错，严禁失败仍冒充绿色已查条） */}
+      {roeState?.error ? (
+        <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-300 bg-amber-50 px-4 py-2.5 text-xs font-medium text-amber-950">
+          <span className="inline-flex items-center gap-1.5">
+            <AlertTriangle className="h-4 w-4 shrink-0 text-amber-700" />
+            同花顺财报拉取失败：{roeState.error}
+          </span>
+        </div>
+      ) : roeState?.loaded ? (
         <div className="mt-3 flex flex-wrap items-center gap-x-5 gap-y-1 rounded-xl border border-emerald-200 bg-emerald-50/50 px-4 py-2.5 text-sm text-emerald-950">
           <span className="font-bold">
             同花顺官方财报（{roeState.reportPeriod ?? "--"}）：
@@ -700,6 +745,9 @@ export function RecommendationCard({
           <span>扣非ROE <strong>{roeState.deductRoe !== null ? `${roeState.deductRoe.toFixed(1)}%` : "--"}</strong></span>
           <span>毛利率 <strong>{roeState.grossMargin !== null ? `${roeState.grossMargin.toFixed(1)}%` : "--"}</strong></span>
           <span>净利率 <strong>{roeState.netMargin !== null ? `${roeState.netMargin.toFixed(1)}%` : "--"}</strong></span>
+          {roeState.notice ? (
+            <span className="w-full text-xs text-amber-800">{roeState.notice}</span>
+          ) : null}
         </div>
       ) : null}
 
@@ -714,7 +762,7 @@ export function RecommendationCard({
           <button
             type="button"
             onClick={() => void handleLoadRoe()}
-            disabled={roeState?.loading || roeState?.loaded}
+            disabled={roeState?.loading || (roeState?.loaded && !roeState?.error)}
             className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 transition hover:bg-slate-50 disabled:opacity-60"
           >
             {roeState?.loading ? (
@@ -722,7 +770,7 @@ export function RecommendationCard({
             ) : (
               <Sparkles className="h-3.5 w-3.5 text-blue-600" />
             )}
-            {roeState?.loaded ? "已查官方ROE" : "查同花顺ROE"}
+            {roeState?.error ? "重试查官方ROE" : roeState?.loaded ? "已查官方ROE" : "查同花顺ROE"}
           </button>
 
           <button
@@ -943,15 +991,18 @@ function ValueV11ContextBanner({ ctx }: { ctx: ValueMarketContext }) {
 /** 体系三 V1.1 专属：动态市场隐含认知纠偏统计 + 真独立三榜切换条 */
 function AiV11RankingsBanner({
   ctx,
+  summaryCount,
   activeRank,
   onSelectRank,
 }: {
   ctx: AiIndustryRankingsContext;
+  summaryCount?: number;
   activeRank: AiRankTabId | "summary";
   onSelectRank: (tab: AiRankTabId | "summary") => void;
 }) {
+  const realSummaryCount = computeAiSummaryCount(summaryCount, ctx);
   const tabs: Array<{ id: AiRankTabId | "summary"; label: string; count: number }> = [
-    { id: "summary", label: "综合精选", count: Math.min(6, ctx.resonanceItems.length + 4) },
+    { id: "summary", label: "综合精选", count: realSummaryCount },
     { id: "resonance", label: "三榜真共振", count: ctx.resonanceItems.length },
     { id: "certainty", label: "A 产业确定性 TOP5", count: ctx.certaintyTop.length },
     { id: "highOdds", label: "B 高赔率认知差 TOP5", count: ctx.highOddsTop.length },
@@ -1041,6 +1092,9 @@ export function SystemRecommendationsSection({ systemId }: { systemId: SystemId 
   });
   const group = data?.groups[systemId];
   const slotsForDate = data?.slotsForDate ?? [];
+  const sourceBadge = data
+    ? resolveDataSourceBadge(data.dataSource, data.selectedDate)
+    : null;
 
   const renderedItems = (() => {
     if (systemId === "ai-industry" && data?.aiIndustryRankings && aiRankTab !== "summary") {
@@ -1061,11 +1115,21 @@ export function SystemRecommendationsSection({ systemId }: { systemId: SystemId 
               {selectedDate ? `${selectedDate} 推荐标的` : "今日实时推荐标的"}（
               {group ? group.items.length : "--"} 只）
             </h2>
-            {data ? (
-              <span className="rounded-full bg-emerald-50 px-2.5 py-0.5 text-xs font-semibold text-emerald-700 border border-emerald-200">
-                {data.dataSource.source === "ths" ? "同花顺官方实时" : "实时公开行情"} ·{" "}
-                {data.selectedDate ?? data.dataSource.asOfLabel.slice(0, 10)}
+            {data && sourceBadge ? (
+              <span
+                className={cn(
+                  "rounded-full border px-2.5 py-0.5 text-xs font-semibold",
+                  badgeClassByTone(sourceBadge.tone)
+                )}
+              >
+                {sourceBadge.label} ·{" "}
+                {sourceBadge.snapshotDate ?? data.dataSource.asOfLabel.slice(0, 10)}
                 {data.selectedSlot ? ` (${data.selectedSlot})` : ""}
+              </span>
+            ) : null}
+            {sourceBadge?.staleWarning ? (
+              <span className="rounded-full border border-amber-300 bg-amber-50 px-2.5 py-0.5 text-xs font-semibold text-amber-900">
+                {sourceBadge.staleWarning}
               </span>
             ) : null}
           </div>
@@ -1149,6 +1213,7 @@ export function SystemRecommendationsSection({ systemId }: { systemId: SystemId 
       {systemId === "ai-industry" && data?.aiIndustryRankings ? (
         <AiV11RankingsBanner
           ctx={data.aiIndustryRankings}
+          summaryCount={group?.items.length ?? 0}
           activeRank={aiRankTab}
           onSelectRank={setAiRankTab}
         />

@@ -12,16 +12,17 @@ import {
   auditStocksCninfoRisk,
   collectRecommendationCodes,
 } from "@/lib/research/risk-guard";
+import { isAShareTradingDay } from "@/lib/research/trading-calendar";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
-export const maxDuration = 60;
+export const maxDuration = 300;
 
 /**
- * GET /api/cron/risk-recheck?slot=08:45|21:30
+ * GET /api/cron/risk-recheck?slot=08:45|22:00
  * P0-2 双节点二次风控复检定时任务：
  * - 北京时间 08:45（UTC 00:45，周一至周五）：盘前对最新一期推荐快照执行巨潮定向公告二次复检；
- * - 北京时间 21:30（UTC 13:30，周一至周五）：晚间公告披露高峰后复检，消除 21:00 后公告盲区。
+ * - 北京时间 22:00（UTC 14:00，周一至周五）：与 21:00 daily-scan 跨小时隔离，覆盖晚间公告披露高峰，消除公告盲区。
  * 若命中新增监管警示函/立案/减值/减持或公告源不可用（Fail-Closed），立即将原卡片翻红拦截、
  * 仓位系数强制归零（×0）并撤销原交易预案。
  */
@@ -39,12 +40,13 @@ export async function GET(request: Request) {
   const force = searchParams.get("force") === "true";
   const recheckSlot = searchParams.get("slot") ?? "08:45";
 
-  if (!bj.isTradingWeekday && !force) {
+  const tradingCheck = isAShareTradingDay(bj.dateStr);
+  if (!tradingCheck.isTradingDay && !force) {
     return NextResponse.json(
       {
         ok: true,
         skipped: true,
-        reason: `当前北京时间 ${bj.dateStr} 为周末非交易日，跳过 ${recheckSlot} 增量风控复检。`,
+        reason: `非交易日跳过 ${recheckSlot} 增量风控复检：${tradingCheck.reason}（传 ?force=true 可强制执行）。`,
       },
       { headers: { "Cache-Control": "no-store" } }
     );
