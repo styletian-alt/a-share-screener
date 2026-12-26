@@ -528,9 +528,16 @@ export function generateSignalsForStockBars(
     const volumeRatio5d =
       volMa5Prev !== null && volMa5Prev > 0 ? b.amount / volMa5Prev : null;
 
+    // Batch 3B 修复：突破前波动压缩严格采用 shift(1)（atr3[i - 1] / atr10[i - 1]），
+    // 仅使用突破日之前（≤ t-1）的历史波动率，彻底消除当日突破K线前视与放量突破自相矛盾。
     const atrCompressionRatio =
-      atr3[i] !== null && atr10[i] !== null && (atr10[i] as number) > 0
-        ? (atr3[i] as number) / (atr10[i] as number)
+      i >= 1 &&
+      atr3[i - 1] !== null &&
+      atr10[i - 1] !== null &&
+      Number.isFinite(atr3[i - 1]) &&
+      Number.isFinite(atr10[i - 1]) &&
+      (atr10[i - 1] as number) > 0
+        ? (atr3[i - 1] as number) / (atr10[i - 1] as number)
         : null;
 
     let overnight3dSum: number | null = null;
@@ -1281,7 +1288,7 @@ function buildSignalReasons(row: EnrichedSignalRow, plan: "plan2" | "plan3" | "b
   const reasons: string[] = [];
   if (plan === "plan2" || plan === "both") {
     reasons.push(
-      `方案二命中：收盘价 ¥${row.close.toFixed(2)} 创10日新高且站稳10日高点锚定区，ATR3/ATR10=${row.atrCompressionRatio?.toFixed(2) ?? "--"} (<0.75波动压缩)`
+      `方案二命中：收盘价 ¥${row.close.toFixed(2)} 创10日新高且站稳10日高点锚定区，突破前 ATR3(t-1)/ATR10(t-1)=${row.atrCompressionRatio?.toFixed(2) ?? "--"} (<0.75严格shift(1)波动压缩)`
     );
     reasons.push(
       `隔夜与相对强弱：近3日隔夜对数收益 +${((row.overnight3dSum ?? 0) * 100).toFixed(2)}%，日内温和阳线 +${((row.intradayRet ?? 0) * 100).toFixed(2)}%，10日跑赢「${row.industry}」+${((row.excessRet10d ?? 0) * 100).toFixed(2)}%，量比 ${row.volumeRatio5d?.toFixed(2) ?? "--"}x`
@@ -1308,6 +1315,143 @@ function buildSignalReasons(row: EnrichedSignalRow, plan: "plan2" | "plan3" | "b
 }
 
 /**
+ * 实时 T0 信号分层归类纯函数（Batch 3B：补齐 Level 2 全局空仓熔断硬拦截）：
+ * - 任一未通过 P0-1 公告核验（risk_vetoed / source_unavailable）的标的强制进 riskVetoedSignals；
+ * - 当全市场触发 Level 2 熔断（circuitBreakerLevel === 2）时，强制清空 formalPlan2Signals 与 formalPlan3Signals，
+ *   所有合规候选一律降级至观察区（nearMissSingleStockSignals），严禁放行至正式池！
+ */
+export function classifyNewHighLiveSignals(params: {
+  t0SignalRows: EnrichedSignalRow[];
+  riskMap: Map<string, StockRiskAuditResult>;
+  riskCheckedAt: string;
+  indSummaryMap: Map<string, { samplePeerCount: number }>;
+  marketCircuit: MarketCircuitSnapshot;
+}): {
+  formalPlan2Signals: LiveNewHighSignalCard[];
+  formalPlan3Signals: LiveNewHighSignalCard[];
+  nearMissSingleStockSignals: LiveNewHighSignalCard[];
+  riskVetoedSignals: LiveNewHighSignalCard[];
+} {
+  const formalPlan2Signals: LiveNewHighSignalCard[] = [];
+  const formalPlan3Signals: LiveNewHighSignalCard[] = [];
+  const nearMissSingleStockSignals: LiveNewHighSignalCard[] = [];
+  const riskVetoedSignals: LiveNewHighSignalCard[] = [];
+  const level2Blocked = params.marketCircuit.circuitBreakerLevel === 2;
+
+  for (const r of params.t0SignalRows) {
+    const plan: "plan2" | "plan3" | "both" =
+      r.sigPlan2 && r.sigPlan3 ? "both" : r.sigPlan2 ? "plan2" : "plan3";
+    const planLabel =
+      plan === "both"
+        ? "方案二 + 方案三双共振"
+        : plan === "plan2"
+        ? "方案二 · 隔夜强势×波动压缩×特质新高"
+        : "方案三 · 二阶新高（唤醒→缩量洗盘→反包穿透）";
+
+    const risk = params.riskMap.get(r.tsCode);
+    // 严格 Fail-Closed：无结果或 source_unavailable 一律拦截，禁止静默放行
+    const riskStatus: RiskAuditStatus = risk?.status ?? "source_unavailable";
+    const failClosedReason =
+      riskStatus === "source_unavailable"
+        ? risk?.failClosedReason || "公告风控源不可用，未通过合规核验（Fail-Closed 拦截）"
+        : riskStatus === "risk_vetoed"
+        ? `近30日法定公告命中排雷红线：${(risk?.riskEvents ?? [])
+            .map((e) => `${e.categoryLabel}「${e.matchedKeyword}」`)
+            .join(" / ")}`
+        : undefined;
+
+    const passedResonance = r.industryNewHigh10dCount >= INDUSTRY_RESONANCE_MIN_COUNT;
+    const poolStatus: LiveNewHighSignalCard["poolStatus"] =
+      riskStatus !== "verified_clean"
+        ? "risk_vetoed"
+        : level2Blocked
+        ? "near_miss_no_resonance"
+        : passedResonance
+        ? "formal"
+        : "near_miss_no_resonance";
+
+    const triggerReasons = buildSignalReasons(r, plan);
+    if (level2Blocked && riskStatus === "verified_clean") {
+      triggerReasons.unshift(
+        `【Level 2 熔断硬拦截】全市场触发 2 级空仓熔断（${params.marketCircuit.breakerReason}），强制清空正式池、仅列研究观察`
+      );
+    }
+
+    const indSummary = params.indSummaryMap.get(r.industry);
+    const card: LiveNewHighSignalCard = {
+      code: r.tsCode,
+      symbol: r.symbol,
+      name: r.name,
+      board: r.board,
+      boardLabel: BOARD_FULL_LABELS[r.board] ?? r.board,
+      industry: r.industry,
+      tradeDate: r.tradeDate,
+      plan,
+      planLabel,
+      poolStatus,
+      close: round2(r.close),
+      open: round2(r.open),
+      preClose: round2(r.preClose),
+      pctChgPct: round2(r.pctChg * 100),
+      intradayRetPct: round2((r.intradayRet ?? 0) * 100),
+      overnight3dSumPct: round2((r.overnight3dSum ?? 0) * 100),
+      atrCompressionRatio:
+        r.atrCompressionRatio !== null && Number.isFinite(r.atrCompressionRatio)
+          ? roundN(r.atrCompressionRatio, 3)
+          : null,
+      stockRet10dPct:
+        r.stockRet10d !== null && Number.isFinite(r.stockRet10d)
+          ? round2(r.stockRet10d * 100)
+          : null,
+      industryRet10dPct:
+        r.industryRet10d !== null && Number.isFinite(r.industryRet10d)
+          ? round2(r.industryRet10d * 100)
+          : null,
+      excessRet10dPct:
+        r.excessRet10d !== null && Number.isFinite(r.excessRet10d)
+          ? round2(r.excessRet10d * 100)
+          : null,
+      volumeRatio5d:
+        r.volumeRatio5d !== null && Number.isFinite(r.volumeRatio5d)
+          ? round2(r.volumeRatio5d)
+          : null,
+      turnoverRatePct: round2(r.turnoverRate),
+      amountBillion: round2(r.amount / 1e8),
+      circMvBillion: round2(r.circMv / 1e8),
+      listDays: r.listDays,
+      bodyRatio:
+        r.bodyRatio !== null && Number.isFinite(r.bodyRatio) ? round2(r.bodyRatio) : null,
+      isNewHigh3d: r.isNewHigh3d,
+      isNewHigh7d: r.isNewHigh7d,
+      isNewHigh10d: r.isNewHigh10d,
+      industryNewHigh10dCount: r.industryNewHigh10dCount,
+      industryPeerSampleCount: indSummary?.samplePeerCount ?? 1,
+      riskStatus,
+      riskCheckedAt: risk?.riskCheckedAt ?? params.riskCheckedAt,
+      riskEvents: risk?.riskEvents ?? [],
+      failClosedReason,
+      triggerReasons,
+    };
+
+    if (poolStatus === "risk_vetoed") {
+      riskVetoedSignals.push(card);
+    } else if (poolStatus === "near_miss_no_resonance") {
+      nearMissSingleStockSignals.push(card);
+    } else {
+      if (plan === "plan2" || plan === "both") formalPlan2Signals.push(card);
+      if (plan === "plan3" || plan === "both") formalPlan3Signals.push(card);
+    }
+  }
+
+  return {
+    formalPlan2Signals,
+    formalPlan3Signals,
+    nearMissSingleStockSignals,
+    riskVetoedSignals,
+  };
+}
+
+/**
  * 执行完整的全市场 3/7/10 日新高异构扫描 + 105 日截面 T+1 净期望审计 + P0-1 Fail-Closed 实时排雷
  */
 export async function runNewHighHeteroScan(options?: {
@@ -1328,11 +1472,12 @@ export async function runNewHighHeteroScan(options?: {
   // 1. 加载 5,225 只沪深 A 股基础代码 + 官方 128 细分行业与 IPO 上市日期映射
   const { catalog, industryMap } = await loadCatalogAndIndustryMap();
 
-  // 2. 全市场 5,225 股极速实时快照（约 1.2s；失败时 Fail-Fast，绝不静默返回或缓存 0 股空结果）
+  // 2. 全市场 5,225 股极速实时快照（约 1.2s；覆盖率不足时 Fail-Fast，防止残缺样本误判 Level 2 熔断）
   const quotes = await fetchAllMarketQuickQuotes(catalog);
-  if (quotes.size < 100) {
+  const minQuotesRequired = Math.max(100, Math.floor(catalog.length * 0.5));
+  if (quotes.size < minQuotesRequired) {
     throw new Error(
-      `全市场实时行情源（qt.gtimg.cn）响应异常，仅获取到 ${quotes.size} 只行情，请稍后重试`
+      `全市场实时行情源（qt.gtimg.cn）响应异常，仅获取到 ${quotes.size}/${catalog.length} 只行情（低于 50% 最低门控），请稍后重试`
     );
   }
   const marketCircuit = computeMarketCircuitFromQuotes(quotes, catalog.length);
@@ -1498,20 +1643,13 @@ export async function runNewHighHeteroScan(options?: {
   let p3AllSingleCnt = 0;
   let p3ResonanceCnt = 0;
 
-  // 按股票追踪前一日 atrCompressionRatio，用于对照模板注释“突破前波动压缩”使用 shift(1) 的效果
-  let plan2Shift1AtrMatchCount = 0;
-  let plan2Shift1AtrWithResonanceCount = 0;
-  const rowsByCode = new Map<string, EnrichedSignalRow[]>();
-
+  // Batch 3B：方案二主引擎已全面切换为严格 shift(1) 突破前波动压缩（atr3[t-1]/atr10[t-1]），
+  // 保留 plan2Shift1AtrMatchCount / plan2Shift1AtrWithResonanceCount 指标与主漏斗一致以兼容前端展示。
   for (const r of panelRows) {
-    const arr = rowsByCode.get(r.tsCode) ?? [];
-    arr.push(r);
-    rowsByCode.set(r.tsCode, arr);
-
     if (!r.baseValid) continue;
     baseValidCnt += 1;
 
-    // Plan 2 funnel
+    // Plan 2 funnel (strict shift(1) ATR compression)
     if (r.close10Prev !== null && r.close > r.close10Prev) {
       p2Close10Cnt += 1;
       if (r.high10Prev !== null && r.close >= 0.98 * r.high10Prev) {
@@ -1563,37 +1701,8 @@ export async function runNewHighHeteroScan(options?: {
     }
   }
 
-  for (const arr of rowsByCode.values()) {
-    for (let i = 1; i < arr.length; i++) {
-      const r = arr[i];
-      const prev = arr[i - 1];
-      const hitShift1 =
-        r.baseValid &&
-        r.close10Prev !== null &&
-        r.high10Prev !== null &&
-        prev.atrCompressionRatio !== null &&
-        r.overnight3dSum !== null &&
-        r.intradayRet !== null &&
-        r.excessRet10d !== null &&
-        r.volumeRatio5d !== null &&
-        r.close > r.close10Prev &&
-        r.close >= 0.98 * r.high10Prev &&
-        prev.atrCompressionRatio < 0.75 &&
-        r.overnight3dSum > 0.005 &&
-        r.intradayRet > 0.01 &&
-        r.intradayRet < 0.085 &&
-        r.excessRet10d > 0.02 &&
-        r.close >= 15.0 &&
-        r.volumeRatio5d >= 1.3 &&
-        r.volumeRatio5d <= 3.2;
-      if (hitShift1) {
-        plan2Shift1AtrMatchCount += 1;
-        if (r.industryNewHigh10dCount >= INDUSTRY_RESONANCE_MIN_COUNT) {
-          plan2Shift1AtrWithResonanceCount += 1;
-        }
-      }
-    }
-  }
+  const plan2Shift1AtrMatchCount = p2AllSingleCnt;
+  const plan2Shift1AtrWithResonanceCount = p2ResonanceCnt;
 
   const plan2Funnel: FunnelStep[] = [
     { step: "全量面板观测数", count: panelRows.length },
@@ -1601,9 +1710,9 @@ export async function runNewHighHeteroScan(options?: {
     { step: "+ 收盘创10日新高 (close > close_10_prev)", count: p2Close10Cnt },
     { step: "+ 站稳10日高点锚定区 (close ≥ 0.98 × high_10_prev)", count: p2High10AnchorCnt },
     {
-      step: "+ 模板原版 ATR3/ATR10 < 0.75（含当日突破K线未shift）",
+      step: "+ 突破前波动压缩 ATR3(t-1)/ATR10(t-1) < 0.75（严格 shift(1)）",
       count: p2AtrCnt,
-      note: "突破日当天TR放大，导致未shift(1)的ATR3/ATR10剧烈抬升，极易与当日阳线放量自相矛盾",
+      note: "已严格 shift(1) 仅使用突破日之前的历史波动率，消除当日突破K线前视与放量自相矛盾",
     },
     { step: "+ 近3日隔夜收益 > +0.5%", count: p2OvernightCnt },
     { step: "+ 日内温和阳线 (1% < intraday_ret < 8.5%)", count: p2IntradayCnt },
@@ -1717,91 +1826,18 @@ export async function runNewHighHeteroScan(options?: {
     sourceUnavailableCount = riskAudit.unavailableCount;
   }
 
-  const formalPlan2Signals: LiveNewHighSignalCard[] = [];
-  const formalPlan3Signals: LiveNewHighSignalCard[] = [];
-  const nearMissSingleStockSignals: LiveNewHighSignalCard[] = [];
-  const riskVetoedSignals: LiveNewHighSignalCard[] = [];
-
-  for (const r of t0SignalRows) {
-    const plan: "plan2" | "plan3" | "both" =
-      r.sigPlan2 && r.sigPlan3 ? "both" : r.sigPlan2 ? "plan2" : "plan3";
-    const planLabel =
-      plan === "both"
-        ? "方案二 + 方案三双共振"
-        : plan === "plan2"
-        ? "方案二 · 隔夜强势×波动压缩×特质新高"
-        : "方案三 · 二阶新高（唤醒→缩量洗盘→反包穿透）";
-
-    const risk = riskMap.get(r.tsCode);
-    // 严格 Fail-Closed：无结果或 source_unavailable 一律拦截，禁止静默放行
-    const riskStatus: RiskAuditStatus = risk?.status ?? "source_unavailable";
-    const failClosedReason =
-      riskStatus === "source_unavailable"
-        ? risk?.failClosedReason || "公告风控源不可用，未通过合规核验（Fail-Closed 拦截）"
-        : riskStatus === "risk_vetoed"
-        ? `近30日法定公告命中排雷红线：${(risk?.riskEvents ?? [])
-            .map((e) => `${e.categoryLabel}「${e.matchedKeyword}」`)
-            .join(" / ")}`
-        : undefined;
-
-    const passedResonance = r.industryNewHigh10dCount >= INDUSTRY_RESONANCE_MIN_COUNT;
-    const poolStatus: LiveNewHighSignalCard["poolStatus"] =
-      riskStatus !== "verified_clean"
-        ? "risk_vetoed"
-        : passedResonance
-        ? "formal"
-        : "near_miss_no_resonance";
-
-    const indSummary = indSummaryMap.get(r.industry);
-    const card: LiveNewHighSignalCard = {
-      code: r.tsCode,
-      symbol: r.symbol,
-      name: r.name,
-      board: r.board,
-      boardLabel: BOARD_FULL_LABELS[r.board] ?? r.board,
-      industry: r.industry,
-      tradeDate: r.tradeDate,
-      plan,
-      planLabel,
-      poolStatus,
-      close: round2(r.close),
-      open: round2(r.open),
-      preClose: round2(r.preClose),
-      pctChgPct: round2(r.pctChg * 100),
-      intradayRetPct: round2((r.intradayRet ?? 0) * 100),
-      overnight3dSumPct: round2((r.overnight3dSum ?? 0) * 100),
-      atrCompressionRatio:
-        r.atrCompressionRatio !== null ? roundN(r.atrCompressionRatio, 3) : null,
-      stockRet10dPct: r.stockRet10d !== null ? round2(r.stockRet10d * 100) : null,
-      industryRet10dPct: r.industryRet10d !== null ? round2(r.industryRet10d * 100) : null,
-      excessRet10dPct: r.excessRet10d !== null ? round2(r.excessRet10d * 100) : null,
-      volumeRatio5d: r.volumeRatio5d !== null ? round2(r.volumeRatio5d) : null,
-      turnoverRatePct: round2(r.turnoverRate),
-      amountBillion: round2(r.amount / 1e8),
-      circMvBillion: round2(r.circMv / 1e8),
-      listDays: r.listDays,
-      bodyRatio: r.bodyRatio !== null ? round2(r.bodyRatio) : null,
-      isNewHigh3d: r.isNewHigh3d,
-      isNewHigh7d: r.isNewHigh7d,
-      isNewHigh10d: r.isNewHigh10d,
-      industryNewHigh10dCount: r.industryNewHigh10dCount,
-      industryPeerSampleCount: indSummary?.samplePeerCount ?? 1,
-      riskStatus,
-      riskCheckedAt: risk?.riskCheckedAt ?? riskCheckedAt,
-      riskEvents: risk?.riskEvents ?? [],
-      failClosedReason,
-      triggerReasons: buildSignalReasons(r, plan),
-    };
-
-    if (poolStatus === "risk_vetoed") {
-      riskVetoedSignals.push(card);
-    } else if (poolStatus === "near_miss_no_resonance") {
-      nearMissSingleStockSignals.push(card);
-    } else {
-      if (plan === "plan2" || plan === "both") formalPlan2Signals.push(card);
-      if (plan === "plan3" || plan === "both") formalPlan3Signals.push(card);
-    }
-  }
+  const {
+    formalPlan2Signals,
+    formalPlan3Signals,
+    nearMissSingleStockSignals,
+    riskVetoedSignals,
+  } = classifyNewHighLiveSignals({
+    t0SignalRows,
+    riskMap,
+    riskCheckedAt,
+    indSummaryMap,
+    marketCircuit,
+  });
 
   const overallRiskStatus: "verified" | "partial_degraded" | "unavailable" =
     riskAuditCodes.length === 0
@@ -1820,7 +1856,7 @@ export async function runNewHighHeteroScan(options?: {
 
   if (marketCircuit.circuitBreakerLevel === 2) {
     dataGaps.unshift(
-      `【全局熔断红线警告】当前全市场触发 Level 2 熔断（${marketCircuit.breakerReason}），建议总仓位严格控制为 0%，以下信号仅作研究观察！`
+      `【全局熔断红线硬拦截】当前全市场触发 Level 2 熔断（${marketCircuit.breakerReason}），已强制清空方案二/方案三正式池（formal=0），所有合规候选仅降级至观察区供研究！`
     );
   }
 

@@ -68,6 +68,7 @@ interface PublicQuoteSupplement {
   peTtm: number | null;
   pb: number | null;
   marketCap: number | null;
+  floatMarketCap: number | null;
   asOfLabel: string | null;
   isSuspended: boolean;
 }
@@ -138,6 +139,7 @@ async function fetchPublicLiveQuotes(
         const volume = toFiniteNumber(parts[6]);
         const peRaw = toFiniteNumber(parts[39]);
         const pbRaw = toFiniteNumber(parts[46]);
+        const floatCapRaw = toFiniteNumber(parts[44]);
         const capRaw = toFiniteNumber(parts[45]);
 
         map.set(code, {
@@ -153,6 +155,7 @@ async function fetchPublicLiveQuotes(
           peTtm: peRaw !== null && peRaw !== 0 ? peRaw : null,
           pb: pbRaw !== null && pbRaw !== 0 ? pbRaw : null,
           marketCap: capRaw !== null && capRaw > 0 ? capRaw : null,
+          floatMarketCap: floatCapRaw !== null && floatCapRaw > 0 ? floatCapRaw : null,
           asOfLabel: latestTimeLabel,
           isSuspended: volume === 0 && (turnoverAmount === 0 || turnoverAmount === null),
         });
@@ -274,6 +277,7 @@ async function fetchPublicLiveSnapshot(
       low52w: hist?.low52w ?? null,
       turnoverAmount: q.turnoverAmount,
       marketCap: q.marketCap,
+      floatMarketCap: q.floatMarketCap,
       peTtm: q.peTtm,
       pb: q.pb,
       turnoverRate: q.turnoverRate,
@@ -766,6 +770,7 @@ async function fetchFromFuyaoOfficial(
       low52w: hist?.low52w ?? null,
       turnoverAmount,
       marketCap: supp?.marketCap ?? null,
+      floatMarketCap: supp?.floatMarketCap ?? null,
       peTtm: toFiniteNumber(val?.pe_ttm) ?? supp?.peTtm ?? null,
       pb: toFiniteNumber(val?.pb_mrq) ?? supp?.pb ?? null,
       psTtm: toFiniteNumber(val?.ps_ttm),
@@ -855,7 +860,21 @@ export function mapRawItemToStock(raw: unknown): StockItem | null {
     pickValue(r, ["marketCap", "totalMarketValue", "total_mv", "总市值"])
   );
   const marketCap =
-    rawMarketCap === null ? null : rawMarketCap > 1_000_000 ? rawMarketCap / 1e8 : rawMarketCap;
+    rawMarketCap === null || rawMarketCap <= 0
+      ? null
+      : rawMarketCap > 1_000_000
+      ? rawMarketCap / 1e8
+      : rawMarketCap;
+
+  const rawFloatCap = toFiniteNumber(
+    pickValue(r, ["floatMarketCap", "circMarketCap", "circ_mv", "float_mv", "流通市值"])
+  );
+  const floatMarketCap =
+    rawFloatCap === null || rawFloatCap <= 0
+      ? null
+      : rawFloatCap > 1_000_000
+      ? rawFloatCap / 1e8
+      : rawFloatCap;
 
   const rawSpark = pickValue(r, ["sparkline5d", "history5d", "trend5d"]);
   const sparkline5d = Array.isArray(rawSpark)
@@ -886,6 +905,7 @@ export function mapRawItemToStock(raw: unknown): StockItem | null {
     ),
     turnoverAmount,
     marketCap,
+    floatMarketCap,
     peTtm: toFiniteNumber(pickValue(r, ["pe_ttm", "peTtm", "pe", "市盈率(TTM)", "市盈率"])),
     pb: toFiniteNumber(pickValue(r, ["pb_mrq", "pb", "市净率"])),
     psTtm: toFiniteNumber(pickValue(r, ["ps_ttm", "psTtm", "市销率"])),

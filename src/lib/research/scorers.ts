@@ -101,26 +101,66 @@ export function classifyCapTag(
 }
 
 /**
- * 将碎片化子行业前缀聚合为真实大行业/主线题材桶，防止 72 股拆出 60 个“单股桶”制造假主线与假龙头。
+ * 将碎片化子行业与东方财富/申万 128 个官方细分行业准确聚合为真实大行业/主线题材桶，
+ * 严禁将“池外公告催化 / 池外资金异动 / 未分类”等合成标签拼成假主线与假龙头。
  */
 export function resolveMacroThemeKey(sector: string): string {
-  const s = sector.trim();
-  if (/疫苗|医疗|医药|CRO|创新药|生物制药|诊断/.test(s)) return "医药生物与医疗";
-  if (/光模块|光器件|算力|芯片|半导体|PCB|封装|基板|液冷|服务器|存储|射频|模拟|EDA|GPU|MLCC|碳化硅/.test(s)) {
+  const s = (sector ?? "").trim();
+  if (!s || s === "—" || s === "综合Ⅱ" || /^(?:未分类|未知|池外|其他题材|其他行业)/.test(s)) {
+    return "未分类独立标的";
+  }
+  if (/疫苗|医疗|医药|CRO|创新药|生物制药|生物制品|化学制药|中药|诊断|动物保健/.test(s)) {
+    return "医药生物与医疗";
+  }
+  if (/航天|卫星|军工|航发|航空装备|航海装备|地面兵装/.test(s)) {
+    return "商业航天与军工";
+  }
+  if (
+    /光模块|光器件|光学光电子|算力|芯片|半导体|PCB|封装|基板|液冷|服务器|存储|射频|模拟|EDA|GPU|MLCC|碳化硅|元件|消费电子|其他电子|电子化学品|计算机设备|通信设备|通信服务/.test(
+      s
+    )
+  ) {
     return "AI算力与半导体";
   }
-  if (/AI办公|多模态|鸿蒙|金融IT|AI Agent|AI安全|AI语料|短剧|影视|AI软件|AI金融/.test(s)) {
+  if (
+    /AI办公|多模态|鸿蒙|金融IT|AI Agent|AI安全|AI语料|短剧|影视|AI软件|AI金融|软件开发|IT服务|游戏|数字媒体|广告营销|出版|电视广播|互联网电商/.test(
+      s
+    )
+  ) {
     return "AI软件与应用";
   }
-  if (/机器人|减速器|空心杯|自动化|执行器|精密结构件|通信终端/.test(s)) {
+  if (
+    /机器人|减速器|空心杯|自动化|执行器|精密结构件|通信终端|电机|通用设备|专用设备|工程机械|轨交设备|汽车零部件|乘用车|商用车|摩托车|汽车服务/.test(
+      s
+    )
+  ) {
     return "人形机器人与智造";
   }
-  if (/电池|储能|光伏|电网|新能源|汽车玻璃/.test(s)) return "新能源与电力";
-  if (/航天|卫星|军工|航发/.test(s)) return "商业航天与军工";
-  if (/券商|互联网金融|金融科技|股份行|银行/.test(s)) return "大金融与券商";
-  if (/矿产|铜|金|稀土|资源/.test(s)) return "有色稀缺资源";
-  if (/白酒|白电|消费/.test(s)) return "大消费与蓝筹";
-  return s.split("·")[0].trim() || "其他题材";
+  if (/电池|储能|光伏|风电|电网|电力|电源设备|新能源|汽车玻璃|燃气|环保|环境治理/.test(s)) {
+    return "新能源与电力";
+  }
+  if (/券商|证券|互联网金融|金融科技|股份行|银行|保险|多元金融/.test(s)) {
+    return "大金融与券商";
+  }
+  if (/矿产|铜|金|稀土|资源|工业金属|小金属|贵金属|能源金属|金属新材料|普钢|特钢|冶钢原料/.test(s)) {
+    return "有色稀缺资源";
+  }
+  if (/煤炭|焦炭|油气|油服|炼化|化学原料|化学制品|化学纤维|农化制品|塑料|橡胶|玻璃玻纤|非金属材料/.test(s)) {
+    return "化工新材料与能源";
+  }
+  if (/房地产|房屋建设|基础建设|专业工程|工程咨询|水泥|装修建材|装修装饰|航运港口|航空机场|铁路公路|物流|贸易/.test(s)) {
+    return "基建地产与交运";
+  }
+  if (
+    /白酒|非白酒|白电|白色家电|黑色家电|小家电|厨卫电器|家电零部件|其他家电|照明设备|消费|食品|饮料|调味|养殖|饲料|种植|农业|农产品|渔业|林业|一般零售|专业连锁|旅游|酒店餐饮|服装家纺|纺织制造|家居用品|化妆品|个护用品|饰品|文娱用品|造纸|包装印刷|教育|体育|专业服务/.test(
+      s
+    )
+  ) {
+    return "大消费与蓝筹";
+  }
+  const head = s.split("·")[0].trim();
+  if (!head || /^(?:未分类|未知|池外|其他)/.test(head)) return "未分类独立标的";
+  return head;
 }
 
 /**
@@ -501,14 +541,12 @@ export function evaluateShortTermScore(
     positionRiskFactor = 0;
     positionRiskNotes.push("触碰一票否决门或空仓熔断红线，单票仓位归零");
   } else if (rf) {
-    if (rf.crowdedHotSeatOrQuant) {
-      if (rf.abandonDueToCrowding) {
-        positionRiskFactor = 0;
-        positionRiskNotes.push("龙虎榜一日游/量化砸盘或热度榜第一一致加速 → 直接放弃（×0）");
-      } else {
-        positionRiskFactor = round2(positionRiskFactor * 0.5);
-        positionRiskNotes.push("龙虎榜一日游/量化砸盘席位占比高或一致加速 → 仓位系数 ×0.5");
-      }
+    if (rf.abandonDueToCrowding) {
+      positionRiskFactor = 0;
+      positionRiskNotes.push("龙虎榜一日游/量化砸盘或高位高换手一致加速 → 直接放弃（×0）");
+    } else if (rf.crowdedHotSeatOrQuant) {
+      positionRiskFactor = round2(positionRiskFactor * 0.5);
+      positionRiskNotes.push("龙虎榜一日游/量化砸盘席位占比高或高位高换手拥挤 → 仓位系数 ×0.5");
     }
     if (rf.styleHeadwindDrain && positionRiskFactor > 0) {
       positionRiskFactor = round2(positionRiskFactor * 0.5);

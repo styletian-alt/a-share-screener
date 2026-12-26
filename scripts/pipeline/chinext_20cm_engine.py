@@ -96,19 +96,32 @@ PATTERN_NAMES: Dict[str, str] = {
 
 
 def round_half_up_2(value: float) -> float:
+    if not math.isfinite(value):
+        return 0.0
     return math.floor(value * 100 + 0.5) / 100.0
 
 
 def calc_chinext_limit_up_price(prev_close_raw: Optional[float]) -> Optional[float]:
-    if prev_close_raw is None or prev_close_raw <= 0:
+    if prev_close_raw is None or not math.isfinite(prev_close_raw) or prev_close_raw <= 0:
         return None
     return round_half_up_2(prev_close_raw * 1.20)
+
+
+def calc_chinext_limit_down_price(prev_close_raw: Optional[float]) -> Optional[float]:
+    if prev_close_raw is None or not math.isfinite(prev_close_raw) or prev_close_raw <= 0:
+        return None
+    return round_half_up_2(prev_close_raw * 0.80)
 
 
 def calc_clv(
     high_raw: Optional[float], low_raw: Optional[float], close_raw: Optional[float]
 ) -> Optional[float]:
-    if high_raw is None or low_raw is None or close_raw is None:
+    if (
+        high_raw is None
+        or low_raw is None
+        or close_raw is None
+        or not (math.isfinite(high_raw) and math.isfinite(low_raw) and math.isfinite(close_raw))
+    ):
         return None
     span = high_raw - low_raw
     if span <= 0:
@@ -125,6 +138,11 @@ def calc_gain_retention_rate(
         pre_start_close_raw is None
         or start_close_raw is None
         or consolidation_close_raw is None
+        or not (
+            math.isfinite(pre_start_close_raw)
+            and math.isfinite(start_close_raw)
+            and math.isfinite(consolidation_close_raw)
+        )
         or pre_start_close_raw <= 0
     ):
         return None
@@ -142,29 +160,42 @@ def calc_net_ev(
     transaction_cost_pct: float = 0.25,
     costs_already_deducted: bool = True,
 ) -> float:
+    if not (
+        math.isfinite(win_rate)
+        and math.isfinite(avg_win_pct)
+        and math.isfinite(avg_loss_pct)
+        and math.isfinite(transaction_cost_pct)
+    ):
+        return 0.0
     loss_rate = 1.0 - win_rate
     cost = 0.0 if costs_already_deducted else max(0.0, transaction_cost_pct)
     return round(win_rate * avg_win_pct - loss_rate * abs(avg_loss_pct) - cost, 4)
 
 
 def calc_wilson_ci_pct(wins: int, n: int, z: float = 1.96) -> Tuple[Optional[float], Optional[float]]:
-    if n <= 0:
+    if n <= 0 or wins < 0 or wins > n:
         return (None, None)
     p = wins / n
     denom = 1.0 + (z * z) / n
     center = (p + (z * z) / (2.0 * n)) / denom
-    half = (z * math.sqrt((p * (1.0 - p) + (z * z) / (4.0 * n)) / n)) / denom
+    half = (z * math.sqrt(max(0.0, (p * (1.0 - p) + (z * z) / (4.0 * n)) / n))) / denom
     return (round(max(0.0, center - half) * 100.0, 1), round(min(1.0, center + half) * 100.0, 1))
 
 
 def calc_half_kelly_cap_pct(
     win_rate: float, avg_win_pct: float, avg_loss_pct: float, cap_pct: float = 25.0
 ) -> float:
-    if win_rate <= 0 or win_rate >= 1 or avg_win_pct <= 0 or avg_loss_pct <= 0:
+    if (
+        not (math.isfinite(win_rate) and math.isfinite(avg_win_pct) and math.isfinite(avg_loss_pct))
+        or win_rate <= 0
+        or win_rate >= 1
+        or avg_win_pct <= 0
+        or avg_loss_pct <= 0
+    ):
         return 0.0
     b = avg_win_pct / avg_loss_pct
     full_kelly = (win_rate * b - (1.0 - win_rate)) / b
-    if full_kelly <= 0:
+    if not math.isfinite(full_kelly) or full_kelly <= 0:
         return 0.0
     return round(min(cap_pct, max(0.0, full_kelly * 0.5 * 100.0)), 1)
 
@@ -180,32 +211,57 @@ def safe_float(val: Any) -> Optional[float]:
 
 
 def detect_patterns_on_bars(df: pd.DataFrame) -> pd.DataFrame:
-    """单只正常创业板股票的未复权日 K 上识别 P1-P6 形态信号（严格无未来函数）。"""
+    """单只正常创业板股票的未复权日 K 上识别 P1-P6 形态信号（严格无未来函数、零除零与 Inf 污染）。"""
     work = df.sort_values("date").reset_index(drop=True).copy()
+    for col in ("open_raw", "high_raw", "low_raw", "close_raw", "volume"):
+        work[col] = pd.to_numeric(work[col], errors="coerce")
+
     work["prev_close_raw"] = work["close_raw"].shift(1)
-    work["limit_up_raw"] = work["prev_close_raw"].apply(
-        lambda x: calc_chinext_limit_up_price(None if pd.isna(x) else float(x))
+    safe_prev_close = work["prev_close_raw"].where(work["prev_close_raw"] > 0, np.nan)
+    work["limit_up_raw"] = pd.to_numeric(
+        work["prev_close_raw"].apply(
+            lambda x: calc_chinext_limit_up_price(None if pd.isna(x) else float(x))
+        ),
+        errors="coerce",
     )
-    work["limit_down_raw"] = work["prev_close_raw"].apply(
-        lambda x: None if pd.isna(x) or float(x) <= 0 else round_half_up_2(float(x) * 0.80)
+    work["limit_down_raw"] = pd.to_numeric(
+        work["prev_close_raw"].apply(
+            lambda x: calc_chinext_limit_down_price(None if pd.isna(x) else float(x))
+        ),
+        errors="coerce",
     )
-    work["pct_chg"] = (work["close_raw"] - work["prev_close_raw"]) / work["prev_close_raw"] * 100.0
-    work["hit_limit"] = work["high_raw"] >= (work["limit_up_raw"] - 0.005)
-    work["sealed_limit"] = work["close_raw"] >= (work["limit_up_raw"] - 0.005)
-    work["sealed_limit_down"] = work["close_raw"] <= (work["limit_down_raw"] + 0.005)
+    work["pct_chg"] = ((work["close_raw"] - safe_prev_close) / safe_prev_close * 100.0).replace(
+        [np.inf, -np.inf], np.nan
+    )
+    work["hit_limit"] = work["limit_up_raw"].notna() & (
+        work["high_raw"] >= (work["limit_up_raw"] - 0.005)
+    )
+    work["sealed_limit"] = work["limit_up_raw"].notna() & (
+        work["close_raw"] >= (work["limit_up_raw"] - 0.005)
+    )
+    work["sealed_limit_down"] = work["limit_down_raw"].notna() & (
+        work["close_raw"] <= (work["limit_down_raw"] + 0.005)
+    )
     work["blown_limit"] = work["hit_limit"] & (~work["sealed_limit"])
-    work["is_one_word"] = (work["low_raw"] >= (work["limit_up_raw"] - 0.005)) & work["sealed_limit"]
+    work["is_one_word"] = (
+        work["limit_up_raw"].notna()
+        & (work["low_raw"] >= (work["limit_up_raw"] - 0.005))
+        & work["sealed_limit"]
+    )
     work["clv"] = [
         calc_clv(safe_float(h), safe_float(l), safe_float(c))
         for h, l, c in zip(work["high_raw"], work["low_raw"], work["close_raw"])
     ]
-    work["vol_ma5"] = work["volume"].rolling(5).mean().shift(1)
-    work["vol_mult_5d"] = work["volume"] / work["vol_ma5"]
-    work["vol_ratio_prev"] = work["volume"] / work["volume"].shift(1)
+    safe_vol = work["volume"].where(work["volume"] > 0, np.nan)
+    work["vol_ma5"] = safe_vol.rolling(5, min_periods=5).mean().shift(1)
+    safe_vol_ma5 = work["vol_ma5"].where(work["vol_ma5"] > 0, np.nan)
+    safe_prev_vol = safe_vol.shift(1).where(safe_vol.shift(1) > 0, np.nan)
+    work["vol_mult_5d"] = (safe_vol / safe_vol_ma5).replace([np.inf, -np.inf], np.nan)
+    work["vol_ratio_prev"] = (safe_vol / safe_prev_vol).replace([np.inf, -np.inf], np.nan)
 
-    prev_hit = work["hit_limit"].shift(1).fillna(False)
-    prev_sealed = work["sealed_limit"].shift(1).fillna(False)
-    prev2_sealed = work["sealed_limit"].shift(2).fillna(False)
+    prev_hit = work["hit_limit"].shift(1).fillna(False).astype(bool)
+    prev_sealed = work["sealed_limit"].shift(1).fillna(False).astype(bool)
+    prev2_sealed = work["sealed_limit"].shift(2).fillna(False).astype(bool)
     prev_pct = work["pct_chg"].shift(1).fillna(0.0)
     pre_start_close = work["close_raw"].shift(2)
     start_close = work["close_raw"].shift(1)
@@ -215,7 +271,9 @@ def detect_patterns_on_bars(df: pd.DataFrame) -> pd.DataFrame:
         for p, s, c in zip(pre_start_close, start_close, work["close_raw"])
     ]
 
-    mature_mask = pd.Series(range(len(work)), index=work.index) >= 10
+    mature_mask = (pd.Series(range(len(work)), index=work.index) >= 10) & (
+        work["volume"].fillna(0.0) > 0
+    )
 
     work["sig_P1"] = mature_mask & work["sealed_limit"] & (~prev_sealed) & (~work["is_one_word"])
     work["sig_P2"] = (
@@ -260,27 +318,83 @@ def detect_patterns_on_bars(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def build_daily_regime_series(bars_by_code: Dict[str, pd.DataFrame]) -> pd.DataFrame:
-    """基于去偏差样本每日横截面宽度构造创业板情绪体制开关（严格无未来函数）。"""
+    """基于去偏差样本每日横截面宽度构造创业板情绪体制开关（严格无未来函数，排除前9日MA10缺失偏差）。"""
     rows = []
     for df in bars_by_code.values():
         tmp = df[["date", "close_raw", "pct_chg"]].copy()
-        tmp["ma10"] = tmp["close_raw"].rolling(10).mean()
-        tmp["above_ma10"] = tmp["close_raw"] >= tmp["ma10"]
+        tmp["ma10"] = tmp["close_raw"].rolling(10, min_periods=10).mean()
+        tmp["above_ma10"] = np.where(
+            tmp["ma10"].notna(), (tmp["close_raw"] >= tmp["ma10"]).astype(float), np.nan
+        )
         rows.append(tmp)
+    if not rows:
+        return pd.DataFrame(columns=["sample_n", "up_ratio", "big_loss_ratio", "above_ma10_ratio", "regime_ok"])
     all_df = pd.concat(rows, ignore_index=True)
     daily = (
         all_df.groupby("date")
         .agg(
             sample_n=("pct_chg", "count"),
-            up_ratio=("pct_chg", lambda s: float((s > 0).mean())),
-            big_loss_ratio=("pct_chg", lambda s: float((s <= -7.0).mean())),
-            above_ma10_ratio=("above_ma10", "mean"),
+            up_ratio=("pct_chg", lambda s: float((s.dropna() > 0).mean()) if s.notna().any() else 0.0),
+            big_loss_ratio=("pct_chg", lambda s: float((s.dropna() <= -7.0).mean()) if s.notna().any() else 0.0),
+            above_ma10_ratio=("above_ma10", lambda s: float(s.dropna().mean()) if s.notna().any() else 0.0),
         )
         .sort_index()
     )
     # 创业板风险可控体制：非大面积核按钮（大跌>=7%占比 < 12%）且至少 42% 标的位于 10 日均线上方
     daily["regime_ok"] = (daily["big_loss_ratio"] < 0.12) & (daily["above_ma10_ratio"] >= 0.42)
     return daily
+
+
+def resolve_chinext_exit_price(
+    df: pd.DataFrame, target_idx: int, initial_mode: str = "close"
+) -> Optional[float]:
+    """
+    创业板 20CM 退出日流动性与跌停/停牌顺延求解器：
+    - 目标退出日停牌（volume<=0）或封死 20% 跌停时，自动顺延至下一可成交交易日最早开盘；
+    - 若截至回测区间末日仍被一字跌停/停牌锁死，返回 None（严禁虚构跌停板逃生价）。
+    """
+    n = len(df)
+    if target_idx < 1 or target_idx >= n:
+        return None
+
+    for k in range(target_idx, n):
+        bar = df.iloc[k]
+        mode = initial_mode if k == target_idx else "open"
+        b_open = safe_float(bar.get("open_raw"))
+        b_high = safe_float(bar.get("high_raw"))
+        b_close = safe_float(bar.get("close_raw"))
+        b_vol = safe_float(bar.get("volume"))
+        if (
+            b_open is None
+            or b_high is None
+            or b_close is None
+            or b_vol is None
+            or b_open <= 0
+            or b_close <= 0
+            or b_vol <= 0
+        ):
+            continue
+
+        # 回溯最近一根有效前收盘计算当日 20% 跌停价（兼容多日停牌）
+        prev_close = None
+        for j in range(k - 1, -1, -1):
+            cand = safe_float(df.iloc[j].get("close_raw"))
+            if cand is not None and cand > 0:
+                prev_close = cand
+                break
+        limit_down = calc_chinext_limit_down_price(prev_close)
+
+        if mode == "open":
+            if limit_down is not None and b_open <= limit_down + 0.005:
+                if b_high <= limit_down + 0.005 or b_close <= limit_down + 0.005:
+                    continue
+            return b_open
+        else:
+            if limit_down is not None and b_close <= limit_down + 0.005:
+                continue
+            return b_close
+
+    return None
 
 
 @dataclass
@@ -354,13 +468,21 @@ def backtest_pattern_window(
                 continue
 
             entry_bar = df.iloc[entry_idx]
-            exit_bar = df.iloc[exit_idx]
-            prev_close = float(row["close_raw"])
-            entry_open = float(entry_bar["open_raw"])
-            entry_low = float(entry_bar["low_raw"])
-            entry_close = float(entry_bar["close_raw"])
-            exit_close = float(exit_bar["close_raw"])
-            if prev_close <= 0 or entry_open <= 0:
+            prev_close = safe_float(row.get("close_raw"))
+            entry_open = safe_float(entry_bar.get("open_raw"))
+            entry_low = safe_float(entry_bar.get("low_raw"))
+            entry_close = safe_float(entry_bar.get("close_raw"))
+            entry_vol = safe_float(entry_bar.get("volume"))
+            if (
+                prev_close is None
+                or entry_open is None
+                or entry_low is None
+                or entry_close is None
+                or entry_vol is None
+                or prev_close <= 0
+                or entry_open <= 0
+                or entry_vol <= 0
+            ):
                 continue
 
             entry_limit = calc_chinext_limit_up_price(prev_close) or float("inf")
@@ -370,22 +492,54 @@ def backtest_pattern_window(
             if entry_low >= entry_limit - 0.005 or open_gap_pct > max_open_gap_pct:
                 continue
 
-            final_exit_price = exit_close
-            # 严格遵守 A 股 T+1：最早于 entry_idx + 1 执行灾难左尾止损（未封死跌停才允许成交）
+            final_exit_price: Optional[float] = None
+            # 严格遵守 A 股 T+1：最早于 entry_idx + 1 执行灾难左尾止损（严查停牌与跌停封死；封死则顺延至下一可成交开盘）
             if catastrophe_stop_pct is not None and entry_idx + 1 < len(df):
                 t1_bar = df.iloc[entry_idx + 1]
-                t1_prev_close = float(entry_bar["close_raw"])
-                t1_limit_down = round_half_up_2(t1_prev_close * 0.80)
-                t1_not_locked_down = float(t1_bar["high_raw"]) > t1_limit_down + 0.005
-                if t1_not_locked_down:
-                    t1_open = float(t1_bar["open_raw"])
-                    t1_close = float(t1_bar["close_raw"])
+                t1_open = safe_float(t1_bar.get("open_raw"))
+                t1_high = safe_float(t1_bar.get("high_raw"))
+                t1_close = safe_float(t1_bar.get("close_raw"))
+                t1_vol = safe_float(t1_bar.get("volume"))
+                t1_limit_down = calc_chinext_limit_down_price(entry_close)
+                if (
+                    t1_open is not None
+                    and t1_high is not None
+                    and t1_close is not None
+                    and t1_vol is not None
+                    and t1_open > 0
+                    and t1_close > 0
+                    and t1_vol > 0
+                ):
+                    open_trapped = (
+                        t1_limit_down is not None
+                        and t1_open <= t1_limit_down + 0.005
+                        and (t1_high <= t1_limit_down + 0.005 or t1_close <= t1_limit_down + 0.005)
+                    )
+                    close_trapped = t1_limit_down is not None and t1_close <= t1_limit_down + 0.005
                     if (t1_open - entry_open) / entry_open * 100.0 <= catastrophe_stop_pct:
-                        final_exit_price = t1_open
+                        if not open_trapped:
+                            final_exit_price = t1_open
+                        else:
+                            # 开盘即触止损且被跌停封死 -> 强制顺延至下一可成交开盘出逃
+                            final_exit_price = resolve_chinext_exit_price(df, entry_idx + 2, "open")
+                            if final_exit_price is None:
+                                continue
                     elif (t1_close - entry_open) / entry_open * 100.0 <= catastrophe_stop_pct:
-                        final_exit_price = t1_close
+                        if not close_trapped:
+                            final_exit_price = t1_close
+                        else:
+                            final_exit_price = resolve_chinext_exit_price(df, entry_idx + 2, "open")
+                            if final_exit_price is None:
+                                continue
+
+            if final_exit_price is None:
+                final_exit_price = resolve_chinext_exit_price(df, exit_idx, "close")
+                if final_exit_price is None:
+                    continue
 
             gross_ret_pct = (final_exit_price - entry_open) / entry_open * 100.0
+            if not math.isfinite(gross_ret_pct):
+                continue
             net_ret_pct = gross_ret_pct - round_trip_cost_pct
             fillable_trades.append((str(entry_bar["date"])[:10], net_ret_pct))
 
@@ -460,7 +614,9 @@ def backtest_pattern_window(
 
 def fetch_debiased_chinext_universe(limit: int) -> Tuple[List[Dict[str, Any]], int, str]:
     """
-    从深交所官方 A 股列表按代码顺序等距抽样非 ST 创业板标的（零期末成交额/涨幅前视选择偏差）。
+    从深交所官方 A 股列表按代码顺序等距抽样非 ST/非退市 创业板标的（零期末成交额/涨幅前视选择偏差）。
+    若在线接口异常，优先降级至仓库自带全量 5,225 股目录 `data/research/a-share-codes.json`（同样等距抽样，杜绝精选白马池偏差）；
+    若两者皆不可用则按 Fail-Closed 抛错中止，严禁使用硬编码 45 股精选白马兜底。
     """
     import akshare as ak  # type: ignore
 
@@ -471,10 +627,12 @@ def fetch_debiased_chinext_universe(limit: int) -> Tuple[List[Dict[str, Any]], i
         df["_name"] = df["A股简称"].astype(str).str.strip()
         cyb = df[
             df["_symbol"].str.startswith(("300", "301"))
-            & (~df["_name"].str.upper().str.contains("ST"))
+            & (~df["_name"].str.upper().str.contains("ST|退", regex=True))
         ].copy()
         cyb = cyb.sort_values("_symbol").reset_index(drop=True)
         total_cyb = len(cyb)
+        if total_cyb == 0:
+            raise RuntimeError("深交所官方列表返回 0 只创业板标的")
         if limit > 0 and limit < total_cyb:
             idx = np.linspace(0, total_cyb - 1, limit, dtype=int)
             picked = cyb.iloc[idx]
@@ -493,33 +651,43 @@ def fetch_debiased_chinext_universe(limit: int) -> Tuple[List[Dict[str, Any]], i
         ]
         return universe, total_cyb, "akshare:szse_official_uniform_stride"
     except Exception as exc:
-        print(f"[WARN] 深交所列表获取失败({exc})，回退 45 只静态创业板代表池", file=sys.stderr)
-        seed_codes = [
-            ("300750", "宁德时代"), ("300059", "东方财富"), ("300308", "中际旭创"), ("300502", "新易盛"),
-            ("300760", "迈瑞医疗"), ("300124", "汇川技术"), ("300274", "阳光电源"), ("300394", "天孚通信"),
-            ("300014", "亿纬锂能"), ("300418", "昆仑万维"), ("300476", "胜宏科技"), ("300628", "亿联网络"),
-            ("300033", "同花顺"), ("300454", "深信服"), ("300496", "中科创达"), ("300433", "蓝思科技"),
-            ("300751", "迈为股份"), ("300223", "北京君正"), ("300661", "圣邦股份"), ("300782", "卓胜微"),
-            ("300316", "晶盛机电"), ("300122", "智飞生物"), ("300015", "爱尔眼科"), ("300347", "泰格医药"),
-            ("300003", "乐普医疗"), ("300408", "三环集团"), ("300450", "先导智能"), ("300896", "爱美客"),
-            ("300979", "华利集团"), ("300999", "金龙鱼"), ("300142", "沃森生物"), ("300251", "光线传媒"),
-            ("300024", "机器人"), ("300474", "景嘉微"), ("300364", "中文在线"), ("300339", "润和软件"),
-            ("300085", "银之杰"), ("300253", "卫宁健康"), ("300170", "汉得信息"), ("300674", "宇信科技"),
-            ("300567", "精测电子"), ("300604", "长川科技"), ("300724", "捷佳伟创"), ("300803", "指南针"),
-            ("301269", "华大九天"),
-        ]
+        print(f"[WARN] 深交所在线列表获取失败({exc})，改用本地全量目录 a-share-codes.json 等距去偏差抽样", file=sys.stderr)
+        catalog_path = Path(__file__).resolve().parents[2] / "data" / "research" / "a-share-codes.json"
+        if not catalog_path.exists():
+            raise RuntimeError(f"深交所在线列表与本地目录 {catalog_path} 均不可用，按 Fail-Closed 中止运行") from exc
+        parsed = json.loads(catalog_path.read_text(encoding="utf-8"))
+        items = parsed.get("items", [])
+        cyb_items = sorted(
+            [
+                it
+                for it in items
+                if str(it.get("b", "")).upper() == "CYB"
+                and str(it.get("s", "")).startswith(("300", "301"))
+                and "ST" not in str(it.get("n", "")).upper()
+                and "退" not in str(it.get("n", ""))
+            ],
+            key=lambda x: str(x.get("s", "")),
+        )
+        total_cyb = len(cyb_items)
+        if total_cyb == 0:
+            raise RuntimeError("本地 a-share-codes.json 未包含有效非 ST 创业板标的，按 Fail-Closed 中止运行") from exc
+        if limit > 0 and limit < total_cyb:
+            idx = np.linspace(0, total_cyb - 1, limit, dtype=int)
+            picked_items = [cyb_items[int(i)] for i in idx]
+        else:
+            picked_items = cyb_items
         universe = [
             {
-                "code": f"{sym}.SZ",
-                "symbol": sym,
-                "name": name,
+                "code": str(it["c"]).upper(),
+                "symbol": str(it["s"]).zfill(6),
+                "name": str(it["n"]).strip(),
                 "turnover_rate_pct": None,
                 "float_market_cap_billion": None,
                 "daily_turnover_billion": None,
             }
-            for sym, name in seed_codes[: (limit if limit > 0 else len(seed_codes))]
+            for it in picked_items
         ]
-        return universe, len(universe), "fallback_seed_universe:45_chinext_liquid"
+        return universe, total_cyb, "local_catalog:a_share_codes_uniform_stride"
 
 
 def fetch_unadjusted_daily_bars_akshare(
@@ -731,6 +899,9 @@ def run_pipeline(limit: int, lookback_days: int, hold_days: int, output_path: Pa
             if not bool(row.get(col)):
                 continue
             u = meta_by_code.get(code, {})
+            pct_val = safe_float(row.get("pct_chg"))
+            vm5_val = safe_float(row.get("vol_mult_5d"))
+            vrp_val = safe_float(row.get("vol_ratio_prev"))
             latest_candidates.append(
                 {
                     "code": code,
@@ -738,13 +909,14 @@ def run_pipeline(limit: int, lookback_days: int, hold_days: int, output_path: Pa
                     "pattern_id": pid,
                     "pattern_name": PATTERN_NAMES[pid],
                     "empirical_gate_status": gate_map[pid],
+                    "regime_ok": latest_regime_ok,
                     "trade_date": latest_trade_date,
-                    "close_raw": safe_float(row["close_raw"]),
-                    "pct_chg": round(float(row["pct_chg"]), 2) if pd.notna(row["pct_chg"]) else None,
-                    "clv": safe_float(row["clv"]),
-                    "gain_retention_pct": safe_float(row["gain_retention_pct"]),
-                    "vol_mult_5d": round(float(row["vol_mult_5d"]), 2) if pd.notna(row["vol_mult_5d"]) else None,
-                    "vol_ratio_prev": round(float(row["vol_ratio_prev"]), 2) if pd.notna(row["vol_ratio_prev"]) else None,
+                    "close_raw": safe_float(row.get("close_raw")),
+                    "pct_chg": round(pct_val, 2) if pct_val is not None else None,
+                    "clv": safe_float(row.get("clv")),
+                    "gain_retention_pct": safe_float(row.get("gain_retention_pct")),
+                    "vol_mult_5d": round(vm5_val, 2) if vm5_val is not None else None,
+                    "vol_ratio_prev": round(vrp_val, 2) if vrp_val is not None else None,
                     "turnover_rate_pct": u.get("turnover_rate_pct"),
                     "float_market_cap_billion": u.get("float_market_cap_billion"),
                     "daily_turnover_billion": u.get("daily_turnover_billion"),
@@ -785,7 +957,9 @@ def run_pipeline(limit: int, lookback_days: int, hold_days: int, output_path: Pa
     }
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    output_path.write_text(
+        json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False), encoding="utf-8"
+    )
     return result
 
 

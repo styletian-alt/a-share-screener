@@ -80,6 +80,7 @@ export interface FullMarketCandidate {
   amplitude: number;
   turnoverAmountBillion: number;
   turnoverRatePct: number | null;
+  floatCapBillion?: number | null;
   totalCapBillion: number | null;
   peTtm: number | null;
   pb: number | null;
@@ -342,8 +343,10 @@ export async function fetchFullMarketQuotesWithCoverage(
             const turnoverRatePct = parseFinite(fields[38]);
             const peTtm = parseFinite(fields[39]);
             const amplitude = parseFinite(fields[43]) ?? 0;
-            const floatCapBillion = parseFinite(fields[44]);
-            const totalCapBillion = parseFinite(fields[45]);
+            const floatCapRaw = parseFinite(fields[44]);
+            const totalCapRaw = parseFinite(fields[45]);
+            const floatCapBillion = floatCapRaw !== null && floatCapRaw > 0 ? floatCapRaw : null;
+            const totalCapBillion = totalCapRaw !== null && totalCapRaw > 0 ? totalCapRaw : null;
             const pb = parseFinite(fields[46]);
 
             const isSt = /ST|退/i.test(name);
@@ -1111,6 +1114,7 @@ export async function runFullMarketDiscoveryScan(options?: {
       amplitude: q.amplitude,
       turnoverAmountBillion: q.turnoverAmountBillion,
       turnoverRatePct: q.turnoverRatePct,
+      floatCapBillion: q.floatCapBillion,
       totalCapBillion: q.totalCapBillion,
       peTtm: q.peTtm,
       pb: q.pb,
@@ -1169,6 +1173,7 @@ export async function runFullMarketDiscoveryScan(options?: {
         amplitude: q.amplitude,
         turnoverAmountBillion: q.turnoverAmountBillion,
         turnoverRatePct: q.turnoverRatePct,
+        floatCapBillion: q.floatCapBillion,
         totalCapBillion: q.totalCapBillion,
         peTtm: q.peTtm,
         pb: q.pb,
@@ -1218,6 +1223,7 @@ export async function runFullMarketDiscoveryScan(options?: {
       amplitude: q.amplitude,
       turnoverAmountBillion: q.turnoverAmountBillion,
       turnoverRatePct: q.turnoverRatePct,
+      floatCapBillion: q.floatCapBillion,
       totalCapBillion: q.totalCapBillion,
       peTtm: q.peTtm,
       pb: q.pb,

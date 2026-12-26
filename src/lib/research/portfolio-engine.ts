@@ -200,9 +200,26 @@ async function fetchDailyCloseSeriesBatch(codes: string[]): Promise<Map<string, 
   return result;
 }
 
-function pearsonCorr(xs: number[], ys: number[]): number | null {
-  const n = Math.min(xs.length, ys.length);
+/**
+ * 按精确日期交集（YYYY-MM-DD）计算两套体系日收益率的 Pearson 相关系数，
+ * 彻底杜绝缺日过滤后按数组下标错位配对导致的假相关性。
+ */
+export function pearsonCorrByDate(
+  mapA: Map<string, number>,
+  mapB: Map<string, number>
+): number | null {
+  const xs: number[] = [];
+  const ys: number[] = [];
+  for (const [d, vx] of mapA.entries()) {
+    const vy = mapB.get(d);
+    if (vy !== undefined && Number.isFinite(vx) && Number.isFinite(vy)) {
+      xs.push(vx);
+      ys.push(vy);
+    }
+  }
+  const n = xs.length;
   if (n < 10) return null;
+
   let sumX = 0;
   let sumY = 0;
   for (let i = 0; i < n; i++) {
@@ -222,41 +239,57 @@ function pearsonCorr(xs: number[], ys: number[]): number | null {
     dy += vy * vy;
   }
   const den = Math.sqrt(dx * dy);
-  if (den <= 1e-12) return null;
+  if (!Number.isFinite(den) || den <= 1e-12) return null;
   return round2(Math.max(-1, Math.min(1, num / den)));
 }
 
 function seriesStats(rets: number[]) {
-  if (rets.length < 5) {
+  const valid = rets.filter((r) => Number.isFinite(r) && r > -0.99);
+  if (valid.length < 5) {
     return { annVolPct: null, totalRetPct: null, maxDdPct: null, worstDayPct: null, dailyStd: null };
   }
-  const n = rets.length;
-  const mean = rets.reduce((a, b) => a + b, 0) / n;
-  const variance = rets.reduce((a, b) => a + (b - mean) ** 2, 0) / Math.max(1, n - 1);
-  const std = Math.sqrt(variance);
+  const n = valid.length;
+  const mean = valid.reduce((a, b) => a + b, 0) / n;
+  const variance = valid.reduce((a, b) => a + (b - mean) ** 2, 0) / Math.max(1, n - 1);
+  const std = Math.sqrt(Math.max(0, variance));
 
   let eq = 1;
   let peak = 1;
   let maxDd = 0;
-  for (const r of rets) {
+  for (const r of valid) {
     eq *= 1 + r;
     if (eq > peak) peak = eq;
-    const dd = (peak - eq) / peak;
+    const dd = peak > 0 ? (peak - eq) / peak : 0;
     if (dd > maxDd) maxDd = dd;
   }
 
   return {
-    annVolPct: round2(std * Math.sqrt(252) * 100),
-    totalRetPct: round2((eq - 1) * 100),
-    maxDdPct: round2(maxDd * 100),
-    worstDayPct: round2(Math.min(...rets) * 100),
-    dailyStd: std,
+    annVolPct: Number.isFinite(std) ? round2(std * Math.sqrt(252) * 100) : null,
+    totalRetPct: Number.isFinite(eq) ? round2((eq - 1) * 100) : null,
+    maxDdPct: Number.isFinite(maxDd) ? round2(maxDd * 100) : null,
+    worstDayPct: round2(Math.min(...valid) * 100),
+    dailyStd: Number.isFinite(std) ? std : null,
   };
 }
 
-/** 高斯消元求解小型线性方程组 A x = b（n <= 4，用于协方差矩阵求逆计算多策略 Kelly 权重） */
-function solveLinearSystem(A: number[][], b: number[]): number[] | null {
+function seriesStatsFromDateMap(retMap: Map<string, number>) {
+  const orderedRets = Array.from(retMap.entries())
+    .sort((a, b) => (a[0] < b[0] ? -1 : 1))
+    .map(([, v]) => v);
+  return seriesStats(orderedRets);
+}
+
+/** 高斯消元求解小型线性方程组 A x = b（n <= 4，含非有限值与奇异主元保护） */
+export function solveLinearSystem(A: number[][], b: number[]): number[] | null {
   const n = b.length;
+  if (n === 0 || A.length !== n) return null;
+  for (let r = 0; r < n; r++) {
+    if (!A[r] || A[r].length !== n || !Number.isFinite(b[r])) return null;
+    for (let c = 0; c < n; c++) {
+      if (!Number.isFinite(A[r][c])) return null;
+    }
+  }
+
   const M = A.map((row, i) => [...row, b[i]]);
 
   for (let col = 0; col < n; col++) {
@@ -264,7 +297,9 @@ function solveLinearSystem(A: number[][], b: number[]): number[] | null {
     for (let r = col + 1; r < n; r++) {
       if (Math.abs(M[r][col]) > Math.abs(M[pivotRow][col])) pivotRow = r;
     }
-    if (Math.abs(M[pivotRow][col]) < 1e-10) return null;
+    if (!Number.isFinite(M[pivotRow][col]) || Math.abs(M[pivotRow][col]) < 1e-10) {
+      return null;
+    }
     [M[col], M[pivotRow]] = [M[pivotRow], M[col]];
 
     const piv = M[col][col];
@@ -276,28 +311,160 @@ function solveLinearSystem(A: number[][], b: number[]): number[] | null {
       for (let j = col; j <= n; j++) M[r][j] -= factor * M[col][j];
     }
   }
-  return M.map((row) => row[n]);
+  const sol = M.map((row) => row[n]);
+  return sol.every((v) => Number.isFinite(v)) ? sol : null;
 }
 
-function evalPortfolioSeries(
+/**
+ * 仅在活跃体系子矩阵（k×k）上执行带 Ledoit-Wolf 收缩与渐进式 Tikhonov 岭正则化的多策略凯利求逆：
+ * 1. 非活跃体系（0 只标的）绝不进入协方差矩阵，防止幽灵负权污染活跃体系配比；
+ * 2. 面对完全共线（rho=1.0）、零波动或非半正定（pairwise 缺日相关阵）奇异矩阵时，
+ *    自动递进岭正则直至正定可逆，极端异常回退至对角逆方差凯利（100% 无报错、无 NaN）。
+ */
+export function solveActiveSubmatrixKellyWeights(params: {
+  activeMask: boolean[];
+  correlationMatrix: Array<Array<number | null>>;
+  annStds: number[];
+  edgePrior: number[];
+  riskParityWeights: number[];
+}): number[] {
+  const n = params.activeMask.length;
+  const result = new Array<number>(n).fill(0);
+  const activeIndices: number[] = [];
+  for (let i = 0; i < n; i++) {
+    if (params.activeMask[i]) activeIndices.push(i);
+  }
+  if (activeIndices.length === 0) return result;
+  if (activeIndices.length === 1) {
+    result[activeIndices[0]] = 1;
+    return result;
+  }
+
+  const k = activeIndices.length;
+  const safeStds = activeIndices.map((idx) => {
+    const v = params.annStds[idx];
+    return typeof v === "number" && Number.isFinite(v) && v >= 0.05 ? v : 0.35;
+  });
+  const subEdges = activeIndices.map((idx) => {
+    const e = params.edgePrior[idx];
+    return typeof e === "number" && Number.isFinite(e) && e > 0 ? e : 0.01;
+  });
+
+  const ridgeLevels = [1e-4, 1e-2, 0.05, 0.2, 0.5];
+  let chosenSubSol: number[] | null = null;
+
+  for (const ridge of ridgeLevels) {
+    const subCov: number[][] = Array.from({ length: k }, (_, a) =>
+      Array.from({ length: k }, (__, b) => {
+        const idxA = activeIndices[a];
+        const idxB = activeIndices[b];
+        if (a === b) {
+          return safeStds[a] * safeStds[a] * (1 + ridge);
+        }
+        const rawCorr = params.correlationMatrix[idxA]?.[idxB];
+        const clampedCorr =
+          typeof rawCorr === "number" && Number.isFinite(rawCorr)
+            ? Math.max(-0.95, Math.min(0.95, rawCorr))
+            : 0.35;
+        // Ledoit-Wolf 风格非对角收缩（0.55），兼顾相关性去重与数值条件数稳定
+        return clampedCorr * 0.55 * safeStds[a] * safeStds[b];
+      })
+    );
+
+    const sol = solveLinearSystem(subCov, subEdges);
+    if (!sol) continue;
+
+    // 校验二次型 w^T Σ w > 0 且解向量无极端爆炸，防止非半正定相关矩阵产生数值反转
+    let quadForm = 0;
+    for (let a = 0; a < k; a++) {
+      for (let b = 0; b < k; b++) {
+        quadForm += sol[a] * subCov[a][b] * sol[b];
+      }
+    }
+    const maxAbs = Math.max(...sol.map((x) => Math.abs(x)));
+    if (Number.isFinite(quadForm) && quadForm > 1e-10 && Number.isFinite(maxAbs) && maxAbs < 1e6) {
+      chosenSubSol = sol;
+      break;
+    }
+  }
+
+  // 极端退化兜底：对角逆方差凯利（μ_i / σ_i^2），绝对有限且正定
+  const rawActivePos = activeIndices.map((_, a) => {
+    if (chosenSubSol) {
+      return Math.max(0, chosenSubSol[a]);
+    }
+    return Math.max(0, subEdges[a] / (safeStds[a] * safeStds[a]));
+  });
+
+  const sumPos = rawActivePos.reduce((acc, v) => acc + v, 0);
+  if (Number.isFinite(sumPos) && sumPos > 1e-12) {
+    activeIndices.forEach((idx, a) => {
+      result[idx] = rawActivePos[a] / sumPos;
+    });
+    return result;
+  }
+
+  // 全部解非正时回退风险平价权重（仍仅覆盖活跃体系）
+  let rpSum = 0;
+  for (const idx of activeIndices) {
+    const w = params.riskParityWeights[idx];
+    if (Number.isFinite(w) && w > 0) rpSum += w;
+  }
+  if (rpSum > 1e-12) {
+    for (const idx of activeIndices) {
+      const w = params.riskParityWeights[idx];
+      result[idx] = Number.isFinite(w) && w > 0 ? w / rpSum : 0;
+    }
+  } else {
+    for (const idx of activeIndices) {
+      result[idx] = 1 / k;
+    }
+  }
+  return result;
+}
+
+/**
+ * 按真实交易日并集（YYYY-MM-DD）对齐回测组合日收益序列，彻底消除跨日期错位叠加。
+ */
+export function evalPortfolioByDate(
   weights: number[],
-  systemRets: number[][],
+  systemRetMaps: Array<Map<string, number>>,
   systemStds: Array<number | null>,
   grossScale: number
 ): { annVolPct: number | null; maxDdPct: number | null; divRatio: number | null } {
-  const len = Math.max(...systemRets.map((r) => r.length));
-  if (len < 10) return { annVolPct: null, maxDdPct: null, divRatio: null };
+  if (!Number.isFinite(grossScale) || grossScale <= 0) {
+    return { annVolPct: null, maxDdPct: null, divRatio: null };
+  }
+
+  const allDatesSet = new Set<string>();
+  for (let i = 0; i < weights.length; i++) {
+    if (weights[i] > 0 && systemRetMaps[i]) {
+      for (const d of systemRetMaps[i].keys()) allDatesSet.add(d);
+    }
+  }
+  const sortedDates = Array.from(allDatesSet).sort();
+  if (sortedDates.length < 10) {
+    return { annVolPct: null, maxDdPct: null, divRatio: null };
+  }
 
   const portRets: number[] = [];
-  for (let t = 0; t < len; t++) {
+  for (const d of sortedDates) {
     let r = 0;
+    let hasContribution = false;
     for (let i = 0; i < weights.length; i++) {
       const w = weights[i] * grossScale;
-      if (w > 0 && t < systemRets[i].length) {
-        r += w * systemRets[i][t];
+      const val = systemRetMaps[i]?.get(d);
+      if (w > 0 && val !== undefined && Number.isFinite(val)) {
+        r += w * val;
+        hasContribution = true;
       }
     }
-    portRets.push(r);
+    if (hasContribution && Number.isFinite(r)) {
+      portRets.push(r);
+    }
+  }
+  if (portRets.length < 10) {
+    return { annVolPct: null, maxDdPct: null, divRatio: null };
   }
   const st = seriesStats(portRets);
 
@@ -305,12 +472,15 @@ function evalPortfolioSeries(
   let weightedStdSum = 0;
   for (let i = 0; i < weights.length; i++) {
     const s = systemStds[i];
-    if (s !== null && weights[i] > 0) {
+    if (s !== null && Number.isFinite(s) && weights[i] > 0) {
       weightedStdSum += weights[i] * grossScale * s;
     }
   }
   const divRatio =
-    st.dailyStd !== null && st.dailyStd > 1e-9 && weightedStdSum > 0
+    st.dailyStd !== null &&
+    Number.isFinite(st.dailyStd) &&
+    st.dailyStd > 1e-9 &&
+    weightedStdSum > 0
       ? round2(weightedStdSum / st.dailyStd)
       : null;
 
@@ -377,11 +547,11 @@ export async function generatePortfolioAllocation(params: {
     .sort()
     .slice(-61);
 
-  // 计算每套体系的等权篮子日收益率序列
-  const systemRets: number[][] = [];
+  // 计算每套体系按真实交易日键（YYYY-MM-DD）索引的等权篮子日收益率映射，彻底消灭缺日下标错位
+  const systemRetMaps: Array<Map<string, number>> = [];
   const systemStatsList = SYSTEM_ORDER.map((sid) => {
     const items = itemsBySys.get(sid) ?? [];
-    const rets: number[] = [];
+    const retMap = new Map<string, number>();
     for (let t = 1; t < alignedDates.length; t++) {
       const dPrev = alignedDates[t - 1];
       const dCurr = alignedDates[t];
@@ -390,18 +560,21 @@ export async function generatePortfolioAllocation(params: {
         const m = closeMaps.get(it.code.toUpperCase());
         const p0 = m?.get(dPrev);
         const p1 = m?.get(dCurr);
-        if (p0 && p1 && p0 > 0) dayRets.push((p1 - p0) / p0);
+        if (p0 && p1 && Number.isFinite(p0) && Number.isFinite(p1) && p0 > 0) {
+          dayRets.push((p1 - p0) / p0);
+        }
       }
       if (dayRets.length > 0) {
-        rets.push(dayRets.reduce((a, b) => a + b, 0) / dayRets.length);
+        retMap.set(dCurr, dayRets.reduce((a, b) => a + b, 0) / dayRets.length);
       }
     }
-    systemRets.push(rets);
-    return seriesStats(rets);
+    systemRetMaps.push(retMap);
+    return seriesStatsFromDateMap(retMap);
   });
 
   // 2. 判断是否已达 Milestone 3 自动校准阈值（>=20 个真实样本外已结算交易日）：
-  // 达标后直接切换为真实实盘 OOS 策略日净收益序列计算 4×4 相关性与经验凯利边际；否则继续用 60 日成分股篮子代理。
+  // 达标后直接切换为真实实盘 OOS 策略日净收益（按真实 t1_trade_date 对齐）计算 4×4 相关性与经验凯利边际；
+  // 否则继续用 60 日成分股篮子代理。
   const oosResolvedDays = params.oosReport?.resolvedTradingDays ?? 0;
   const calibrationMinDays = params.oosReport?.calibrationMinDays ?? 20;
   const useRealizedOos =
@@ -412,34 +585,34 @@ export async function generatePortfolioAllocation(params: {
     const oosDateSet = new Set<string>();
     for (const sid of SYSTEM_ORDER) {
       for (const row of params.oosReport.realizedDailyReturnsBySystem[sid] ?? []) {
-        oosDateSet.add(row.date);
+        if (row.date && Number.isFinite(row.netReturn)) {
+          oosDateSet.add(row.date);
+        }
       }
     }
     const oosDates = Array.from(oosDateSet).sort().slice(-60);
+    const oosDateAllow = new Set(oosDates);
     if (oosDates.length >= calibrationMinDays) {
       SYSTEM_ORDER.forEach((sid, idx) => {
-        const byDate = new Map(
-          (params.oosReport?.realizedDailyReturnsBySystem[sid] ?? []).map((r) => [
-            r.date,
-            r.netReturn,
-          ])
-        );
-        const realizedSeries = oosDates
-          .map((d) => byDate.get(d))
-          .filter((v): v is number => typeof v === "number");
-        if (realizedSeries.length >= 15) {
-          systemRets[idx] = realizedSeries;
-          systemStatsList[idx] = seriesStats(realizedSeries);
+        const realizedMap = new Map<string, number>();
+        for (const r of params.oosReport?.realizedDailyReturnsBySystem[sid] ?? []) {
+          if (oosDateAllow.has(r.date) && Number.isFinite(r.netReturn)) {
+            realizedMap.set(r.date, r.netReturn);
+          }
+        }
+        if (realizedMap.size >= 15) {
+          systemRetMaps[idx] = realizedMap;
+          systemStatsList[idx] = seriesStatsFromDateMap(realizedMap);
         }
       });
     }
   }
 
-  // 2b. 精确计算 4×4 Pearson 相关系数矩阵
+  // 2b. 按精确日期交集计算 4×4 Pearson 相关系数矩阵
   const correlationMatrix: Array<Array<number | null>> = SYSTEM_ORDER.map((_, i) =>
     SYSTEM_ORDER.map((__, j) => {
-      if (i === j) return systemRets[i].length >= 10 ? 1 : null;
-      return pearsonCorr(systemRets[i], systemRets[j]);
+      if (i === j) return systemRetMaps[i].size >= 10 ? 1 : null;
+      return pearsonCorrByDate(systemRetMaps[i], systemRetMaps[j]);
     })
   );
 
@@ -526,23 +699,19 @@ export async function generatePortfolioAllocation(params: {
       ? activeEdges.reduce((a, b) => a + b, 0) / activeEdges.length
       : 0.1;
 
-  // 仍保留正则化 Σ^{-1}μ 参考（30% 权重）与相关性惩罚风险平价凯利倾斜（70% 权重）融合，彻底杜绝单体系角解
-  const annStds = systemStatsList.map((s) => (s.annVolPct ? s.annVolPct / 100 : 0.35));
-  const cov: number[][] = SYSTEM_ORDER.map((_, i) =>
-    SYSTEM_ORDER.map((__, j) => {
-      const rho = i === j ? 1 : correlationMatrix[i][j] ?? 0.35;
-      const rawCov = rho * annStds[i] * annStds[j];
-      return i === j ? rawCov : rawCov * 0.55;
-    })
+  // 仅在活跃体系 k×k 子矩阵上做带岭正则化的 Σ^{-1}μ 求逆（25% 权重）与相关性惩罚风险平价凯利倾斜（75% 权重）融合
+  const annStds = systemStatsList.map((s) =>
+    s.annVolPct !== null && Number.isFinite(s.annVolPct) && s.annVolPct > 0
+      ? Math.max(0.05, s.annVolPct / 100)
+      : 0.35
   );
-  const solvedKelly = solveLinearSystem(cov, edgePrior);
-  const rawInvCovPos = SYSTEM_ORDER.map((_, i) =>
-    activeMask[i] ? Math.max(0, solvedKelly ? solvedKelly[i] : 0) : 0
-  );
-  const invCovSum = rawInvCovPos.reduce((a, b) => a + b, 0);
-  const normInvCov = rawInvCovPos.map((v, i) =>
-    invCovSum > 0 ? v / invCovSum : riskParityWeights[i]
-  );
+  const normInvCov = solveActiveSubmatrixKellyWeights({
+    activeMask,
+    correlationMatrix,
+    annStds,
+    edgePrior,
+    riskParityWeights,
+  });
 
   const anchoredRaw = SYSTEM_ORDER.map((_, i) => {
     if (!activeMask[i]) return 0;
@@ -567,9 +736,9 @@ export async function generatePortfolioAllocation(params: {
       : Math.min(regimeGrossCapPct / 100, Math.max(0.15, (regimeGrossCapPct / 100) * (kellyMultiplier / 0.5)));
 
   const systemStds = systemStatsList.map((s) => s.dailyStd);
-  const eqEval = evalPortfolioSeries(equalWeights, systemRets, systemStds, grossScale);
-  const rpEval = evalPortfolioSeries(riskParityWeights, systemRets, systemStds, grossScale);
-  const hkEval = evalPortfolioSeries(normKellyWeights, systemRets, systemStds, grossScale);
+  const eqEval = evalPortfolioByDate(equalWeights, systemRetMaps, systemStds, grossScale);
+  const rpEval = evalPortfolioByDate(riskParityWeights, systemRetMaps, systemStds, grossScale);
+  const hkEval = evalPortfolioByDate(normKellyWeights, systemRetMaps, systemStds, grossScale);
 
   const systemMetrics: SystemPortfolioMetrics[] = SYSTEM_ORDER.map((sid, i) => {
     const items = itemsBySys.get(sid) ?? [];
@@ -638,11 +807,17 @@ export async function generatePortfolioAllocation(params: {
     .map((entry) => {
       const cappedPct = round2(Math.min(singleStockHardCapPct, entry.rawWeightPct));
       const targetYuan = Math.round((totalCapitalYuan * cappedPct) / 100);
-      const lotCost = entry.item.latestClose * 100;
+      const validClose =
+        Number.isFinite(entry.item.latestClose) && entry.item.latestClose > 0
+          ? entry.item.latestClose
+          : 0;
+      const validStopLoss =
+        Number.isFinite(entry.stopLoss) && entry.stopLoss > 0 ? entry.stopLoss : validClose;
+      const lotCost = validClose * 100;
       const lots = lotCost > 0 ? Math.floor(targetYuan / lotCost) : 0;
       const suggestedShares = lots * 100;
-      const actualYuan = Math.round(suggestedShares * entry.item.latestClose);
-      const lossPerShare = Math.max(0, entry.item.latestClose - entry.stopLoss);
+      const actualYuan = Math.round(suggestedShares * validClose);
+      const lossPerShare = Math.max(0, validClose - validStopLoss);
       const maxSingleLossYuan = Math.round(suggestedShares * lossPerShare);
 
       return {
@@ -650,7 +825,7 @@ export async function generatePortfolioAllocation(params: {
         name: entry.item.name,
         boardLabel: entry.item.boardLabel,
         sector: entry.item.sector,
-        latestClose: entry.item.latestClose,
+        latestClose: validClose,
         systems: Array.from(entry.systems),
         isCrossSystemResonance: entry.systems.size >= 2,
         riskFactor: round2(entry.minRiskFactor),
@@ -658,7 +833,7 @@ export async function generatePortfolioAllocation(params: {
         targetYuan,
         suggestedShares,
         actualYuan,
-        stopLossPrice: entry.stopLoss,
+        stopLossPrice: validStopLoss,
         maxSingleLossYuan,
       };
     })

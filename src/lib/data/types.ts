@@ -47,6 +47,8 @@ export interface StockItem {
   turnoverAmount: number | null;
   /** 总市值（亿元，官方公开快照未返回时为 null） */
   marketCap: number | null;
+  /** 流通市值（亿元，来自腾讯 parts[44] 或上游接口，缺失时为 null，严禁自动补零） */
+  floatMarketCap?: number | null;
   /** 市盈率 PE(TTM)，亏损股为 null 或负值 */
   peTtm: number | null;
   /** 市净率 PB(MRQ) */
