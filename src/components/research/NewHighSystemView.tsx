@@ -2,13 +2,17 @@
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
+import { useRouter, useSearchParams } from "next/navigation";
 import {
   Activity,
   AlertTriangle,
   ArrowLeft,
+  Calendar,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Clock,
+  CloudCheck,
   Database,
   ExternalLink,
   Filter,
@@ -28,6 +32,8 @@ import {
   X,
   XCircle,
 } from "lucide-react";
+import { useAppState } from "@/components/AppStateProvider";
+import type { PersistenceBackend } from "@/lib/research/daily-scan-store";
 import type {
   BacktestAuditMetrics,
   CircuitBreakerLevel,
@@ -38,6 +44,16 @@ import type {
   StrategyStrictness,
   StrictnessModeSnapshot,
 } from "@/lib/research/new-high-engine";
+import type {
+  NewHighScanOutcome,
+  NewHighSnapshotDateSummary,
+  NewHighSnapshotVersionMeta,
+} from "@/lib/research/new-high-store";
+import {
+  evaluateFullMarketSnapshotIntegrity,
+  resolveStorageBackendBadge,
+  type FullMarketSnapshotIntegrity,
+} from "@/lib/research/ui-status-helpers";
 import { formatBeijingDateTime } from "@/lib/time/beijing";
 import { cn } from "@/lib/utils";
 
@@ -54,6 +70,27 @@ interface ManualThesisDraft {
 }
 
 const MANUAL_THESIS_STORAGE_KEY = "newhigh_manual_thesis_drafts_v1";
+const NEW_HIGH_RESCAN_COOLDOWN_SEC = 60;
+const NEW_HIGH_RESCAN_COOLDOWN_KEY = "qingpan:v1:new-high-rescan-cooldown-until";
+
+interface NewHighApiResponse extends Partial<NewHighAuditReport> {
+  found?: boolean;
+  requestedDate?: string | null;
+  requestedVersionId?: string | null;
+  fromCache?: boolean;
+  versionId?: string | null;
+  scanOutcome?: NewHighScanOutcome | null;
+  skippedIncomplete?: boolean;
+  integrity?: FullMarketSnapshotIntegrity | null;
+  storageBackend?: PersistenceBackend;
+  persistedToCloud?: boolean;
+  persistedToLocal?: boolean;
+  versions?: NewHighSnapshotVersionMeta[];
+  availableDates?: NewHighSnapshotDateSummary[];
+  error?: string;
+  code?: string;
+  retryAfterSec?: number;
+}
 
 const STRICTNESS_TABS: Array<{
   id: StrategyStrictness;
@@ -719,11 +756,108 @@ function PreferredSignalCard({
   );
 }
 
+interface ParsedNewHighSnapshotState {
+  versions?: NewHighSnapshotVersionMeta[];
+  availableDates?: NewHighSnapshotDateSummary[];
+  report: NewHighAuditReport | null;
+  notFoundDate: string | null;
+  scanDate?: string;
+  versionId: string;
+  storageBackend: PersistenceBackend;
+  scanBanner: {
+    outcome: NewHighScanOutcome;
+    effectiveCount?: number;
+    catalogTotal?: number;
+    durationSec?: string;
+    timeLabel?: string;
+    message?: string;
+  } | null;
+}
+
+function parseSnapshotStateFromApi(
+  json: NewHighApiResponse,
+  requestedDateFallback?: string
+): ParsedNewHighSnapshotState {
+  const nextVersions = Array.isArray(json.versions) ? json.versions : undefined;
+  const nextDates = Array.isArray(json.availableDates) ? json.availableDates : undefined;
+
+  if (json.found === false || !json.asOfDate || !json.marketCircuit) {
+    return {
+      versions: nextVersions,
+      availableDates: nextDates,
+      report: null,
+      notFoundDate: json.requestedDate ?? requestedDateFallback ?? null,
+      scanDate: requestedDateFallback,
+      versionId: "",
+      storageBackend: "none",
+      scanBanner: null,
+    };
+  }
+
+  const report = json as NewHighAuditReport;
+  const integrity =
+    json.integrity ??
+    evaluateFullMarketSnapshotIntegrity({
+      totalActiveNonSt: report.marketCircuit.totalActiveNonSt,
+      totalListedCatalog: report.marketCircuit.totalCatalog,
+    });
+  const backend: PersistenceBackend = json.storageBackend ?? "none";
+
+  return {
+    versions: nextVersions,
+    availableDates: nextDates,
+    report,
+    notFoundDate: null,
+    scanDate: report.asOfDate,
+    versionId: json.versionId || report.generatedAt,
+    storageBackend: backend,
+    scanBanner: {
+      outcome: integrity.isComplete ? "success" : "incomplete",
+      effectiveCount: integrity.effectiveCount,
+      catalogTotal: integrity.catalogTotal,
+      durationSec: (report.scanDurationMs / 1000).toFixed(1),
+      timeLabel: formatBeijingDateTime(report.generatedAt, {
+        includeDate: false,
+        includeSeconds: true,
+        fallback: "--:--:--",
+      }),
+    },
+  };
+}
+
 export function NewHighSystemView() {
+  const router = useRouter();
+  const searchParams = useSearchParams();
+  const { setSelectedResearchDate } = useAppState();
+  const urlDateParam = searchParams.get("date")?.trim() || "";
+  const urlVersionParam = searchParams.get("version")?.trim() || "";
+
   const [data, setData] = useState<NewHighAuditReport | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  // 日期切换、历史快照版本、云端归档与显式扫描状态
+  const [selectedScanDate, setSelectedScanDate] = useState<string>(
+    /^\d{4}-\d{2}-\d{2}$/.test(urlDateParam) ? urlDateParam : ""
+  );
+  const [selectedVersionId, setSelectedVersionId] = useState<string>(urlVersionParam);
+  const [notFoundDate, setNotFoundDate] = useState<string | null>(null);
+  const [storageBackend, setStorageBackend] = useState<PersistenceBackend>("none");
+  const [versions, setVersions] = useState<NewHighSnapshotVersionMeta[]>([]);
+  const [availableDates, setAvailableDates] = useState<NewHighSnapshotDateSummary[]>([]);
+  const [scanBanner, setScanBanner] = useState<{
+    outcome: NewHighScanOutcome;
+    effectiveCount?: number;
+    catalogTotal?: number;
+    durationSec?: string;
+    timeLabel?: string;
+    message?: string;
+  } | null>(null);
+
+  // 60 秒前端冷却倒计时（仅在完整快照状态下生效，写入 sessionStorage 防刷新绕过）
+  const [cooldownUntilMs, setCooldownUntilMs] = useState<number>(0);
+  const [nowTickMs, setNowTickMs] = useState<number>(0);
 
   // 策略宽松度（默认标准模式 >= 70分）、池子筛选、行业联动、排序、搜索
   const [strictness, setStrictness] = useState<StrategyStrictness>("standard");
@@ -741,6 +875,113 @@ export function NewHighSystemView() {
   const [manualDrafts, setManualDrafts] = useState<Record<string, ManualThesisDraft>>({});
   const poolAnchorRef = useRef<HTMLElement | null>(null);
 
+  const startRescanCooldown = (seconds: number) => {
+    const safeSec = Math.max(10, Math.min(300, Math.ceil(seconds)));
+    const now = Date.now();
+    const until = now + safeSec * 1000;
+    setCooldownUntilMs(until);
+    setNowTickMs(now);
+    try {
+      window.sessionStorage.setItem(NEW_HIGH_RESCAN_COOLDOWN_KEY, String(until));
+    } catch {
+      // ignore privacy mode storage error
+    }
+  };
+
+  useEffect(() => {
+    const hydrateTimer = window.setTimeout(() => {
+      try {
+        const raw = window.sessionStorage.getItem(NEW_HIGH_RESCAN_COOLDOWN_KEY);
+        const until = raw ? Number(raw) : 0;
+        const now = Date.now();
+        if (Number.isFinite(until) && until > now) {
+          setCooldownUntilMs(until);
+          setNowTickMs(now);
+        }
+      } catch {
+        // ignore
+      }
+    }, 0);
+    return () => window.clearTimeout(hydrateTimer);
+  }, []);
+
+  useEffect(() => {
+    if (cooldownUntilMs <= 0) return;
+    const timer = window.setInterval(() => {
+      const now = Date.now();
+      setNowTickMs(now);
+      if (now >= cooldownUntilMs) {
+        setCooldownUntilMs(0);
+        try {
+          window.sessionStorage.removeItem(NEW_HIGH_RESCAN_COOLDOWN_KEY);
+        } catch {
+          // ignore
+        }
+      }
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [cooldownUntilMs]);
+
+  const cooldownRemainingSec =
+    cooldownUntilMs > 0 && nowTickMs > 0
+      ? Math.max(0, Math.ceil((cooldownUntilMs - nowTickMs) / 1000))
+      : 0;
+
+  const syncUrlDate = (dateStr: string, versionId?: string) => {
+    if (!dateStr || !/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) return;
+    const qs = new URLSearchParams();
+    qs.set("date", dateStr);
+    if (versionId) qs.set("version", versionId);
+    router.replace(`/research/new-high?${qs.toString()}`, { scroll: false });
+    setSelectedResearchDate(dateStr);
+  };
+
+  const applyApiSnapshot = (json: NewHighApiResponse, requestedDateFallback?: string) => {
+    const parsed = parseSnapshotStateFromApi(json, requestedDateFallback);
+    if (parsed.versions) setVersions(parsed.versions);
+    if (parsed.availableDates) setAvailableDates(parsed.availableDates);
+    setData(parsed.report);
+    setNotFoundDate(parsed.notFoundDate);
+    if (parsed.scanDate) setSelectedScanDate(parsed.scanDate);
+    setSelectedVersionId(parsed.versionId);
+    setStorageBackend(parsed.storageBackend);
+    setScanBanner(parsed.scanBanner);
+  };
+
+  const loadSnapshotByQuery = async (opts?: {
+    date?: string;
+    version?: string;
+    syncUrl?: boolean;
+  }) => {
+    setLoading(true);
+    setError(null);
+    try {
+      const qs = new URLSearchParams({ strictness: "standard" });
+      if (opts?.date && /^\d{4}-\d{2}-\d{2}$/.test(opts.date)) {
+        qs.set("date", opts.date);
+      }
+      if (opts?.version) {
+        qs.set("version", opts.version);
+      }
+      const res = await fetch(`/api/research/new-high?${qs.toString()}`, {
+        cache: "no-store",
+      });
+      const json = (await res.json()) as NewHighApiResponse;
+      if (!res.ok || json.error) {
+        throw new Error(json.error || `HTTP ${res.status}`);
+      }
+      applyApiSnapshot(json, opts?.date);
+      if (opts?.syncUrl) {
+        const targetDate = opts.date || json.asOfDate;
+        if (targetDate) syncUrlDate(targetDate, opts.version);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "加载新高异构审计模块失败");
+    } finally {
+      setLoading(false);
+    }
+  };
+
   useEffect(() => {
     let cancelled = false;
     // 异步恢复本地手动编辑草稿（避免水合差异与 sync setState-in-effect）
@@ -757,17 +998,30 @@ export function NewHighSystemView() {
       }
     });
 
-    fetch("/api/research/new-high?strictness=standard", { cache: "no-store" })
+    const validUrlDate = /^\d{4}-\d{2}-\d{2}$/.test(urlDateParam) ? urlDateParam : undefined;
+    const qs = new URLSearchParams({ strictness: "standard" });
+    if (validUrlDate) qs.set("date", validUrlDate);
+    if (urlVersionParam) qs.set("version", urlVersionParam);
+
+    fetch(`/api/research/new-high?${qs.toString()}`, { cache: "no-store" })
       .then(async (res) => {
-        const json = (await res.json()) as NewHighAuditReport & { error?: string };
+        const json = (await res.json()) as NewHighApiResponse;
         if (!res.ok || json.error) {
           throw new Error(json.error || `HTTP ${res.status}`);
         }
         return json;
       })
-      .then((report) => {
+      .then((json) => {
         if (!cancelled) {
-          setData(report);
+          const parsed = parseSnapshotStateFromApi(json, validUrlDate);
+          if (parsed.versions) setVersions(parsed.versions);
+          if (parsed.availableDates) setAvailableDates(parsed.availableDates);
+          setData(parsed.report);
+          setNotFoundDate(parsed.notFoundDate);
+          if (parsed.scanDate) setSelectedScanDate(parsed.scanDate);
+          setSelectedVersionId(parsed.versionId);
+          setStorageBackend(parsed.storageBackend);
+          setScanBanner(parsed.scanBanner);
           setError(null);
         }
       })
@@ -782,7 +1036,7 @@ export function NewHighSystemView() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [urlDateParam, urlVersionParam]);
 
   const handleSaveDraft = (code: string, draft: ManualThesisDraft) => {
     setManualDrafts((prev) => {
@@ -809,23 +1063,135 @@ export function NewHighSystemView() {
     });
   };
 
+  const currentIntegrity = useMemo(
+    () =>
+      data
+        ? evaluateFullMarketSnapshotIntegrity({
+            totalActiveNonSt: data.marketCircuit.totalActiveNonSt,
+            totalListedCatalog: data.marketCircuit.totalCatalog,
+          })
+        : null,
+    [data]
+  );
+  const isIncompleteSnapshot = Boolean(
+    (currentIntegrity && !currentIntegrity.isComplete) ||
+      scanBanner?.outcome === "incomplete"
+  );
+  const lastScanFailed = scanBanner?.outcome === "failed";
+
   const handleForceRefresh = async () => {
+    if (refreshing || (!isIncompleteSnapshot && !lastScanFailed && cooldownRemainingSec > 0)) {
+      return;
+    }
     setRefreshing(true);
     setError(null);
     try {
+      // 通过服务端鉴权代理路由携带 force=true 绕过缓存与休市短路，强制执行全市场 ~5,225 股扫描与 P0-1 排雷
       const res = await fetch(
-        `/api/research/new-high?force=true&strictness=${encodeURIComponent(strictness)}`,
-        { cache: "no-store" }
+        `/api/research/new-high/rescan?force=true&strictness=${encodeURIComponent(strictness)}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ force: true, strictness }),
+          cache: "no-store",
+        }
       );
-      const json = (await res.json()) as NewHighAuditReport & { error?: string };
+      const json = (await res.json()) as NewHighApiResponse;
+      if (res.status === 429) {
+        const waitSec = json.retryAfterSec ?? 30;
+        startRescanCooldown(Math.min(NEW_HIGH_RESCAN_COOLDOWN_SEC, Math.max(15, waitSec)));
+        setScanBanner({
+          outcome: "failed",
+          message: json.error || `扫描任务正在进行中，请 ${waitSec} 秒后重试`,
+        });
+        return;
+      }
       if (!res.ok || json.error) {
         throw new Error(json.error || `HTTP ${res.status}`);
       }
-      setData(json);
+
+      const returnedIntegrity =
+        json.integrity ??
+        (json.marketCircuit
+          ? evaluateFullMarketSnapshotIntegrity({
+              totalActiveNonSt: json.marketCircuit.totalActiveNonSt,
+              totalListedCatalog: json.marketCircuit.totalCatalog,
+            })
+          : null);
+
+      if (json.scanOutcome === "incomplete" || (returnedIntegrity && !returnedIntegrity.isComplete)) {
+        // 残缺快照不覆盖云端已有完整快照；若当前屏幕上已有完整快照则继续保留展示，仅在顶部显式告警
+        if (Array.isArray(json.versions)) setVersions(json.versions);
+        if (Array.isArray(json.availableDates)) setAvailableDates(json.availableDates);
+        if (!data || (currentIntegrity && !currentIntegrity.isComplete)) {
+          applyApiSnapshot(json);
+        }
+        setScanBanner({
+          outcome: "incomplete",
+          effectiveCount: returnedIntegrity?.effectiveCount ?? json.marketCircuit?.totalActiveNonSt ?? 0,
+          catalogTotal: returnedIntegrity?.catalogTotal ?? json.marketCircuit?.totalCatalog ?? 5225,
+          durationSec: json.scanDurationMs ? (json.scanDurationMs / 1000).toFixed(1) : undefined,
+          timeLabel: formatBeijingDateTime(json.generatedAt, {
+            includeDate: false,
+            includeSeconds: true,
+            fallback: "--:--:--",
+          }),
+          message: "本次重扫结果未达 85%/4500 只完整性红线，已自动保护未覆盖云端已有完整快照",
+        });
+        return;
+      }
+
+      applyApiSnapshot(json);
+      if (json.asOfDate) {
+        syncUrlDate(json.asOfDate, json.versionId || json.generatedAt);
+      }
+      // 完整快照重扫成功后进入 60 秒冷却倒计时
+      startRescanCooldown(NEW_HIGH_RESCAN_COOLDOWN_SEC);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "重扫失败");
+      const msg = err instanceof Error ? err.message : "全市场实时重扫失败";
+      if (data) {
+        // 已有上一条完整快照时，继续保留完整快照展示，在顶部明确标注失败原因
+        setScanBanner({
+          outcome: "failed",
+          message: msg,
+        });
+      } else {
+        setError(msg);
+      }
     } finally {
       setRefreshing(false);
+    }
+  };
+
+  const handleDatePickerChange = (nextDate: string) => {
+    if (!nextDate || !/^\d{4}-\d{2}-\d{2}$/.test(nextDate)) return;
+    setSelectedScanDate(nextDate);
+    setSelectedVersionId("");
+    syncUrlDate(nextDate);
+    void loadSnapshotByQuery({ date: nextDate });
+  };
+
+  const handleVersionSelectChange = (rawVal: string) => {
+    if (rawVal.startsWith("ver::")) {
+      const parts = rawVal.split("::");
+      const d = parts[1];
+      const v = parts.slice(2).join("::");
+      if (d && v) {
+        setSelectedScanDate(d);
+        setSelectedVersionId(v);
+        syncUrlDate(d, v);
+        void loadSnapshotByQuery({ date: d, version: v });
+      }
+      return;
+    }
+    if (rawVal.startsWith("date::")) {
+      const d = rawVal.slice("date::".length);
+      if (d) {
+        setSelectedScanDate(d);
+        setSelectedVersionId("");
+        syncUrlDate(d);
+        void loadSnapshotByQuery({ date: d });
+      }
     }
   };
 
@@ -941,22 +1307,51 @@ export function NewHighSystemView() {
     ? circuitStyleForLevel(data.marketCircuit.circuitBreakerLevel)
     : circuitStyleForLevel(0);
 
+  const effectiveScanDate = selectedScanDate || data?.asOfDate || availableDates[0]?.scanDate || "";
+  const versionsForCurrentDate = useMemo(
+    () => versions.filter((v) => v.scanDate === effectiveScanDate),
+    [versions, effectiveScanDate]
+  );
+  const latestCompleteDate =
+    availableDates.find((d) => d.hasCompleteSnapshot)?.scanDate ??
+    availableDates[0]?.scanDate ??
+    null;
+  const isViewingLatestVersion =
+    !latestCompleteDate ||
+    (data?.asOfDate === latestCompleteDate &&
+      (!versionsForCurrentDate[0] || selectedVersionId === versionsForCurrentDate[0].versionId));
+
+  const storageBadge = resolveStorageBackendBadge(storageBackend);
+  const activeVersionSelectValue =
+    selectedVersionId && versions.some((v) => v.versionId === selectedVersionId)
+      ? `ver::${effectiveScanDate}::${selectedVersionId}`
+      : `date::${effectiveScanDate}`;
+
+  const rescanDisabled =
+    loading ||
+    refreshing ||
+    (!isIncompleteSnapshot && !lastScanFailed && cooldownRemainingSec > 0);
+
   return (
     <div className="space-y-5 px-4 py-4 md:px-6">
-      {/* ==================== 1. 顶部精简控制栏：基准日 + 宽度 + 动态熔断 + 宽松度切换 ==================== */}
+      {/* ==================== 1. 顶部控制栏：标题 + 宽松度 + 强制实时重扫 + 扫描日期/历史版本 ==================== */}
       <header className="space-y-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs">
         <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
           <div>
             <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-blue-700">
               <Link
-                href="/research"
+                href={
+                  effectiveScanDate
+                    ? `/research?date=${encodeURIComponent(effectiveScanDate)}`
+                    : "/research"
+                }
                 className="inline-flex items-center gap-1 rounded-lg px-2 py-0.5 transition hover:bg-blue-50"
               >
                 <ArrowLeft className="h-3.5 w-3.5" />
                 返回四大投研
               </Link>
               <span className="text-slate-300">/</span>
-              <span className="text-slate-600">独立量化与实盘交易模块 V2.3</span>
+              <span className="text-slate-600">独立量化与实盘交易模块 V2.4</span>
             </div>
             <h1 className="mt-1 text-xl font-extrabold tracking-tight text-slate-900 sm:text-2xl">
               3/7/10日新高异构选股 &amp; T+1 净期望审计
@@ -987,150 +1382,334 @@ export function NewHighSystemView() {
             <button
               type="button"
               onClick={() => void handleForceRefresh()}
-              disabled={loading || refreshing}
-              className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white shadow-2xs transition hover:bg-slate-800 disabled:opacity-60"
+              disabled={rescanDisabled}
+              title={
+                isIncompleteSnapshot
+                  ? "当前快照不完整，点击立即强制重扫全市场 5,225 股补全"
+                  : cooldownRemainingSec > 0 && !lastScanFailed
+                  ? `完整快照防频繁重扫冷却中，请 ${cooldownRemainingSec} 秒后重试`
+                  : "携带 force=true 绕过缓存与休市短路，强制执行全市场 ~5,225 股新高扫描与 P0-1 排雷并归档至 Supabase"
+              }
+              className={cn(
+                "inline-flex items-center justify-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold text-white shadow-2xs transition disabled:cursor-not-allowed disabled:bg-slate-400",
+                isIncompleteSnapshot
+                  ? "bg-amber-600 hover:bg-amber-700"
+                  : "bg-slate-900 hover:bg-slate-800"
+              )}
             >
               {refreshing ? (
                 <Loader2 className="h-3.5 w-3.5 animate-spin" />
               ) : (
                 <RefreshCw className="h-3.5 w-3.5" />
               )}
-              {refreshing ? "全市场重扫中…" : "强制实时重扫"}
+              {refreshing
+                ? "全市场重扫中…"
+                : isIncompleteSnapshot
+                ? "补全重扫全市场"
+                : !lastScanFailed && cooldownRemainingSec > 0
+                ? `重扫冷却中（${cooldownRemainingSec}s）`
+                : "强制实时重扫"}
             </button>
           </div>
         </div>
 
-        {/* 精简状态指标条（仅加载成功后展示） */}
-        {!loading && data && activeSnap ? (
-          <div className="space-y-2.5 border-t border-slate-100 pt-3">
-            <div className="grid grid-cols-1 gap-2.5 md:grid-cols-3 tabular-nums">
-              {/* 基准日 & 面板覆盖 */}
-              <div className="flex items-center justify-between rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2 text-xs">
-                <div>
-                  <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-500">
-                    <Layers className="h-3.5 w-3.5 text-blue-600" />
-                    数据基准日 &amp; 滚动历史源
-                  </div>
-                  <div className="mt-0.5 font-extrabold text-slate-900">
-                    {data.asOfDate}
-                    <span className="ml-2 text-[11px] font-medium text-slate-500">
-                      5,225 股初筛 · {data.universeStats.klinePanelStocks}×{data.universeStats.klineTradingDays}日面板
-                    </span>
-                  </div>
-                </div>
-                <span
-                  className={cn(
-                    "shrink-0 rounded-md border px-2 py-0.5 text-[10px] font-semibold",
-                    data.rollingHistoryMeta.available
-                      ? "border-emerald-200 bg-emerald-50 text-emerald-800"
-                      : "border-slate-200 bg-white text-slate-600"
-                  )}
-                  title={data.rollingHistoryMeta.note}
-                >
-                  {data.rollingHistoryMeta.available ? "Supabase ≥1年库" : "已预留 Supabase 1年库"}
+        {/* 显式扫描状态与云端持久化状态栏（成功 / 残缺 / 失败三态清晰标注） */}
+        {!loading && (scanBanner || data) ? (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200/80 bg-slate-50/80 px-3 py-2 text-xs">
+            <div className="flex flex-wrap items-center gap-2">
+              {scanBanner?.outcome === "failed" ? (
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-rose-300 bg-rose-50 px-2.5 py-1 font-bold text-rose-800">
+                  ❌ 扫描失败（{scanBanner.message || "上游接口异常"}，当前继续展示上一条完整快照）
                 </span>
-              </div>
-
-              {/* 市场情绪宽度（含动态跌停占比） */}
-              <div className="rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2 text-xs">
-                <div className="flex items-center justify-between text-[11px] font-semibold text-slate-500">
-                  <span className="inline-flex items-center gap-1">
-                    <Activity className="h-3.5 w-3.5 text-indigo-600" />
-                    市场情绪宽度（动态占比）
-                  </span>
-                  <span>成交 {data.marketCircuit.totalTurnoverBillion.toFixed(0)}亿</span>
-                </div>
-                <div className="mt-0.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 font-bold text-slate-900">
-                  <span>上涨 {data.marketCircuit.upRatioPct.toFixed(1)}%</span>
-                  <span
-                    className={
-                      data.marketCircuit.medianReturnPct >= 0
-                        ? "text-[var(--up)]"
-                        : "text-[var(--down)]"
-                    }
-                  >
-                    中位数 {fmtDirectPct(data.marketCircuit.medianReturnPct)}
-                  </span>
-                  <span className="text-[11px] font-semibold text-slate-600">
-                    跌停 {data.marketCircuit.limitDownCount}家 ({data.marketCircuit.limitDownRatioPct.toFixed(2)}%) · 共振行业{" "}
-                    {data.marketCircuit.resonantIndustryCount}个
-                  </span>
-                </div>
-              </div>
-
-              {/* 重构后的熔断风控状态（解耦仓位提示） */}
-              <div className={cn("rounded-xl border px-3 py-2 text-xs", circuitStyles.banner)}>
-                <div className="flex items-center justify-between gap-2">
-                  <span className="inline-flex items-center gap-1 font-extrabold">
-                    {data.marketCircuit.circuitBreakerLevel >= 1 ? (
-                      <ShieldAlert className="h-3.5 w-3.5" />
-                    ) : (
-                      <ShieldCheck className="h-3.5 w-3.5" />
-                    )}
-                    {data.marketCircuit.circuitStatusLabel}
-                  </span>
-                  <span className="rounded-md bg-white/80 px-1.5 py-0.5 text-[11px] font-extrabold">
-                    建议总仓 ≤ {data.marketCircuit.positionCapPct}%
-                  </span>
-                </div>
-                <p className="mt-0.5 line-clamp-1 text-[11px] opacity-90" title={data.marketCircuit.positionAdvice}>
-                  {data.marketCircuit.positionAdvice}
-                </p>
-              </div>
+              ) : scanBanner?.outcome === "incomplete" ? (
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-300 bg-amber-50 px-2.5 py-1 font-bold text-amber-950">
+                  ⚠️ 快照不完整（仅{" "}
+                  {(scanBanner.effectiveCount ?? 0).toLocaleString()} /{" "}
+                  {(scanBanner.catalogTotal ?? 5225).toLocaleString()} 只），请重扫补全
+                  {scanBanner.message ? ` · ${scanBanner.message}` : ""}
+                </span>
+              ) : scanBanner?.outcome === "success" ? (
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-1 font-bold text-emerald-800 tabular-nums">
+                  ✅ 全市场扫描成功（实际{" "}
+                  {(scanBanner.effectiveCount ?? data?.marketCircuit.totalActiveNonSt ?? 0).toLocaleString()}{" "}
+                  / {(scanBanner.catalogTotal ?? data?.marketCircuit.totalCatalog ?? 5225).toLocaleString()} 只 · 耗时{" "}
+                  {scanBanner.durationSec ?? "--"}s · {scanBanner.timeLabel ?? "--:--:--"}）
+                </span>
+              ) : null}
             </div>
 
-            {/* 第二行精简条：P0-1 公告核验 + 当前宽松度样本置信度 */}
-            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600">
-              <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              {data ? (
                 <span
                   className={cn(
-                    "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-semibold",
-                    data.riskGuardSummary.overallStatus === "verified"
+                    "inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 font-bold",
+                    storageBadge.tone === "ok"
                       ? "border-emerald-200 bg-emerald-50 text-emerald-800"
-                      : "border-rose-300 bg-rose-50 text-rose-800"
+                      : storageBadge.tone === "danger"
+                      ? "border-rose-300 bg-rose-50 text-rose-800"
+                      : "border-slate-200 bg-white text-slate-700"
                   )}
                 >
-                  {data.riskGuardSummary.overallStatus === "verified" ? (
-                    <ShieldCheck className="h-3 w-3" />
-                  ) : (
-                    <ShieldAlert className="h-3 w-3" />
-                  )}
-                  P0-1 30日公告：审核 {data.riskGuardSummary.auditedCandidates} · 放行{" "}
-                  {data.riskGuardSummary.verifiedCleanCount} · 拦截{" "}
-                  {data.riskGuardSummary.riskVetoedCount + data.riskGuardSummary.sourceUnavailableCount}
+                  <CloudCheck className="h-3.5 w-3.5" />
+                  {storageBackend === "supabase"
+                    ? "已归档至云端 (Supabase)"
+                    : storageBadge.label}
                 </span>
-                <span className="text-slate-400">
-                  核验 {fmtBeijingTime(data.riskGuardSummary.riskCheckedAt)}
-                </span>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-1.5 tabular-nums">
-                <span className="text-slate-500">当前模式样本置信度：</span>
-                {plan2Metrics ? (
-                  <span
-                    className={cn(
-                      "rounded-full border px-2 py-0.5 font-semibold",
-                      confidenceBadgeClass(plan2Metrics.sampleConfidence)
-                    )}
-                  >
-                    方案二 · {plan2Metrics.sampleConfidence.label}
-                  </span>
-                ) : null}
-                {plan3Metrics ? (
-                  <span
-                    className={cn(
-                      "rounded-full border px-2 py-0.5 font-semibold",
-                      confidenceBadgeClass(plan3Metrics.sampleConfidence)
-                    )}
-                  >
-                    方案三 · {plan3Metrics.sampleConfidence.label}
-                  </span>
-                ) : null}
-              </div>
+              ) : null}
+              <span className="text-[11px] text-slate-500 tabular-nums">
+                已归档 {availableDates.length} 日 / {versions.length} 个历史版本
+              </span>
             </div>
           </div>
         ) : null}
+
+        {/* 精简状态指标条（左一卡片升级为可交互「扫描日期」+「历史快照版本」选择器） */}
+        {!loading ? (
+          <div className="space-y-2.5 border-t border-slate-100 pt-3">
+            <div className="grid grid-cols-1 gap-2.5 md:grid-cols-3 tabular-nums">
+              {/* 左一卡片：交互式「扫描日期」+「历史快照版本」选择器（对齐全市场雷达与四大投研） */}
+              <div className="space-y-2 rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2 text-xs">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-slate-600">
+                    <Layers className="h-3.5 w-3.5 text-blue-600" />
+                    扫描日期 &amp; 历史快照版本
+                  </span>
+                  {!isViewingLatestVersion && latestCompleteDate ? (
+                    <button
+                      type="button"
+                      onClick={() => handleDatePickerChange(latestCompleteDate)}
+                      className="rounded-md border border-blue-200 bg-blue-50 px-1.5 py-0.5 text-[10px] font-bold text-blue-700 hover:bg-blue-100"
+                    >
+                      最新({latestCompleteDate.slice(5)})
+                    </button>
+                  ) : data ? (
+                    <span className="text-[10px] font-medium text-slate-500">
+                      面板 {data.universeStats.klinePanelStocks}×{data.universeStats.klineTradingDays}日
+                    </span>
+                  ) : null}
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <label className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-2 py-1">
+                    <Calendar className="h-3.5 w-3.5 text-blue-700 shrink-0" />
+                    <span className="text-[11px] font-semibold text-slate-500">扫描日期</span>
+                    <input
+                      type="date"
+                      aria-label="选择新高审计扫描日期"
+                      value={effectiveScanDate}
+                      onChange={(e) => handleDatePickerChange(e.target.value)}
+                      className="bg-transparent text-xs font-extrabold text-slate-900 focus:outline-none"
+                    />
+                  </label>
+
+                  <label className="inline-flex min-w-0 flex-1 items-center gap-1 rounded-lg border border-slate-200 bg-white px-2 py-1">
+                    <Clock className="h-3.5 w-3.5 text-slate-500 shrink-0" />
+                    <select
+                      aria-label="历史快照版本"
+                      value={activeVersionSelectValue}
+                      onChange={(e) => handleVersionSelectChange(e.target.value)}
+                      disabled={versions.length === 0 && availableDates.length === 0}
+                      className="w-full min-w-0 truncate bg-transparent text-[11px] font-semibold text-slate-800 focus:outline-none disabled:text-slate-400"
+                    >
+                      {versions.length === 0 && availableDates.length === 0 ? (
+                        <option value={`date::${effectiveScanDate}`}>暂无历史快照版本</option>
+                      ) : null}
+
+                      {versionsForCurrentDate.length > 0 ? (
+                        <optgroup label={`当日快照版本（${effectiveScanDate} · ${versionsForCurrentDate.length}版）`}>
+                          {versionsForCurrentDate.map((v, idx) => (
+                            <option key={v.versionId} value={`ver::${v.scanDate}::${v.versionId}`}>
+                              {formatBeijingDateTime(v.savedAt, {
+                                includeDate: false,
+                                includeSeconds: true,
+                              })}
+                              {idx === 0 ? " [最新]" : ""} · {v.totalActiveNonSt}/{v.totalCatalog}只 ·{" "}
+                              {v.scanStatus === "complete" ? "✅完整" : "⚠️残缺"}
+                            </option>
+                          ))}
+                        </optgroup>
+                      ) : null}
+
+                      {availableDates.length > 0 ? (
+                        <optgroup label={`全部已归档日期（共 ${availableDates.length} 天）`}>
+                          {availableDates.map((d) => (
+                            <option key={d.scanDate} value={`date::${d.scanDate}`}>
+                              {d.scanDate} {formatBeijingDateTime(d.latestSavedAt, { includeDate: false })} ·{" "}
+                              {d.totalActiveNonSt}/{d.totalCatalog}只 ·{" "}
+                              {d.hasCompleteSnapshot ? "✅完整" : "⚠️残缺"}（{d.versionCount}版）
+                            </option>
+                          ))}
+                        </optgroup>
+                      ) : null}
+
+                      {notFoundDate ? (
+                        <option value={`date::${notFoundDate}`}>
+                          {notFoundDate}（当日无已归档快照）
+                        </option>
+                      ) : null}
+                    </select>
+                  </label>
+                </div>
+              </div>
+
+              {data && activeSnap ? (
+                <>
+                  {/* 市场情绪宽度（含动态跌停占比） */}
+                  <div className="rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2 text-xs">
+                    <div className="flex items-center justify-between text-[11px] font-semibold text-slate-500">
+                      <span className="inline-flex items-center gap-1">
+                        <Activity className="h-3.5 w-3.5 text-indigo-600" />
+                        市场情绪宽度（动态占比）
+                      </span>
+                      <span>成交 {data.marketCircuit.totalTurnoverBillion.toFixed(0)}亿</span>
+                    </div>
+                    <div className="mt-0.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 font-bold text-slate-900">
+                      <span>上涨 {data.marketCircuit.upRatioPct.toFixed(1)}%</span>
+                      <span
+                        className={
+                          data.marketCircuit.medianReturnPct >= 0
+                            ? "text-[var(--up)]"
+                            : "text-[var(--down)]"
+                        }
+                      >
+                        中位数 {fmtDirectPct(data.marketCircuit.medianReturnPct)}
+                      </span>
+                      <span className="text-[11px] font-semibold text-slate-600">
+                        跌停 {data.marketCircuit.limitDownCount}家 ({data.marketCircuit.limitDownRatioPct.toFixed(2)}%) · 共振行业{" "}
+                        {data.marketCircuit.resonantIndustryCount}个
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* 重构后的熔断风控状态（解耦仓位提示） */}
+                  <div className={cn("rounded-xl border px-3 py-2 text-xs", circuitStyles.banner)}>
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-1 font-extrabold">
+                        {data.marketCircuit.circuitBreakerLevel >= 1 ? (
+                          <ShieldAlert className="h-3.5 w-3.5" />
+                        ) : (
+                          <ShieldCheck className="h-3.5 w-3.5" />
+                        )}
+                        {data.marketCircuit.circuitStatusLabel}
+                      </span>
+                      <span className="rounded-md bg-white/80 px-1.5 py-0.5 text-[11px] font-extrabold">
+                        建议总仓 ≤ {data.marketCircuit.positionCapPct}%
+                      </span>
+                    </div>
+                    <p
+                      className="mt-0.5 line-clamp-1 text-[11px] opacity-90"
+                      title={data.marketCircuit.positionAdvice}
+                    >
+                      {data.marketCircuit.positionAdvice}
+                    </p>
+                  </div>
+                </>
+              ) : (
+                <div className="md:col-span-2 flex items-center justify-between rounded-xl border border-dashed border-slate-300 bg-slate-50 px-3 py-2 text-xs text-slate-600">
+                  <span>
+                    {notFoundDate
+                      ? `暂无 ${notFoundDate} 的已归档新高审计快照，可在左侧选择其他历史日期或点击右上角强制实时重扫。`
+                      : "等待加载或执行全市场新高审计快照。"}
+                  </span>
+                  {latestCompleteDate ? (
+                    <button
+                      type="button"
+                      onClick={() => handleDatePickerChange(latestCompleteDate)}
+                      className="shrink-0 rounded-lg bg-blue-700 px-3 py-1.5 text-xs font-bold text-white hover:bg-blue-800"
+                    >
+                      加载最新完整快照（{latestCompleteDate}）
+                    </button>
+                  ) : null}
+                </div>
+              )}
+            </div>
+
+            {/* 第二行精简条：P0-1 公告核验 + 当前宽松度样本置信度 */}
+            {data && activeSnap ? (
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span
+                    className={cn(
+                      "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-semibold",
+                      data.riskGuardSummary.overallStatus === "verified"
+                        ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+                        : "border-rose-300 bg-rose-50 text-rose-800"
+                    )}
+                  >
+                    {data.riskGuardSummary.overallStatus === "verified" ? (
+                      <ShieldCheck className="h-3 w-3" />
+                    ) : (
+                      <ShieldAlert className="h-3 w-3" />
+                    )}
+                    P0-1 30日公告：审核 {data.riskGuardSummary.auditedCandidates} · 放行{" "}
+                    {data.riskGuardSummary.verifiedCleanCount} · 拦截{" "}
+                    {data.riskGuardSummary.riskVetoedCount + data.riskGuardSummary.sourceUnavailableCount}
+                  </span>
+                  <span className="text-slate-400">
+                    核验 {fmtBeijingTime(data.riskGuardSummary.riskCheckedAt)}
+                  </span>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5 tabular-nums">
+                  <span className="text-slate-500">当前模式样本置信度：</span>
+                  {plan2Metrics ? (
+                    <span
+                      className={cn(
+                        "rounded-full border px-2 py-0.5 font-semibold",
+                        confidenceBadgeClass(plan2Metrics.sampleConfidence)
+                      )}
+                    >
+                      方案二 · {plan2Metrics.sampleConfidence.label}
+                    </span>
+                  ) : null}
+                  {plan3Metrics ? (
+                    <span
+                      className={cn(
+                        "rounded-full border px-2 py-0.5 font-semibold",
+                        confidenceBadgeClass(plan3Metrics.sampleConfidence)
+                      )}
+                    >
+                      方案三 · {plan3Metrics.sampleConfidence.label}
+                    </span>
+                  ) : null}
+                </div>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
       </header>
+
+      {/* 空日期归档提示卡片 */}
+      {!loading && !error && !data && notFoundDate ? (
+        <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-10 text-center space-y-3">
+          <div className="text-base font-bold text-slate-800">
+            暂无 {notFoundDate} 的 3/7/10日新高异构审计归档快照
+          </div>
+          <p className="text-xs text-slate-500">
+            该日期可能为非交易日或尚未执行归档。您可以在上方「扫描日期 / 历史快照版本」中切换已有归档日期，或点击下方加载最新完整快照。
+          </p>
+          <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+            {latestCompleteDate ? (
+              <button
+                type="button"
+                onClick={() => handleDatePickerChange(latestCompleteDate)}
+                className="rounded-xl border border-blue-200 bg-blue-50 px-4 py-2 text-xs font-bold text-blue-800 hover:bg-blue-100"
+              >
+                加载最新完整快照（{latestCompleteDate}）
+              </button>
+            ) : null}
+            <button
+              type="button"
+              disabled={refreshing}
+              onClick={() => void handleForceRefresh()}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-slate-900 px-4 py-2 text-xs font-bold text-white hover:bg-slate-800 disabled:opacity-50"
+            >
+              <RefreshCw className={cn("h-3.5 w-3.5", refreshing ? "animate-spin" : "")} />
+              强制实时重扫并归档至云端
+            </button>
+          </div>
+        </div>
+      ) : null}
 
       {/* 加载态 */}
       {loading ? (

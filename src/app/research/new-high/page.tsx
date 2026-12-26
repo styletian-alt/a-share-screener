@@ -1,3 +1,5 @@
+import React, { Suspense } from "react";
+import { Loader2 } from "lucide-react";
 import { NewHighSystemView } from "@/components/research/NewHighSystemView";
 
 export const metadata = {
@@ -7,5 +9,16 @@ export const metadata = {
 };
 
 export default function NewHighAuditPage() {
-  return <NewHighSystemView />;
+  return (
+    <Suspense
+      fallback={
+        <div className="flex items-center justify-center gap-2 py-20 text-sm text-slate-600">
+          <Loader2 className="h-5 w-5 animate-spin text-blue-700" />
+          正在初始化 3/7/10日新高异构选股与云端历史快照模块…
+        </div>
+      }
+    >
+      <NewHighSystemView />
+    </Suspense>
+  );
 }

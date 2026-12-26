@@ -483,9 +483,12 @@ test("Batch 5: schema.sql enforces search_path='' on all trigger functions & .gi
     "/data/research/reviews/",
     "/data/research/market-discovery/",
     "/data/research/oos-snapshots/",
+    "/data/research/new-high-snapshots/",
   ]) {
     assert.ok(gitignore.includes(runtimeDir), `.gitignore must exclude ${runtimeDir}`);
   }
+  assert.ok(sql.includes("public.new_high_audit_snapshots"));
+  assert.ok(sql.includes("idx_new_high_audit_snapshots_status_date_saved"));
 });
 
 test("Full-market rescan guard: concurrency mutex lock, 5-min freshness & closed-market cache policy", () => {
@@ -698,6 +701,7 @@ test("Server-side proxy routes attach Bearer secret only on server and expose ze
   for (const rel of [
     "src/app/api/research/full-market/rescan/route.ts",
     "src/app/api/research/oos-tracker/proxy/route.ts",
+    "src/app/api/research/new-high/rescan/route.ts",
   ]) {
     const src = fs.readFileSync(path.join(process.cwd(), rel), "utf-8");
     assert.ok(/export const maxDuration = 300;/.test(src), `${rel} must set maxDuration = 300`);
@@ -706,11 +710,29 @@ test("Server-side proxy routes attach Bearer secret only on server and expose ze
     assert.ok(src.includes("getServerAdminSecret"), `${rel} must read secret strictly on server`);
   }
 
-  const clientSrc = fs.readFileSync(
+  for (const clientRel of [
+    "src/components/research/FullMarketPortfolioView.tsx",
+    "src/components/research/NewHighSystemView.tsx",
+  ]) {
+    const clientSrc = fs.readFileSync(path.join(process.cwd(), clientRel), "utf-8");
+    assert.equal(
+      /ADMIN_API_TOKEN|CRON_SECRET|SUPABASE_SERVICE_ROLE_KEY|NEXT_PUBLIC_ADMIN|NEXT_PUBLIC_CRON/.test(
+        clientSrc
+      ),
+      false,
+      `${clientRel} must never reference server secrets`
+    );
+  }
+  const fullMarketClient = fs.readFileSync(
     path.join(process.cwd(), "src/components/research/FullMarketPortfolioView.tsx"),
     "utf-8"
   );
-  assert.ok(clientSrc.includes("/api/research/full-market/rescan"));
-  assert.ok(clientSrc.includes("/api/research/oos-tracker/proxy"));
-  assert.equal(/ADMIN_API_TOKEN|CRON_SECRET|SUPABASE_SERVICE_ROLE_KEY|NEXT_PUBLIC_ADMIN|NEXT_PUBLIC_CRON/.test(clientSrc), false);
+  assert.ok(fullMarketClient.includes("/api/research/full-market/rescan"));
+  assert.ok(fullMarketClient.includes("/api/research/oos-tracker/proxy"));
+
+  const newHighClient = fs.readFileSync(
+    path.join(process.cwd(), "src/components/research/NewHighSystemView.tsx"),
+    "utf-8"
+  );
+  assert.ok(newHighClient.includes("/api/research/new-high/rescan"));
 });

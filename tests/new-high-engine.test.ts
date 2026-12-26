@@ -12,8 +12,10 @@ import {
   studentTTwoSidedPValue,
   type DailyOhlcvBar,
   type EnrichedSignalRow,
+  type NewHighAuditReport,
   type StockSignalMeta,
 } from "@/lib/research/new-high-engine";
+import { saveNewHighAuditSnapshot } from "@/lib/research/new-high-store";
 import type { StockRiskAuditResult } from "@/lib/research/risk-guard";
 
 function makeDates(count: number): string[] {
@@ -709,4 +711,115 @@ test("8. 优选标的卡片 8 大字段（交易锚点与投研逻辑）完整�
   assert.ok(card.researchThesis.hypeLogic.includes("通信设备"));
   assert.ok(card.researchThesis.expectationGap.length > 10);
   assert.ok(card.researchThesis.riskFactors.includes("P0-1"));
+});
+
+test("9. 新高快照持久化守卫：残缺快照绝不覆盖云端完整快照，完整快照正常落库", async () => {
+  const makeMinimalReport = (activeNonSt: number): NewHighAuditReport => {
+    const circuit = evaluateMarketCircuitBreaker({
+      totalCatalog: 5225,
+      totalActiveNonSt: activeNonSt,
+      upCount: Math.round(activeNonSt * 0.5),
+      downCount: Math.round(activeNonSt * 0.5),
+      upRatioPct: 50,
+      medianReturnPct: 0.1,
+      limitUpCount: 40,
+      limitDownCount: 5,
+      totalTurnoverBillion: 11000,
+      resonantIndustryCount: 3,
+    });
+    return {
+      generatedAt: "2026-12-26T12:55:00.000Z",
+      asOfDate: "2026-12-25",
+      scanDurationMs: 5200,
+      activeStrictness: "standard",
+      rollingHistoryMeta: {
+        source: "live_panel_fallback",
+        tableName: "new_high_daily_panel_snapshots",
+        configured: true,
+        available: false,
+        targetLookbackDays: 250,
+        actualTradingDays: 105,
+        actualStockCoverage: 280,
+        note: "test",
+      },
+      universeStats: {
+        totalCatalog: 5225,
+        industryMapCoverage: 5225,
+        distinctIndustries: 128,
+        liquidBaseEligibleT0: 600,
+        klinePanelStocks: 280,
+        klineTradingDays: 105,
+        totalPanelObservations: 28000,
+      },
+      marketCircuit: circuit,
+      riskGuardSummary: {
+        riskCheckedAt: "2026-12-26T12:55:00.000Z",
+        auditedCandidates: 12,
+        verifiedCleanCount: 11,
+        riskVetoedCount: 1,
+        sourceUnavailableCount: 0,
+        overallStatus: "verified",
+      },
+      backtestAudit: {
+        lookbackTradingDays: 105,
+        sampleStartDate: "2026-07-01",
+        sampleEndDate: "2026-12-25",
+        frictionCostBps: 25,
+        tStatHurdle: 2.85,
+        minSamplesRequired: 30,
+        plan2: {} as NewHighAuditReport["backtestAudit"]["plan2"],
+        plan3: {} as NewHighAuditReport["backtestAudit"]["plan3"],
+        plan2Funnel: [],
+        plan3Funnel: [],
+        plan2Shift1AtrMatchCount: 0,
+        plan2Shift1AtrWithResonanceCount: 0,
+      },
+      byStrictness: {} as NewHighAuditReport["byStrictness"],
+      industryResonanceTop: [],
+      formalPlan2Signals: [],
+      formalPlan3Signals: [],
+      resonanceLeaderSignals: [],
+      nearMissSingleStockSignals: [],
+      riskVetoedSignals: [],
+      dataSources: [],
+      dataGaps: [],
+    };
+  };
+
+  let upsertCalls = 0;
+  let lastRow: Record<string, unknown> | null = null;
+  const mockUpsert = async (
+    _table: string,
+    row: Record<string, unknown>,
+    _onConflict: string
+  ): Promise<boolean> => {
+    upsertCalls += 1;
+    lastRow = row;
+    return true;
+  };
+
+  // 残缺快照（2262/5225 < 85%/4500）绝不写入云端覆盖完整快照
+  const incRes = await saveNewHighAuditSnapshot(makeMinimalReport(2262), {
+    supabaseUpsertImpl: mockUpsert,
+    writeLocal: false,
+  });
+  assert.equal(incRes.saved, false);
+  assert.equal(incRes.skippedIncomplete, true);
+  assert.equal(incRes.scanOutcome, "incomplete");
+  assert.equal(incRes.integrity.isComplete, false);
+  assert.equal(upsertCalls, 0);
+
+  // 完整快照（5028/5225 >= 4500）正常落库至 new_high_audit_snapshots
+  const okRes = await saveNewHighAuditSnapshot(makeMinimalReport(5028), {
+    supabaseUpsertImpl: mockUpsert,
+    writeLocal: false,
+  });
+  assert.equal(okRes.saved, true);
+  assert.equal(okRes.skippedIncomplete, false);
+  assert.equal(okRes.scanOutcome, "success");
+  assert.equal(okRes.storageBackend, "supabase");
+  assert.equal(upsertCalls, 1);
+  assert.equal((lastRow as Record<string, unknown> | null)?.scan_date, "2026-12-25");
+  assert.equal((lastRow as Record<string, unknown> | null)?.scan_status, "complete");
+  assert.equal((lastRow as Record<string, unknown> | null)?.total_active_non_st, 5028);
 });

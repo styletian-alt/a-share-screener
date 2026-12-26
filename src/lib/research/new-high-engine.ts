@@ -1529,21 +1529,29 @@ async function fetchAllMarketQuickQuotes(
   }
 
   const gbkDecoder = new TextDecoder("gbk");
-  const concurrency = 8;
+  const concurrency = 6;
   let cursor = 0;
 
   async function fetchBatchText(batch: string[]): Promise<string | null> {
-    for (let attempt = 0; attempt < 2; attempt++) {
+    for (let attempt = 0; attempt < 3; attempt++) {
       try {
         const res = await fetch(`https://qt.gtimg.cn/q=${batch.join(",")}`, {
           headers: { "User-Agent": "Mozilla/5.0" },
           cache: "no-store",
-          signal: AbortSignal.timeout(6000),
+          signal: AbortSignal.timeout(8000),
         });
-        if (!res.ok) continue;
+        if (!res.ok) {
+          if (attempt < 2) {
+            await new Promise((r) => setTimeout(r, 250 * Math.pow(2.4, attempt)));
+            continue;
+          }
+          return null;
+        }
         return gbkDecoder.decode(await res.arrayBuffer());
       } catch {
-        // 瞬时超时重试 1 次
+        if (attempt < 2) {
+          await new Promise((r) => setTimeout(r, 250 * Math.pow(2.4, attempt)));
+        }
       }
     }
     return null;
@@ -2611,7 +2619,7 @@ async function probeSupabaseRollingHistoryMeta(params: {
   };
 }
 
-function projectReportForStrictness(
+export function projectNewHighReportForStrictness(
   report: NewHighAuditReport,
   strictness: StrategyStrictness
 ): NewHighAuditReport {
@@ -2650,7 +2658,7 @@ export async function runNewHighHeteroScan(options?: {
   const strictness: StrategyStrictness = options?.strictness ?? "standard";
   const nowMs = Date.now();
   if (!force && latestReportCache && latestReportCache.expiresAtMs > nowMs) {
-    return projectReportForStrictness(latestReportCache.report, strictness);
+    return projectNewHighReportForStrictness(latestReportCache.report, strictness);
   }
 
   const startedAt = Date.now();

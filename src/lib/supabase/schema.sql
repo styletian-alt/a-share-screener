@@ -505,3 +505,38 @@ drop policy if exists "daily_oos_outcomes_read_authenticated" on public.daily_oo
 create policy "daily_oos_outcomes_read_authenticated"
   on public.daily_oos_outcomes for select to authenticated
   using (true);
+
+-- 13. 3/7/10日新高异构选股与 T+1 净期望审计快照表（支持同日多版本与按日期回看）
+create table if not exists public.new_high_audit_snapshots (
+  id bigint generated always as identity primary key,
+  scan_date date not null,
+  version_id text not null unique,
+  scan_status text not null default 'complete' check (scan_status in ('complete', 'incomplete')),
+  total_catalog integer not null default 5225,
+  total_active_non_st integer not null default 0,
+  kline_panel_stocks integer not null default 0,
+  kline_trading_days integer not null default 0,
+  circuit_breaker_level numeric(3, 1) not null default 0,
+  circuit_status_label text not null default '',
+  resonant_industry_count integer not null default 0,
+  preferred_count_standard integer not null default 0,
+  risk_audited_count integer not null default 0,
+  risk_vetoed_count integer not null default 0,
+  scan_duration_ms integer not null default 0,
+  payload_json jsonb not null,
+  saved_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create index if not exists idx_new_high_audit_snapshots_date_saved
+  on public.new_high_audit_snapshots (scan_date desc, saved_at desc);
+
+create index if not exists idx_new_high_audit_snapshots_status_date_saved
+  on public.new_high_audit_snapshots (scan_status, scan_date desc, saved_at desc);
+
+alter table public.new_high_audit_snapshots enable row level security;
+
+drop policy if exists "new_high_audit_snapshots_read_authenticated" on public.new_high_audit_snapshots;
+create policy "new_high_audit_snapshots_read_authenticated"
+  on public.new_high_audit_snapshots for select to authenticated
+  using (true);
