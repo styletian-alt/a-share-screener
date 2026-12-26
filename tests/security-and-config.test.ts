@@ -21,6 +21,15 @@ import {
   verifyRealMarketTradingDay,
 } from "@/lib/research/trading-calendar";
 import {
+  clearOperationLocksForTest,
+  evaluateFullMarketRescanCachePolicy,
+  getAShareMarketSessionStatus,
+  getServerAdminSecret,
+  releaseOperationLock,
+  tryAcquireOperationLock,
+} from "@/lib/research/full-market-guard";
+import { evaluateFullMarketSnapshotIntegrity } from "@/lib/research/ui-status-helpers";
+import {
   formatBeijingDateTime,
   getBeijingClockParts,
   getBeijingDateStr,
@@ -477,4 +486,231 @@ test("Batch 5: schema.sql enforces search_path='' on all trigger functions & .gi
   ]) {
     assert.ok(gitignore.includes(runtimeDir), `.gitignore must exclude ${runtimeDir}`);
   }
+});
+
+test("Full-market rescan guard: concurrency mutex lock, 5-min freshness & closed-market cache policy", () => {
+  clearOperationLocksForTest();
+
+  const t0 = Date.parse("2026-12-25T02:00:00Z"); // 2026-12-25 10:00 BJT
+  const first = tryAcquireOperationLock("full-market-5225-scan", { nowMs: t0 });
+  assert.equal(first.acquired, true);
+
+  const dup = tryAcquireOperationLock("full-market-5225-scan", { nowMs: t0 + 12_000 });
+  assert.equal(dup.acquired, false);
+  if (!dup.acquired) {
+    assert.equal(dup.elapsedSec, 12);
+    assert.ok(dup.retryAfterSec >= 10);
+  }
+
+  // 超过 5 分钟异常兜底后自动释放锁
+  const afterStale = tryAcquireOperationLock("full-market-5225-scan", {
+    nowMs: t0 + 6 * 60_000,
+    staleTimeoutMs: 5 * 60_000,
+  });
+  assert.equal(afterStale.acquired, true);
+  releaseOperationLock("full-market-5225-scan");
+  assert.equal(tryAcquireOperationLock("full-market-5225-scan", { nowMs: t0 + 6 * 60_000 + 1 }).acquired, true);
+  clearOperationLocksForTest();
+
+  const completeBreadth = { totalActiveNonSt: 5028, totalListedCatalog: 5225 };
+  const incompleteBreadth = { totalActiveNonSt: 2262, totalListedCatalog: 5225 };
+
+  // 0) 快照完整性校验边界（2262/5225 与 4499/5225 必须拦截，4500/5225 与 5028/5225 放行）
+  assert.equal(evaluateFullMarketSnapshotIntegrity(null).isComplete, false);
+  assert.equal(evaluateFullMarketSnapshotIntegrity(incompleteBreadth).isComplete, false);
+  assert.equal(
+    evaluateFullMarketSnapshotIntegrity({ totalActiveNonSt: 4499, totalListedCatalog: 5225 })
+      .isComplete,
+    false
+  );
+  assert.equal(
+    evaluateFullMarketSnapshotIntegrity({ totalActiveNonSt: 4500, totalListedCatalog: 5225 })
+      .isComplete,
+    true
+  );
+  assert.equal(evaluateFullMarketSnapshotIntegrity(completeBreadth).isComplete, true);
+
+  // 1) 开市盘中距上次成功扫描 < 5 分钟且快照完整 -> 直接走缓存
+  const inSession = new Date("2026-12-25T10:05:00+08:00");
+  assert.equal(getAShareMarketSessionStatus(inSession).isClosed, false);
+  const within5m = evaluateFullMarketRescanCachePolicy(
+    {
+      scanDate: "2026-12-25",
+      generatedAt: "2026-12-25T10:02:00+08:00",
+      storageBackend: "supabase",
+      breadth: completeBreadth,
+    },
+    { now: inSession, supabaseConfigured: true }
+  );
+  assert.equal(within5m.shouldUseCache, true);
+  assert.equal(within5m.reason, "recent_within_5m");
+  assert.ok((within5m.remainingSec ?? 0) >= 115 && (within5m.remainingSec ?? 0) <= 125);
+
+  // 1b) 即便在 5 分钟内或周六休市，残缺快照（2262/5225）一律视为无效缓存，绝不短路复用！
+  const incompleteWithin5m = evaluateFullMarketRescanCachePolicy(
+    {
+      scanDate: "2026-12-26",
+      generatedAt: "2026-12-26T20:12:00+08:00",
+      storageBackend: "supabase",
+      breadth: incompleteBreadth,
+    },
+    { now: new Date("2026-12-26T20:15:00+08:00"), supabaseConfigured: true }
+  );
+  assert.equal(incompleteWithin5m.shouldUseCache, false);
+  assert.equal(incompleteWithin5m.reason, "incomplete_snapshot");
+
+  const incompleteClosedMarket = evaluateFullMarketRescanCachePolicy(
+    {
+      scanDate: "2026-12-26",
+      generatedAt: "2026-12-26T01:47:00+08:00",
+      storageBackend: "supabase",
+      breadth: incompleteBreadth,
+    },
+    { now: new Date("2026-12-26T20:42:00+08:00"), supabaseConfigured: true, force: false }
+  );
+  assert.equal(incompleteClosedMarket.shouldUseCache, false);
+  assert.equal(incompleteClosedMarket.reason, "incomplete_snapshot");
+
+  // 2) 开市盘中距上次成功扫描 > 5 分钟 -> 允许重新拉取
+  const staleInSession = evaluateFullMarketRescanCachePolicy(
+    {
+      scanDate: "2026-12-25",
+      generatedAt: "2026-12-25T09:50:00+08:00",
+      storageBackend: "supabase",
+      breadth: completeBreadth,
+    },
+    { now: inSession, supabaseConfigured: true }
+  );
+  assert.equal(staleInSession.shouldUseCache, false);
+  assert.equal(staleInSession.reason, "fresh_scan_needed");
+
+  // 3) 周六休市且周五盘后(>=15:05)完整快照已归档至云端 -> 默认返回云端缓存；携带 force=true 绕过休市拦截
+  const satEvening = new Date("2026-12-26T20:15:00+08:00");
+  const satSession = getAShareMarketSessionStatus(satEvening);
+  assert.equal(satSession.isClosed, true);
+  assert.equal(satSession.latestMarketDataCutoffIso, "2026-12-25T15:05:00+08:00");
+
+  const satCached = evaluateFullMarketRescanCachePolicy(
+    {
+      scanDate: "2026-12-25",
+      generatedAt: "2026-12-25T18:00:00+08:00",
+      storageBackend: "supabase",
+      breadth: completeBreadth,
+    },
+    { now: satEvening, supabaseConfigured: true, force: false }
+  );
+  assert.equal(satCached.shouldUseCache, true);
+  assert.equal(satCached.reason, "market_closed_no_new_data");
+
+  const satForced = evaluateFullMarketRescanCachePolicy(
+    {
+      scanDate: "2026-12-25",
+      generatedAt: "2026-12-25T18:00:00+08:00",
+      storageBackend: "supabase",
+      breadth: completeBreadth,
+    },
+    { now: satEvening, supabaseConfigured: true, force: true }
+  );
+  assert.equal(satForced.shouldUseCache, false);
+  assert.equal(satForced.reason, "force_rescan_requested");
+
+  // 3b) 完整快照在 5 分钟内即便携带 force=true 仍受 5 分钟新鲜度保护（防高频刷接口）
+  const satForcedTooSoon = evaluateFullMarketRescanCachePolicy(
+    {
+      scanDate: "2026-12-26",
+      generatedAt: "2026-12-26T20:13:00+08:00",
+      storageBackend: "supabase",
+      breadth: completeBreadth,
+    },
+    { now: satEvening, supabaseConfigured: true, force: true }
+  );
+  assert.equal(satForcedTooSoon.shouldUseCache, true);
+  assert.equal(satForcedTooSoon.reason, "recent_within_5m");
+
+  // 4) 周六休市但上次快照仅采到周五 14:30（收盘前） -> 允许补采一次收盘完整快照
+  const satPreClose = evaluateFullMarketRescanCachePolicy(
+    {
+      scanDate: "2026-12-25",
+      generatedAt: "2026-12-25T14:30:00+08:00",
+      storageBackend: "supabase",
+      breadth: completeBreadth,
+    },
+    { now: satEvening, supabaseConfigured: true }
+  );
+  assert.equal(satPreClose.shouldUseCache, false);
+
+  // 5) 已配置 Supabase 但仅存在本地 JSON（尚未落云端） -> 允许执行一次云端归档
+  const localOnlyWhenCloudReady = evaluateFullMarketRescanCachePolicy(
+    {
+      scanDate: "2026-12-25",
+      generatedAt: "2026-12-25T18:00:00+08:00",
+      storageBackend: "local_json",
+      breadth: completeBreadth,
+    },
+    { now: satEvening, supabaseConfigured: true }
+  );
+  assert.equal(localOnlyWhenCloudReady.shouldUseCache, false);
+
+  // 6) 交易日午休 / 盘后归档后均直接复用缓存
+  const middayCached = evaluateFullMarketRescanCachePolicy(
+    {
+      scanDate: "2026-12-25",
+      generatedAt: "2026-12-25T11:35:00+08:00",
+      storageBackend: "supabase",
+      breadth: completeBreadth,
+    },
+    { now: new Date("2026-12-25T12:15:00+08:00"), supabaseConfigured: true }
+  );
+  assert.equal(middayCached.shouldUseCache, true);
+  assert.equal(middayCached.reason, "market_closed_no_new_data");
+
+  const postCloseCached = evaluateFullMarketRescanCachePolicy(
+    {
+      scanDate: "2026-12-25",
+      generatedAt: "2026-12-25T15:10:00+08:00",
+      storageBackend: "supabase",
+      breadth: completeBreadth,
+    },
+    { now: new Date("2026-12-25T19:00:00+08:00"), supabaseConfigured: true }
+  );
+  assert.equal(postCloseCached.shouldUseCache, true);
+  assert.equal(postCloseCached.reason, "market_closed_no_new_data");
+});
+
+test("Server-side proxy routes attach Bearer secret only on server and expose zero secrets to client", () => {
+  withPatchedEnv(
+    { ADMIN_API_TOKEN: "adm-123", CRON_SECRET: "cron-456" },
+    () => {
+      const s = getServerAdminSecret();
+      assert.equal(s.token, "adm-123");
+      assert.equal(s.source, "ADMIN_API_TOKEN");
+    }
+  );
+  withPatchedEnv(
+    { ADMIN_API_TOKEN: "", CRON_SECRET: "cron-456" },
+    () => {
+      const s = getServerAdminSecret();
+      assert.equal(s.token, "cron-456");
+      assert.equal(s.source, "CRON_SECRET");
+    }
+  );
+
+  for (const rel of [
+    "src/app/api/research/full-market/rescan/route.ts",
+    "src/app/api/research/oos-tracker/proxy/route.ts",
+  ]) {
+    const src = fs.readFileSync(path.join(process.cwd(), rel), "utf-8");
+    assert.ok(/export const maxDuration = 300;/.test(src), `${rel} must set maxDuration = 300`);
+    assert.ok(/export const dynamic = "force-dynamic";/.test(src), `${rel} must set force-dynamic`);
+    assert.ok(src.includes("isSameOriginBrowserRequest"), `${rel} must verify same-origin`);
+    assert.ok(src.includes("getServerAdminSecret"), `${rel} must read secret strictly on server`);
+  }
+
+  const clientSrc = fs.readFileSync(
+    path.join(process.cwd(), "src/components/research/FullMarketPortfolioView.tsx"),
+    "utf-8"
+  );
+  assert.ok(clientSrc.includes("/api/research/full-market/rescan"));
+  assert.ok(clientSrc.includes("/api/research/oos-tracker/proxy"));
+  assert.equal(/ADMIN_API_TOKEN|CRON_SECRET|SUPABASE_SERVICE_ROLE_KEY|NEXT_PUBLIC_ADMIN|NEXT_PUBLIC_CRON/.test(clientSrc), false);
 });

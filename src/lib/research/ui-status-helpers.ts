@@ -104,14 +104,82 @@ export function resolveDataSourceBadge(
   };
 }
 
+export const FULL_MARKET_MIN_EFFECTIVE_RATIO = 0.85;
+export const FULL_MARKET_MIN_EFFECTIVE_COUNT = 4500;
+
+export interface FullMarketSnapshotIntegrity {
+  isComplete: boolean;
+  effectiveCount: number;
+  catalogTotal: number;
+  effectiveRatio: number;
+  requiredMinCount: number;
+  reason: string | null;
+}
+
+/**
+ * 全市场 5,225 股快照完整性校验（前后端统一口径，零 Node 依赖）：
+ * - 要求有效非 ST 实扫家数 >= 目录总数 * 85%，且在标准沪深目录(>=4500)下至少 >= 4500 只；
+ * - 未达标一律判定为残缺快照（不可作为有效缓存复用，前端须显著告警并引导强制重扫补全）。
+ */
+export function evaluateFullMarketSnapshotIntegrity(
+  breadth:
+    | {
+        totalActiveNonSt?: number | null;
+        totalListedCatalog?: number | null;
+      }
+    | null
+    | undefined
+): FullMarketSnapshotIntegrity {
+  const effectiveCount =
+    typeof breadth?.totalActiveNonSt === "number" && Number.isFinite(breadth.totalActiveNonSt)
+      ? Math.max(0, Math.floor(breadth.totalActiveNonSt))
+      : 0;
+  const catalogTotal =
+    typeof breadth?.totalListedCatalog === "number" && Number.isFinite(breadth.totalListedCatalog)
+      ? Math.max(0, Math.floor(breadth.totalListedCatalog))
+      : 0;
+
+  if (catalogTotal <= 0 || effectiveCount <= 0) {
+    return {
+      isComplete: false,
+      effectiveCount,
+      catalogTotal,
+      effectiveRatio: 0,
+      requiredMinCount: FULL_MARKET_MIN_EFFECTIVE_COUNT,
+      reason: `快照缺少有效实扫股数统计（有效 ${effectiveCount} / 目录 ${catalogTotal}），判定为无效缓存`,
+    };
+  }
+
+  const ratioThresholdCount = Math.ceil(catalogTotal * FULL_MARKET_MIN_EFFECTIVE_RATIO);
+  const requiredMinCount =
+    catalogTotal >= FULL_MARKET_MIN_EFFECTIVE_COUNT
+      ? Math.max(ratioThresholdCount, FULL_MARKET_MIN_EFFECTIVE_COUNT)
+      : ratioThresholdCount;
+  const effectiveRatio = Math.round((effectiveCount / catalogTotal) * 10000) / 10000;
+  const isComplete = effectiveCount >= requiredMinCount;
+
+  return {
+    isComplete,
+    effectiveCount,
+    catalogTotal,
+    effectiveRatio,
+    requiredMinCount,
+    reason: isComplete
+      ? null
+      : `快照不完整（仅实扫 ${effectiveCount}/${catalogTotal} 只，占比 ${(
+          effectiveRatio * 100
+        ).toFixed(1)}%，低于 ${requiredMinCount} 只完整性红线）`,
+  };
+}
+
 export function resolveStorageBackendBadge(
   backend: PersistenceBackend | undefined
 ): { label: string; tone: BadgeTone } {
   if (backend === "supabase") {
-    return { label: "Supabase 云端存储", tone: "ok" };
+    return { label: "已归档至云端（Supabase）", tone: "ok" };
   }
   if (backend === "local_json") {
-    return { label: "本地 JSON 存储", tone: "neutral" };
+    return { label: "已归档至本地 JSON", tone: "neutral" };
   }
   if (backend === "none") {
     return { label: "未持久化（仅本次响应）", tone: "danger" };

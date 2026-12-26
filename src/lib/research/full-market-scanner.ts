@@ -1,4 +1,4 @@
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { BoardType } from "@/lib/data/types";
 import { BOARD_FULL_LABELS } from "@/lib/data/screener";
@@ -9,6 +9,7 @@ import {
 } from "@/lib/supabase/server";
 import { getBeijingNowInfo, type PersistenceBackend } from "./daily-scan-store";
 import { auditStocksCninfoRisk, classifyAnnouncementRisk, type FetchLike } from "./risk-guard";
+import { evaluateFullMarketSnapshotIntegrity } from "./ui-status-helpers";
 import { RESEARCH_PROFILE_BY_CODE } from "./universe";
 import type { SentimentStage } from "./types";
 
@@ -137,9 +138,36 @@ export interface ChiNextFullMarketBreadth {
   regimeLabel: string;
 }
 
+export interface FullMarketSnapshotSummary {
+  scanDate: string;
+  savedAt: string;
+  totalScanned: number;
+  limitUpCount: number;
+  limitDownCount: number;
+  totalTurnoverBillion: number | null;
+  marketStage: string;
+  circuitBreakerTriggered: boolean;
+  announcementsCount: number;
+  storageBackend: PersistenceBackend;
+}
+
+export interface FullMarketSnapshotVersionMeta {
+  versionId: string;
+  scanDate: string;
+  generatedAt: string;
+  marketStage: string;
+  totalScanned: number;
+  limitUpCount: number;
+  limitDownCount: number;
+  catalystCount: number;
+  riskCount: number;
+}
+
 export interface FullMarketDiscoveryReport {
   scanDate: string; // YYYY-MM-DD (北京时间)
   generatedAt: string;
+  /** 同日多版本快照唯一标识（默认取 generatedAt ISO 时间戳） */
+  versionId?: string;
   scanDurationMs: number;
   dataSources: string[];
   breadth: FullMarketBreadth;
@@ -166,6 +194,8 @@ export interface FullMarketDiscoveryReport {
   storageBackend?: PersistenceBackend;
   persistedToCloud?: boolean;
   persistedToLocal?: boolean;
+  /** 仅持久化在云端/本地 JSON 的同日历史版本数组（最多保留最近 5 版），HTTP 响应中剥离以减小体积 */
+  versionHistory?: Array<Omit<FullMarketDiscoveryReport, "versionHistory">>;
   quoteCoverage?: {
     quotedCount: number;
     catalogCount: number;
@@ -193,6 +223,21 @@ interface SupabaseDiscoveryRow {
   scan_date: string;
   payload_json: FullMarketDiscoveryReport;
 }
+
+interface SupabaseDiscoveryMetaRow {
+  scan_date: string;
+  total_scanned: number | null;
+  limit_up_count: number | null;
+  limit_down_count: number | null;
+  total_turnover_billion: number | null;
+  market_stage: string | null;
+  circuit_breaker_triggered: boolean | null;
+  announcements_count: number | null;
+  saved_at: string | null;
+  updated_at: string | null;
+}
+
+const MAX_VERSIONS_PER_DATE = 5;
 
 const CODES_FILE = path.join(process.cwd(), "data", "research", "a-share-codes.json");
 const DISCOVERY_DIR = path.join(process.cwd(), "data", "research", "market-discovery");
@@ -1320,9 +1365,11 @@ export async function runFullMarketDiscoveryScan(options?: {
     finalRiskSourceStatus = "partial_degraded";
   }
 
+  const generatedAt = new Date().toISOString();
   const report: FullMarketDiscoveryReport = {
     scanDate: bj.dateStr,
-    generatedAt: new Date().toISOString(),
+    generatedAt,
+    versionId: generatedAt,
     scanDurationMs: Date.now() - t0,
     dataSources: [
       "sse_szse_official_catalog:5225_stocks",
@@ -1366,6 +1413,29 @@ export async function runFullMarketDiscoveryScan(options?: {
   let persistedToCloud = false;
   let persistedToLocal = false;
   if (options?.persist !== false) {
+    // 保留同日历史快照版本（最多 5 版），存入 payload_json.versionHistory（无需破坏性数据库表结构迁移）
+    const cleanCurrent = stripVersionHistory(report);
+    const existingRaw = await readRawDiscoverySnapshot(report.scanDate).catch(() => null);
+    const priorVersions: Array<Omit<FullMarketDiscoveryReport, "versionHistory">> = [];
+    if (existingRaw?.report) {
+      const existingList =
+        Array.isArray(existingRaw.report.versionHistory) &&
+        existingRaw.report.versionHistory.length > 0
+          ? existingRaw.report.versionHistory
+          : [stripVersionHistory(existingRaw.report)];
+      for (const v of existingList) {
+        const vid = v.versionId || v.generatedAt;
+        if (!vid || vid === cleanCurrent.versionId) continue;
+        // 若旧版为残缺快照（<85% / <4500），在写入全新完整快照时自动淘汰旧残缺版
+        if (!evaluateFullMarketSnapshotIntegrity(v.breadth).isComplete) continue;
+        priorVersions.push(stripVersionHistory({ ...v, versionId: vid }));
+      }
+    }
+    const payloadToStore: FullMarketDiscoveryReport = {
+      ...cleanCurrent,
+      versionHistory: [cleanCurrent, ...priorVersions].slice(0, MAX_VERSIONS_PER_DATE),
+    };
+
     if (isSupabaseServerPersistenceConfigured()) {
       const [okSnap] = await Promise.all([
         supabaseRestUpsert(
@@ -1380,7 +1450,7 @@ export async function runFullMarketDiscoveryScan(options?: {
             market_stage: breadth.stage,
             circuit_breaker_triggered: breadth.circuitBreakerTriggered,
             announcements_count: events.length,
-            payload_json: report,
+            payload_json: payloadToStore,
             saved_at: report.generatedAt,
             updated_at: report.generatedAt,
           },
@@ -1421,7 +1491,7 @@ export async function runFullMarketDiscoveryScan(options?: {
       await mkdir(DISCOVERY_DIR, { recursive: true });
       await writeFile(
         path.join(DISCOVERY_DIR, `${report.scanDate}.json`),
-        JSON.stringify(report, null, 2),
+        JSON.stringify(payloadToStore, null, 2),
         "utf-8"
       );
       persistedToLocal = true;
@@ -1436,7 +1506,7 @@ export async function runFullMarketDiscoveryScan(options?: {
   }
 
   return {
-    ...report,
+    ...stripVersionHistory(report),
     storageBackend: persistedToCloud
       ? "supabase"
       : persistedToLocal
@@ -1513,9 +1583,21 @@ export function extractExternalRadarSeedCandidates(
   return out;
 }
 
+function stripVersionHistory(
+  report: FullMarketDiscoveryReport
+): Omit<FullMarketDiscoveryReport, "versionHistory"> {
+  const { versionHistory: _unused, ...rest } = report;
+  void _unused;
+  return {
+    ...rest,
+    versionId: rest.versionId || rest.generatedAt,
+  };
+}
+
 function normalizeLoadedReport(report: FullMarketDiscoveryReport): FullMarketDiscoveryReport {
-  const b = report.breadth;
-  if (!b) return report;
+  const clean = stripVersionHistory(report);
+  const b = clean.breadth;
+  if (!b) return clean;
   const level: 0 | 1 | 2 =
     b.circuitBreakerLevel === 0 || b.circuitBreakerLevel === 1 || b.circuitBreakerLevel === 2
       ? b.circuitBreakerLevel
@@ -1525,7 +1607,7 @@ function normalizeLoadedReport(report: FullMarketDiscoveryReport): FullMarketDis
       ? 1
       : 0;
   return {
-    ...report,
+    ...clean,
     breadth: {
       ...b,
       medianReturnPct: typeof b.medianReturnPct === "number" ? b.medianReturnPct : 0,
@@ -1539,33 +1621,194 @@ function normalizeLoadedReport(report: FullMarketDiscoveryReport): FullMarketDis
   };
 }
 
-export async function readLatestFullMarketDiscovery(
+function toVersionMeta(
+  entry: Omit<FullMarketDiscoveryReport, "versionHistory">
+): FullMarketSnapshotVersionMeta {
+  return {
+    versionId: entry.versionId || entry.generatedAt,
+    scanDate: entry.scanDate,
+    generatedAt: entry.generatedAt,
+    marketStage: entry.breadth?.stage ?? "未知",
+    totalScanned: entry.breadth?.totalActiveNonSt ?? 0,
+    limitUpCount: entry.breadth?.limitUpCount ?? 0,
+    limitDownCount: entry.breadth?.limitDownCount ?? 0,
+    catalystCount: entry.catalystDarkHorses?.length ?? 0,
+    riskCount: entry.riskMineBlacklist?.length ?? 0,
+  };
+}
+
+async function readRawDiscoverySnapshot(
   dateStr?: string
-): Promise<FullMarketDiscoveryReport | null> {
+): Promise<{ report: FullMarketDiscoveryReport; backend: PersistenceBackend } | null> {
+  const validDate = dateStr && /^\d{4}-\d{2}-\d{2}$/.test(dateStr) ? dateStr : undefined;
+
   if (isSupabaseServerPersistenceConfigured()) {
-    const query =
-      dateStr && /^\d{4}-\d{2}-\d{2}$/.test(dateStr)
-        ? `select=scan_date,payload_json&scan_date=eq.${encodeURIComponent(dateStr)}&limit=1`
-        : "select=scan_date,payload_json&order=scan_date.desc&limit=1";
+    const query = validDate
+      ? `select=scan_date,payload_json&scan_date=eq.${encodeURIComponent(validDate)}&limit=1`
+      : "select=scan_date,payload_json&order=scan_date.desc&limit=1";
     const rows = await supabaseRestSelect<SupabaseDiscoveryRow>(
       "market_discovery_snapshots",
       query
     );
     if (rows && rows.length > 0 && rows[0].payload_json) {
-      return {
-        ...normalizeLoadedReport(rows[0].payload_json),
-        storageBackend: "supabase",
-        persistedToCloud: true,
-      };
+      return { report: rows[0].payload_json, backend: "supabase" };
     }
   }
 
-  const targetDate = dateStr && /^\d{4}-\d{2}-\d{2}$/.test(dateStr) ? dateStr : getBeijingNowInfo().dateStr;
+  // 本地 JSON 降级：指定日期读对应文件；未指定日期则按文件名降序取最新归档文件
   try {
-    const raw = await readFile(path.join(DISCOVERY_DIR, `${targetDate}.json`), "utf-8");
+    let targetFile: string | null = null;
+    if (validDate) {
+      targetFile = `${validDate}.json`;
+    } else {
+      const files = await readdir(DISCOVERY_DIR);
+      const dateFiles = files
+        .filter((f) => /^\d{4}-\d{2}-\d{2}\.json$/.test(f))
+        .sort((a, b) => (a < b ? 1 : -1));
+      targetFile = dateFiles[0] ?? null;
+    }
+    if (!targetFile) return null;
+    const raw = await readFile(path.join(DISCOVERY_DIR, targetFile), "utf-8");
     const parsed = JSON.parse(raw) as FullMarketDiscoveryReport;
-    return { ...normalizeLoadedReport(parsed), storageBackend: "local_json" };
+    return { report: parsed, backend: "local_json" };
   } catch {
     return null;
   }
+}
+
+/**
+ * 列出所有已归档的全市场雷达历史快照摘要（仅拉取元数据列，不传输 payload_json，合并云端与本地降级日期）。
+ */
+export async function listFullMarketDiscoverySnapshots(
+  limit = 90
+): Promise<FullMarketSnapshotSummary[]> {
+  const byDate = new Map<string, FullMarketSnapshotSummary>();
+
+  if (isSupabaseServerPersistenceConfigured()) {
+    const rows = await supabaseRestSelect<SupabaseDiscoveryMetaRow>(
+      "market_discovery_snapshots",
+      `select=scan_date,total_scanned,limit_up_count,limit_down_count,total_turnover_billion,market_stage,circuit_breaker_triggered,announcements_count,saved_at,updated_at&order=scan_date.desc&limit=${Math.max(
+        1,
+        Math.min(180, limit)
+      )}`
+    );
+    if (rows) {
+      for (const r of rows) {
+        if (!r.scan_date) continue;
+        byDate.set(r.scan_date, {
+          scanDate: r.scan_date,
+          savedAt: r.updated_at || r.saved_at || `${r.scan_date}T00:00:00Z`,
+          totalScanned: Number(r.total_scanned ?? 0),
+          limitUpCount: Number(r.limit_up_count ?? 0),
+          limitDownCount: Number(r.limit_down_count ?? 0),
+          totalTurnoverBillion:
+            r.total_turnover_billion !== null && r.total_turnover_billion !== undefined
+              ? Number(r.total_turnover_billion)
+              : null,
+          marketStage: r.market_stage || "未知",
+          circuitBreakerTriggered: Boolean(r.circuit_breaker_triggered),
+          announcementsCount: Number(r.announcements_count ?? 0),
+          storageBackend: "supabase",
+        });
+      }
+    }
+  }
+
+  try {
+    const files = await readdir(DISCOVERY_DIR);
+    const dateFiles = files
+      .filter((f) => /^\d{4}-\d{2}-\d{2}\.json$/.test(f))
+      .sort((a, b) => (a < b ? 1 : -1))
+      .slice(0, limit);
+    for (const file of dateFiles) {
+      const scanDate = file.slice(0, 10);
+      if (byDate.has(scanDate)) continue;
+      try {
+        const raw = await readFile(path.join(DISCOVERY_DIR, file), "utf-8");
+        const parsed = JSON.parse(raw) as FullMarketDiscoveryReport;
+        byDate.set(scanDate, {
+          scanDate,
+          savedAt: parsed.generatedAt || `${scanDate}T00:00:00Z`,
+          totalScanned: parsed.breadth?.totalActiveNonSt ?? 0,
+          limitUpCount: parsed.breadth?.limitUpCount ?? 0,
+          limitDownCount: parsed.breadth?.limitDownCount ?? 0,
+          totalTurnoverBillion: parsed.breadth?.totalTurnoverBillion ?? null,
+          marketStage: parsed.breadth?.stage ?? "未知",
+          circuitBreakerTriggered: Boolean(parsed.breadth?.circuitBreakerTriggered),
+          announcementsCount: parsed.announcementsSummary?.totalEventsCaptured ?? 0,
+          storageBackend: "local_json",
+        });
+      } catch {
+        // 忽略损坏的单个本地缓存文件
+      }
+    }
+  } catch {
+    // 本地目录尚不存在时忽略
+  }
+
+  return Array.from(byDate.values())
+    .sort((a, b) => (a.scanDate < b.scanDate ? 1 : -1))
+    .slice(0, limit);
+}
+
+/**
+ * 读取指定日期（或最新日期）与指定历史版本的全市场雷达快照，同时返回可选历史日期列表与当日版本列表。
+ */
+export async function readFullMarketDiscoveryWithVersions(options?: {
+  dateStr?: string;
+  versionId?: string;
+}): Promise<{
+  report: FullMarketDiscoveryReport | null;
+  versionsForDate: FullMarketSnapshotVersionMeta[];
+  availableDates: FullMarketSnapshotSummary[];
+}> {
+  const [rawRes, availableDates] = await Promise.all([
+    readRawDiscoverySnapshot(options?.dateStr),
+    listFullMarketDiscoverySnapshots(90),
+  ]);
+
+  if (!rawRes) {
+    return { report: null, versionsForDate: [], availableDates };
+  }
+
+  const rawReport = rawRes.report;
+  const rawList: Array<Omit<FullMarketDiscoveryReport, "versionHistory">> =
+    Array.isArray(rawReport.versionHistory) && rawReport.versionHistory.length > 0
+      ? rawReport.versionHistory.map((v) => stripVersionHistory(v))
+      : [stripVersionHistory(rawReport)];
+
+  const versionsForDate = rawList
+    .map((v) => toVersionMeta(v))
+    .sort((a, b) => (a.generatedAt < b.generatedAt ? 1 : -1));
+
+  const targetVersionId = options?.versionId?.trim();
+  const chosenEntry = targetVersionId
+    ? rawList.find((v) => (v.versionId || v.generatedAt) === targetVersionId) ?? rawList[0]
+    : rawList[0];
+
+  const normalized = normalizeLoadedReport(chosenEntry);
+  return {
+    report: {
+      ...normalized,
+      storageBackend: rawRes.backend,
+      persistedToCloud: rawRes.backend === "supabase",
+      persistedToLocal: rawRes.backend === "local_json",
+    },
+    versionsForDate,
+    availableDates,
+  };
+}
+
+export async function readLatestFullMarketDiscovery(
+  dateStr?: string
+): Promise<FullMarketDiscoveryReport | null> {
+  const rawRes = await readRawDiscoverySnapshot(dateStr);
+  if (!rawRes) return null;
+  const normalized = normalizeLoadedReport(rawRes.report);
+  return {
+    ...normalized,
+    storageBackend: rawRes.backend,
+    persistedToCloud: rawRes.backend === "supabase",
+    persistedToLocal: rawRes.backend === "local_json",
+  };
 }

@@ -6,9 +6,13 @@ import {
   Activity,
   AlertTriangle,
   ArrowLeft,
+  Calendar,
   CheckCircle2,
+  Clock,
+  CloudCheck,
   Database,
   ExternalLink,
+  Info,
   Layers,
   Loader2,
   PieChart,
@@ -20,6 +24,8 @@ import {
 import type {
   FullMarketCandidate,
   FullMarketDiscoveryReport,
+  FullMarketSnapshotSummary,
+  FullMarketSnapshotVersionMeta,
 } from "@/lib/research/full-market-scanner";
 import type { OosClosedLoopReport } from "@/lib/research/oos-tracker";
 import type {
@@ -27,6 +33,7 @@ import type {
   PortfolioRiskProfile,
 } from "@/lib/research/portfolio-engine";
 import {
+  evaluateFullMarketSnapshotIntegrity,
   formatBeijingTimestamp,
   getBeijingTodayDateStr,
   resolveStorageBackendBadge,
@@ -34,6 +41,24 @@ import {
 import { cn } from "@/lib/utils";
 
 type RadarSubTab = "catalyst" | "breakout" | "value" | "risk_mine";
+
+const RESCAN_COOLDOWN_SEC = 60;
+const RESCAN_COOLDOWN_STORAGE_KEY = "qingpan:v1:full-market-rescan-cooldown-until";
+
+interface FullMarketApiResponse extends Partial<FullMarketDiscoveryReport> {
+  found?: boolean;
+  requestedDate?: string | null;
+  fromCache?: boolean;
+  cacheHitReason?: "recent_within_5m" | "market_closed_no_new_data" | null;
+  cacheNotice?: string | null;
+  sessionLabel?: string;
+  cooldownRemainingSec?: number;
+  availableDates?: FullMarketSnapshotSummary[];
+  versionsForDate?: FullMarketSnapshotVersionMeta[];
+  error?: string;
+  code?: string;
+  retryAfterSec?: number;
+}
 
 function CandidateTable({
   items,
@@ -145,7 +170,21 @@ export function FullMarketPortfolioView() {
 
   const [discovery, setDiscovery] = useState<FullMarketDiscoveryReport | null>(null);
   const [discoveryLoading, setDiscoveryLoading] = useState(true);
+  const [rescanLoading, setRescanLoading] = useState(false);
   const [discoveryError, setDiscoveryError] = useState<string | null>(null);
+  const [rescanNotice, setRescanNotice] = useState<{
+    tone: "info" | "warn" | "ok";
+    text: string;
+  } | null>(null);
+  const [selectedSnapshotDate, setSelectedSnapshotDate] = useState<string>("");
+  const [selectedVersionId, setSelectedVersionId] = useState<string>("");
+  const [notFoundDate, setNotFoundDate] = useState<string | null>(null);
+  const [availableDates, setAvailableDates] = useState<FullMarketSnapshotSummary[]>([]);
+  const [versionsForDate, setVersionsForDate] = useState<FullMarketSnapshotVersionMeta[]>([]);
+
+  // 60 秒前端按钮冷却倒计时（写入 sessionStorage，防止刷新页面绕过）
+  const [cooldownUntilMs, setCooldownUntilMs] = useState<number>(0);
+  const [nowTickMs, setNowTickMs] = useState<number>(0);
 
   const [capitalInput, setCapitalInput] = useState("100000");
   const [debouncedCapital, setDebouncedCapital] = useState("100000");
@@ -158,32 +197,197 @@ export function FullMarketPortfolioView() {
 
   const [oosReport, setOosReport] = useState<OosClosedLoopReport | null>(null);
   const [oosLoading, setOosLoading] = useState(true);
-  const [oosActionLoading, setOosActionLoading] = useState(false);
+  const [oosActionLoading, setOosActionLoading] = useState<"freeze" | "backfill" | null>(null);
   const [oosMessage, setOosMessage] = useState<string | null>(null);
+  const [oosActionError, setOosActionError] = useState<string | null>(null);
   const [oosError, setOosError] = useState<string | null>(null);
 
-  const handleRefreshDiscovery = useCallback(async () => {
-    setDiscoveryLoading(true);
-    setDiscoveryError(null);
+  const startRescanCooldown = useCallback((seconds: number) => {
+    const safeSec = Math.max(10, Math.min(300, Math.ceil(seconds)));
+    const now = Date.now();
+    const until = now + safeSec * 1000;
+    setCooldownUntilMs(until);
+    setNowTickMs(now);
     try {
-      const res = await fetch("/api/research/full-market?force=true", { cache: "no-store" });
-      const json = (await res.json()) as FullMarketDiscoveryReport & { error?: string };
-      if (!res.ok || json.error) throw new Error(json.error || `HTTP ${res.status}`);
-      setDiscovery(json);
-    } catch (err) {
-      setDiscoveryError(err instanceof Error ? err.message : "全市场扫描失败");
-    } finally {
-      setDiscoveryLoading(false);
+      window.sessionStorage.setItem(RESCAN_COOLDOWN_STORAGE_KEY, String(until));
+    } catch {
+      // 忽略隐私模式 sessionStorage 不可用
     }
   }, []);
 
-  const handleRunOosAction = useCallback(async (action: "freeze" | "backfill" | "both") => {
-    setOosActionLoading(true);
-    setOosError(null);
+  useEffect(() => {
+    const hydrateTimer = window.setTimeout(() => {
+      try {
+        const raw = window.sessionStorage.getItem(RESCAN_COOLDOWN_STORAGE_KEY);
+        const until = raw ? Number(raw) : 0;
+        const now = Date.now();
+        if (Number.isFinite(until) && until > now) {
+          setCooldownUntilMs(until);
+          setNowTickMs(now);
+        }
+      } catch {
+        // ignore
+      }
+    }, 0);
+    return () => window.clearTimeout(hydrateTimer);
+  }, []);
+
+  useEffect(() => {
+    if (cooldownUntilMs <= 0) return;
+    const interval = window.setInterval(() => {
+      const now = Date.now();
+      setNowTickMs(now);
+      if (now >= cooldownUntilMs) {
+        setCooldownUntilMs(0);
+        try {
+          window.sessionStorage.removeItem(RESCAN_COOLDOWN_STORAGE_KEY);
+        } catch {
+          // ignore
+        }
+      }
+    }, 1000);
+    return () => window.clearInterval(interval);
+  }, [cooldownUntilMs]);
+
+  const cooldownRemainingSec =
+    cooldownUntilMs > 0 && nowTickMs > 0
+      ? Math.max(0, Math.ceil((cooldownUntilMs - nowTickMs) / 1000))
+      : 0;
+
+  const applyDiscoveryResponse = useCallback(
+    (json: FullMarketApiResponse, requestedDateFallback?: string) => {
+      if (Array.isArray(json.availableDates)) {
+        setAvailableDates(json.availableDates);
+      }
+      if (Array.isArray(json.versionsForDate)) {
+        setVersionsForDate(json.versionsForDate);
+      }
+
+      if (json.found === false || !json.breadth || !json.scanDate) {
+        setDiscovery(null);
+        setNotFoundDate(json.requestedDate ?? requestedDateFallback ?? null);
+        if (requestedDateFallback) {
+          setSelectedSnapshotDate(requestedDateFallback);
+        }
+        setSelectedVersionId("");
+        return;
+      }
+
+      const report = json as FullMarketDiscoveryReport;
+      setDiscovery(report);
+      setNotFoundDate(null);
+      setSelectedSnapshotDate(report.scanDate);
+      setSelectedVersionId(report.versionId || report.generatedAt);
+    },
+    []
+  );
+
+  const loadSnapshotByDate = useCallback(
+    async (dateStr?: string, versionId?: string) => {
+      setDiscoveryLoading(true);
+      setDiscoveryError(null);
+      setRescanNotice(null);
+      try {
+        const qs = new URLSearchParams();
+        if (dateStr && /^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+          qs.set("date", dateStr);
+        }
+        if (versionId) {
+          qs.set("version", versionId);
+        }
+        const url = qs.toString()
+          ? `/api/research/full-market?${qs.toString()}`
+          : "/api/research/full-market";
+        const res = await fetch(url, { cache: "no-store" });
+        const json = (await res.json()) as FullMarketApiResponse;
+        if (!res.ok || json.error) {
+          throw new Error(json.error || `HTTP ${res.status}`);
+        }
+        applyDiscoveryResponse(json, dateStr);
+      } catch (err) {
+        setDiscoveryError(err instanceof Error ? err.message : "加载全市场雷达快照失败");
+      } finally {
+        setDiscoveryLoading(false);
+      }
+    },
+    [applyDiscoveryResponse]
+  );
+
+  const handleRefreshDiscovery = useCallback(async () => {
+    const currentlyIncomplete = Boolean(
+      discovery && !evaluateFullMarketSnapshotIntegrity(discovery.breadth).isComplete
+    );
+    if (rescanLoading || (!currentlyIncomplete && cooldownRemainingSec > 0)) return;
+    setRescanLoading(true);
+    setDiscoveryError(null);
+    setRescanNotice(null);
+    try {
+      // 通过服务端鉴权代理路由携带 force=true 主动触发重扫：
+      // - 绕过休市日短路，强制拉取全量 5,225 股收盘行情并覆盖残缺快照；
+      // - 仍受并发互斥锁（429）与完整快照 5 分钟新鲜度保护。
+      const res = await fetch("/api/research/full-market/rescan?force=true", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ lookbackDays: 7, force: true }),
+        cache: "no-store",
+      });
+      const json = (await res.json()) as FullMarketApiResponse;
+      if (res.status === 429) {
+        const waitSec = json.retryAfterSec ?? RESCAN_COOLDOWN_SEC;
+        startRescanCooldown(Math.min(RESCAN_COOLDOWN_SEC, Math.max(15, waitSec)));
+        setRescanNotice({
+          tone: "warn",
+          text: json.error || `扫描任务正在进行或处于冷却中，请 ${waitSec} 秒后重试。`,
+        });
+        return;
+      }
+      if (!res.ok || json.error) {
+        throw new Error(json.error || `HTTP ${res.status}`);
+      }
+      applyDiscoveryResponse(json);
+      // 仅当返回完整快照时才开启 60 秒冷却，避免残缺快照被错误锁死无法补全
+      const returnedIntegrity = json.breadth
+        ? evaluateFullMarketSnapshotIntegrity(json.breadth)
+        : null;
+      if (!returnedIntegrity || returnedIntegrity.isComplete) {
+        startRescanCooldown(RESCAN_COOLDOWN_SEC);
+      }
+      if (json.fromCache && json.cacheNotice) {
+        setRescanNotice({
+          tone: "info",
+          text: json.cacheNotice,
+        });
+      } else if (json.cacheNotice) {
+        setRescanNotice({
+          tone: "ok",
+          text: json.cacheNotice,
+        });
+      } else {
+        setRescanNotice({
+          tone: "ok",
+          text: "已完成全市场 5,225 股扫描并归档最新快照。",
+        });
+      }
+    } catch (err) {
+      setRescanNotice({
+        tone: "warn",
+        text: err instanceof Error ? err.message : "全市场扫描失败",
+      });
+    } finally {
+      setRescanLoading(false);
+    }
+  }, [applyDiscoveryResponse, cooldownRemainingSec, discovery, rescanLoading, startRescanCooldown]);
+
+  const handleRunOosAction = useCallback(async (action: "freeze" | "backfill") => {
+    setOosActionLoading(action);
+    setOosActionError(null);
     setOosMessage(null);
     try {
-      const res = await fetch(`/api/research/oos-tracker?action=${action}`, {
+      // 通过 Next.js 服务端 Route Handler 代理执行，服务端附加 Bearer 密钥，严禁前端暴露密钥
+      const res = await fetch(`/api/research/oos-tracker/proxy?action=${action}`, {
         method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action }),
         cache: "no-store",
       });
       const json = (await res.json()) as {
@@ -205,7 +409,10 @@ export function FullMarketPortfolioView() {
         report?: OosClosedLoopReport;
       };
       if (!res.ok || !json.ok) throw new Error(json.error || `HTTP ${res.status}`);
-      if (json.report) setOosReport(json.report);
+      if (json.report) {
+        setOosReport(json.report);
+        setOosError(null);
+      }
       const msgs: string[] = [];
       if (json.freezeResult) {
         msgs.push(
@@ -221,9 +428,9 @@ export function FullMarketPortfolioView() {
       }
       setOosMessage(msgs.join("；") || "执行完成");
     } catch (err) {
-      setOosError(err instanceof Error ? err.message : "样本外闭环执行失败");
+      setOosActionError(err instanceof Error ? err.message : "样本外闭环执行失败");
     } finally {
-      setOosActionLoading(false);
+      setOosActionLoading(null);
     }
   }, []);
 
@@ -251,20 +458,21 @@ export function FullMarketPortfolioView() {
     };
   }, []);
 
+  // 打开页面默认加载最新已保存的云端/本地快照，支持按日期回看历史雷达结果
   useEffect(() => {
     let cancelled = false;
     fetch("/api/research/full-market", { cache: "no-store" })
       .then(async (res) => {
-        const json = (await res.json()) as FullMarketDiscoveryReport & { error?: string };
+        const json = (await res.json()) as FullMarketApiResponse;
         if (!res.ok || json.error) throw new Error(json.error || `HTTP ${res.status}`);
         if (!cancelled) {
-          setDiscovery(json);
+          applyDiscoveryResponse(json);
           setDiscoveryError(null);
         }
       })
       .catch((err) => {
         if (!cancelled) {
-          setDiscoveryError(err instanceof Error ? err.message : "全市场扫描失败");
+          setDiscoveryError(err instanceof Error ? err.message : "全市场快照读取失败");
         }
       })
       .finally(() => {
@@ -273,7 +481,7 @@ export function FullMarketPortfolioView() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [applyDiscoveryResponse]);
 
   // 总资金输入框 450ms 防抖，杜绝逐字击键高频轰炸 /api/research/portfolio 60日K线重计算接口
   useEffect(() => {
@@ -314,7 +522,15 @@ export function FullMarketPortfolioView() {
   }, [debouncedCapital, riskProfile, portfolioQueryKey]);
 
   const b = discovery?.breadth;
+  const snapshotIntegrity = discovery
+    ? evaluateFullMarketSnapshotIntegrity(discovery.breadth)
+    : null;
+  const isIncompleteSnapshot = Boolean(snapshotIntegrity && !snapshotIntegrity.isComplete);
   const todayBeijing = getBeijingTodayDateStr();
+  const effectiveSnapshotDate = selectedSnapshotDate || discovery?.scanDate || todayBeijing;
+  const latestArchivedDate = availableDates[0]?.scanDate ?? null;
+  const isViewingLatestDate =
+    !latestArchivedDate || (discovery?.scanDate === latestArchivedDate && (!versionsForDate[0] || selectedVersionId === versionsForDate[0].versionId));
   const isDiscoveryStale = Boolean(
     discovery?.scanDate && /^\d{4}-\d{2}-\d{2}$/.test(discovery.scanDate) && discovery.scanDate < todayBeijing
   );
@@ -324,6 +540,30 @@ export function FullMarketPortfolioView() {
   const discoveryTimeLabel = formatBeijingTimestamp(discovery?.generatedAt);
   const portfolioTimeLabel = formatBeijingTimestamp(portfolio?.generatedAt);
   const oosTimeLabel = formatBeijingTimestamp(oosReport?.generatedAt);
+
+  // 历史快照版本下拉选项值（支持同日多版本与跨日历史快照统一选择）
+  const activeHistorySelectValue =
+    discovery && versionsForDate.length > 1 && selectedVersionId
+      ? `ver::${discovery.scanDate}::${selectedVersionId}`
+      : `date::${effectiveSnapshotDate}`;
+
+  const handleHistorySelectChange = (rawVal: string) => {
+    if (rawVal.startsWith("ver::")) {
+      const parts = rawVal.split("::");
+      const d = parts[1];
+      const v = parts.slice(2).join("::");
+      if (d) void loadSnapshotByDate(d, v);
+      return;
+    }
+    if (rawVal.startsWith("date::")) {
+      const d = rawVal.slice("date::".length);
+      if (d) void loadSnapshotByDate(d);
+    }
+  };
+
+  // 若当前快照不完整（<85%），允许立即点击「补全重扫全市场」，不受常规冷却锁定
+  const rescanDisabled =
+    rescanLoading || discoveryLoading || (!isIncompleteSnapshot && cooldownRemainingSec > 0);
 
   return (
     <div className="space-y-6 px-4 py-5 md:px-6">
@@ -341,7 +581,7 @@ export function FullMarketPortfolioView() {
             全市场 5,225 股动态雷达 & 组合凯利资金分配
           </h1>
           <p className="mt-1 text-sm text-slate-600">
-            打破 72 股静态池上限：实时扫描沪深全市场宽度与巨潮近 7 日法定公告，并基于 60 日真实跨体系相关性执行半凯利资金分配。
+            打破 72 股静态池上限：实时扫描沪深全市场宽度与巨潮近 7 日法定公告，自动归档至 Supabase 云端并支持按日期/版本回看。
           </p>
         </div>
 
@@ -349,14 +589,188 @@ export function FullMarketPortfolioView() {
           <button
             type="button"
             onClick={() => void handleRefreshDiscovery()}
-            disabled={discoveryLoading}
-            className="inline-flex items-center gap-1.5 rounded-xl bg-blue-700 px-4 py-2.5 text-sm font-semibold text-white shadow-xs transition hover:bg-blue-800 disabled:opacity-50"
+            disabled={rescanDisabled}
+            title={
+              isIncompleteSnapshot
+                ? "检测到当前快照不完整，点击立即强制重扫全量 5,225 股并覆盖云端残缺快照"
+                : cooldownRemainingSec > 0
+                ? `防频繁触发保护：请等待 ${cooldownRemainingSec} 秒后再重扫`
+                : "通过服务端鉴权代理携带 force=true 重扫全市场 5,225 股并归档至 Supabase"
+            }
+            className={cn(
+              "inline-flex items-center gap-1.5 rounded-xl px-4 py-2.5 text-sm font-semibold text-white shadow-xs transition disabled:cursor-not-allowed disabled:bg-slate-400",
+              isIncompleteSnapshot
+                ? "bg-amber-600 hover:bg-amber-700"
+                : "bg-blue-700 hover:bg-blue-800"
+            )}
           >
-            <RefreshCw className={cn("h-4 w-4", discoveryLoading ? "animate-spin" : "")} />
-            立即重扫全市场 5,225 股
+            <RefreshCw className={cn("h-4 w-4", rescanLoading ? "animate-spin" : "")} />
+            {rescanLoading
+              ? "正在扫描 5,225 股..."
+              : isIncompleteSnapshot
+              ? "补全重扫全市场"
+              : cooldownRemainingSec > 0
+              ? `重扫冷却中（${cooldownRemainingSec}s）`
+              : "立即重扫全市场 5,225 股"}
           </button>
         </div>
       </div>
+
+      {/* 顶部「快照日期」选择器 + 「历史快照版本」下拉菜单（样式对齐四大投研 / 三池档案） */}
+      <section className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-200 bg-white px-4 py-3 shadow-2xs">
+        <div className="flex flex-wrap items-center gap-2.5">
+          {/* 快照日期选择器 */}
+          <label className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-sm">
+            <Calendar className="h-4 w-4 text-blue-700 shrink-0" />
+            <span className="text-xs font-semibold text-slate-600">快照日期</span>
+            <input
+              type="date"
+              aria-label="选择雷达快照日期"
+              value={effectiveSnapshotDate}
+              onChange={(e) => {
+                const nextDate = e.target.value;
+                if (nextDate) {
+                  setSelectedSnapshotDate(nextDate);
+                  void loadSnapshotByDate(nextDate);
+                }
+              }}
+              className="bg-transparent text-sm font-bold text-slate-900 focus:outline-none"
+            />
+          </label>
+
+          {/* 历史快照版本下拉菜单 */}
+          <label className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-3 py-1.5 text-xs">
+            <Clock className="h-3.5 w-3.5 text-slate-500 shrink-0" />
+            <span className="font-semibold text-slate-600 shrink-0">历史快照版本</span>
+            <select
+              aria-label="历史快照版本列表"
+              value={activeHistorySelectValue}
+              onChange={(e) => handleHistorySelectChange(e.target.value)}
+              disabled={discoveryLoading || (availableDates.length === 0 && versionsForDate.length === 0)}
+              className="max-w-[300px] bg-transparent font-semibold text-slate-800 focus:outline-none disabled:text-slate-400"
+            >
+              {availableDates.length === 0 && versionsForDate.length === 0 ? (
+                <option value={`date::${effectiveSnapshotDate}`}>暂无已归档历史快照</option>
+              ) : null}
+
+              {discovery && versionsForDate.length > 1 ? (
+                <optgroup label={`当日版本（${discovery.scanDate} · 共 ${versionsForDate.length} 版）`}>
+                  {versionsForDate.map((v, idx) => (
+                    <option key={v.versionId} value={`ver::${v.scanDate}::${v.versionId}`}>
+                      {formatBeijingTimestamp(v.generatedAt, { includeDate: false })}
+                      {idx === 0 ? " [最新]" : ""} · {v.marketStage} · {v.totalScanned}只（催化
+                      {v.catalystCount}/排雷{v.riskCount}）
+                    </option>
+                  ))}
+                </optgroup>
+              ) : null}
+
+              {availableDates.length > 0 ? (
+                <optgroup label={`已归档历史日期（共 ${availableDates.length} 天）`}>
+                  {availableDates.map((d) => (
+                    <option key={d.scanDate} value={`date::${d.scanDate}`}>
+                      {d.scanDate} {formatBeijingTimestamp(d.savedAt, { includeDate: false })}（
+                      {d.marketStage} · {d.totalScanned}只 ·{" "}
+                      {d.storageBackend === "supabase" ? "云端" : "本地"}）
+                    </option>
+                  ))}
+                </optgroup>
+              ) : null}
+
+              {notFoundDate ? (
+                <option value={`date::${notFoundDate}`}>
+                  {notFoundDate}（当日无已归档快照）
+                </option>
+              ) : null}
+            </select>
+          </label>
+
+          {!isViewingLatestDate && latestArchivedDate ? (
+            <button
+              type="button"
+              onClick={() => void loadSnapshotByDate(latestArchivedDate)}
+              className="rounded-xl border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-800 hover:bg-blue-100"
+            >
+              回到最新快照（{latestArchivedDate}）
+            </button>
+          ) : null}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2 text-xs">
+          {isIncompleteSnapshot && snapshotIntegrity ? (
+            <span className="inline-flex items-center gap-1 rounded-full border border-rose-300 bg-rose-50 px-2.5 py-1 font-bold text-rose-800">
+              ⚠️ 快照不完整（仅 {snapshotIntegrity.effectiveCount}/{snapshotIntegrity.catalogTotal} 只），建议强制重扫补全
+            </span>
+          ) : null}
+          {discoveryStorageBadge ? (
+            <span
+              className={cn(
+                "inline-flex items-center gap-1 rounded-full border px-2.5 py-1 font-bold",
+                discoveryStorageBadge.tone === "ok"
+                  ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+                  : discoveryStorageBadge.tone === "danger"
+                  ? "border-rose-300 bg-rose-50 text-rose-800"
+                  : "border-slate-200 bg-slate-50 text-slate-700"
+              )}
+            >
+              <CloudCheck className="h-3.5 w-3.5" />
+              {discoveryStorageBadge.label}
+            </span>
+          ) : null}
+          {discovery ? (
+            <span className="text-slate-500 tabular-nums">
+              已归档 {availableDates.length} 日 · 更新于 {discoveryTimeLabel}
+            </span>
+          ) : null}
+        </div>
+      </section>
+
+      {isIncompleteSnapshot && snapshotIntegrity ? (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-950">
+          <div className="flex items-start gap-2">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+            <div>
+              <strong className="font-bold text-amber-950">
+                ⚠️ 快照不完整（仅 {snapshotIntegrity.effectiveCount}/{snapshotIntegrity.catalogTotal} 只），建议强制重扫补全
+              </strong>
+              <p className="mt-0.5 text-amber-900/90">
+                当前快照覆盖率仅 {(snapshotIntegrity.effectiveRatio * 100).toFixed(1)}%（低于 85% / {snapshotIntegrity.requiredMinCount} 只完整性红线），宽度指标与总成交额存在偏差；后端已将该快照标记为无效缓存，点击右侧按钮将强制拉取全量 5,225 股收盘行情并覆盖归档。
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => void handleRefreshDiscovery()}
+            disabled={rescanLoading || discoveryLoading}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-amber-600 px-3.5 py-2 text-xs font-bold text-white shadow-xs transition hover:bg-amber-700 disabled:opacity-50 shrink-0"
+          >
+            <RefreshCw className={cn("h-3.5 w-3.5", rescanLoading ? "animate-spin" : "")} />
+            {rescanLoading ? "正在补全重扫..." : "补全重扫全市场"}
+          </button>
+        </div>
+      ) : null}
+
+      {rescanNotice ? (
+        <div
+          className={cn(
+            "flex items-start gap-2 rounded-xl border px-4 py-2.5 text-xs font-medium",
+            rescanNotice.tone === "ok"
+              ? "border-emerald-200 bg-emerald-50 text-emerald-900"
+              : rescanNotice.tone === "warn"
+              ? "border-amber-300 bg-amber-50 text-amber-950"
+              : "border-blue-200 bg-blue-50 text-blue-900"
+          )}
+        >
+          {rescanNotice.tone === "ok" ? (
+            <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-700" />
+          ) : rescanNotice.tone === "warn" ? (
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" />
+          ) : (
+            <Info className="mt-0.5 h-4 w-4 shrink-0 text-blue-700" />
+          )}
+          <span>{rescanNotice.text}</span>
+        </div>
+      ) : null}
 
       {/* 主切换 Tabs */}
       <div className="flex flex-wrap gap-2">
@@ -409,13 +823,46 @@ export function FullMarketPortfolioView() {
           {discoveryLoading && !discovery ? (
             <div className="flex items-center justify-center gap-2.5 rounded-2xl border border-slate-200 bg-white py-16 text-base text-slate-600">
               <Loader2 className="h-5 w-5 animate-spin text-blue-700" />
-              正在并发扫描沪深 5,225 只 A 股实时快照与巨潮资讯近 7 日法定公告...
+              正在加载 Supabase 云端全市场 5,225 股雷达快照...
             </div>
           ) : discoveryError ? (
             <div className="rounded-2xl border border-rose-200 bg-rose-50 p-5 text-sm text-rose-800">
-              全市场扫描失败：{discoveryError}
+              全市场快照读取失败：{discoveryError}
             </div>
-          ) : discovery && b ? (
+          ) : !discovery || !b ? (
+            <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-8 text-center space-y-3">
+              <div className="text-base font-bold text-slate-800">
+                {notFoundDate
+                  ? `暂无 ${notFoundDate} 的全市场 5,225 股雷达归档快照`
+                  : "云端与本地暂无已归档的全市场 5,225 股雷达快照"}
+              </div>
+              <p className="text-xs text-slate-500">
+                {notFoundDate
+                  ? "该日期可能为非交易日或尚未执行全市场扫描。您可在上方下拉菜单切换已有历史日期，或点击下方回到最新归档快照。"
+                  : "点击下方按钮即可执行首次全市场 5,225 股扫描并归档至 Supabase 云端。"}
+              </p>
+              <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                {latestArchivedDate ? (
+                  <button
+                    type="button"
+                    onClick={() => void loadSnapshotByDate(latestArchivedDate)}
+                    className="rounded-xl border border-blue-200 bg-blue-50 px-4 py-2 text-xs font-bold text-blue-800 hover:bg-blue-100"
+                  >
+                    加载最新归档快照（{latestArchivedDate}）
+                  </button>
+                ) : null}
+                <button
+                  type="button"
+                  disabled={rescanDisabled}
+                  onClick={() => void handleRefreshDiscovery()}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-blue-700 px-4 py-2 text-xs font-bold text-white hover:bg-blue-800 disabled:bg-slate-400"
+                >
+                  <RefreshCw className={cn("h-3.5 w-3.5", rescanLoading ? "animate-spin" : "")} />
+                  {rescanLoading ? "正在扫描..." : "立即扫描并归档至云端"}
+                </button>
+              </div>
+            </div>
+          ) : (
             <>
               {/* 1. 全市场 5,225 股真实情绪宽度与熔断诊断面板 */}
               <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs space-y-4">
@@ -446,12 +893,14 @@ export function FullMarketPortfolioView() {
                     <span
                       className={cn(
                         "rounded-full border px-2.5 py-0.5 font-semibold",
-                        discoveryStorageBadge?.tone === "danger"
+                        discoveryStorageBadge?.tone === "ok"
+                          ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+                          : discoveryStorageBadge?.tone === "danger"
                           ? "border-rose-300 bg-rose-50 text-rose-800"
                           : "border-slate-200 bg-slate-50 text-slate-600"
                       )}
                     >
-                      {discoveryStorageBadge?.label ?? "本地 JSON"} · {discovery.scanDate}（更新于{" "}
+                      {discoveryStorageBadge?.label ?? "已归档至本地 JSON"} · {discovery.scanDate}（更新于{" "}
                       {discoveryTimeLabel}）· 耗时 {(discovery.scanDurationMs / 1000).toFixed(1)}s
                     </span>
                     {isDiscoveryStale ? (
@@ -655,7 +1104,7 @@ export function FullMarketPortfolioView() {
                 ))}
               </div>
             </>
-          ) : null}
+          )}
         </div>
       ) : activeMainTab === "portfolio" ? (
         /* ================================================================= */
@@ -1026,25 +1475,27 @@ export function FullMarketPortfolioView() {
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"
-                disabled={oosActionLoading}
+                disabled={oosActionLoading !== null}
                 onClick={() => void handleRunOosAction("freeze")}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2 text-xs font-bold text-emerald-800 hover:bg-emerald-100 disabled:opacity-50"
+                className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-200 bg-emerald-50 px-3.5 py-2 text-xs font-bold text-emerald-800 hover:bg-emerald-100 disabled:cursor-not-allowed disabled:opacity-50"
               >
-                {oosActionLoading ? (
+                {oosActionLoading === "freeze" ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
                 ) : (
                   <CheckCircle2 className="h-3.5 w-3.5" />
                 )}
-                冻结今日双池信号
+                {oosActionLoading === "freeze" ? "正在冻结..." : "冻结今日双池信号"}
               </button>
               <button
                 type="button"
-                disabled={oosActionLoading}
+                disabled={oosActionLoading !== null}
                 onClick={() => void handleRunOosAction("backfill")}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-700 px-3.5 py-2 text-xs font-bold text-white shadow-xs hover:bg-emerald-800 disabled:opacity-50"
+                className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-700 px-3.5 py-2 text-xs font-bold text-white shadow-xs hover:bg-emerald-800 disabled:cursor-not-allowed disabled:opacity-50"
               >
-                <RefreshCw className={cn("h-3.5 w-3.5", oosActionLoading ? "animate-spin" : "")} />
-                回填 T+1/T+5 实盘结果
+                <RefreshCw
+                  className={cn("h-3.5 w-3.5", oosActionLoading === "backfill" ? "animate-spin" : "")}
+                />
+                {oosActionLoading === "backfill" ? "正在回填..." : "回填 T+1/T+5 实盘结果"}
               </button>
             </div>
           </section>
@@ -1052,6 +1503,12 @@ export function FullMarketPortfolioView() {
           {oosMessage ? (
             <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs font-semibold text-emerald-900">
               {oosMessage}
+            </div>
+          ) : null}
+
+          {oosActionError ? (
+            <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs font-semibold text-rose-800">
+              操作提示：{oosActionError}
             </div>
           ) : null}
 

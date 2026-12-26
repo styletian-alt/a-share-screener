@@ -47,6 +47,13 @@ function isLocalDevHost(host: string): boolean {
   return h === "localhost" || h === "127.0.0.1" || h === "::1";
 }
 
+/**
+ * 判断当前请求是否来自本地开发服务（NODE_ENV === "development" 且本机回环地址）。
+ */
+export function isLocalDevRequest(request: Request): boolean {
+  return process.env.NODE_ENV === "development" && isLocalDevHost(getRequestHost(request));
+}
+
 function getConfiguredAdminSecrets(): {
   adminToken: string;
   cronSecret: string;
