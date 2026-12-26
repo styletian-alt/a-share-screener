@@ -1,35 +1,69 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import {
   Activity,
   AlertTriangle,
   ArrowLeft,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
+  Database,
   ExternalLink,
+  Filter,
   Flame,
   Info,
   Layers,
   Loader2,
+  Pencil,
   RefreshCw,
+  RotateCcw,
+  Save,
+  Search,
   ShieldAlert,
   ShieldCheck,
+  Sparkles,
   TrendingUp,
+  X,
   XCircle,
 } from "lucide-react";
 import type {
   BacktestAuditMetrics,
+  CircuitBreakerLevel,
   LiveNewHighSignalCard,
   NewHighAuditReport,
   PlanAuditBundle,
+  SampleConfidenceBadge,
+  StrategyStrictness,
+  StrictnessModeSnapshot,
 } from "@/lib/research/new-high-engine";
 import { formatBeijingDateTime } from "@/lib/time/beijing";
 import { cn } from "@/lib/utils";
 
-type SignalTab = "plan2" | "plan3" | "near_miss" | "vetoed";
+type PoolFilterTab = "preferred" | "plan2" | "plan3" | "leaders" | "near_miss" | "vetoed";
+type SortByKey = "score" | "resonance" | "excess" | "pctChg" | "amount";
 type HorizonMode = "strict_t1o" | "template_t0c";
 type ClipMode = "unclipped" | "clipped_6pct";
+
+interface ManualThesisDraft {
+  hypeLogic: string;
+  expectationGap: string;
+  riskFactors: string;
+  updatedAt: string;
+}
+
+const MANUAL_THESIS_STORAGE_KEY = "newhigh_manual_thesis_drafts_v1";
+
+const STRICTNESS_TABS: Array<{
+  id: StrategyStrictness;
+  label: string;
+  hint: string;
+}> = [
+  { id: "strict", label: "严格", hint: "原版硬门控（ATR<0.75/实体≥55%/换手6~28%）" },
+  { id: "standard", label: "标准（默认）", hint: "加权评分 ≥ 70 分（ATR/实体/换手改为加权项）" },
+  { id: "loose", label: "宽松", hint: "扩大样本探索 ≥ 58 分" },
+];
 
 function fmtBeijingTime(iso: string): string {
   return formatBeijingDateTime(iso, { includeSeconds: true, fallback: iso });
@@ -54,6 +88,46 @@ function pickMetrics(
     return clip === "clipped_6pct" ? bundle.strictT1oClipped : bundle.strictT1oUnclipped;
   }
   return clip === "clipped_6pct" ? bundle.templateT0cClipped : bundle.templateT0cUnclipped;
+}
+
+function circuitStyleForLevel(level: CircuitBreakerLevel): {
+  pill: string;
+  banner: string;
+  cardBadge: string;
+} {
+  if (level === 2) {
+    return {
+      pill: "border-rose-300 bg-rose-50 text-rose-800",
+      banner: "border-rose-300 bg-rose-50/90 text-rose-950",
+      cardBadge: "border-rose-300 bg-rose-100 text-rose-800",
+    };
+  }
+  if (level === 1.5) {
+    return {
+      pill: "border-orange-300 bg-orange-50 text-orange-900",
+      banner: "border-orange-300 bg-orange-50/90 text-orange-950",
+      cardBadge: "border-orange-300 bg-orange-100 text-orange-900",
+    };
+  }
+  if (level === 1) {
+    return {
+      pill: "border-amber-300 bg-amber-50 text-amber-900",
+      banner: "border-amber-300 bg-amber-50/90 text-amber-950",
+      cardBadge: "border-amber-300 bg-amber-100 text-amber-900",
+    };
+  }
+  return {
+    pill: "border-emerald-200 bg-emerald-50 text-emerald-800",
+    banner: "border-emerald-200 bg-emerald-50/70 text-emerald-900",
+    cardBadge: "border-emerald-200 bg-emerald-50 text-emerald-700",
+  };
+}
+
+function confidenceBadgeClass(conf: SampleConfidenceBadge): string {
+  if (conf.level === "high") return "border-emerald-200 bg-emerald-50 text-emerald-800";
+  if (conf.level === "medium") return "border-blue-200 bg-blue-50 text-blue-800";
+  if (conf.level === "low") return "border-amber-200 bg-amber-50 text-amber-900";
+  return "border-rose-200 bg-rose-50 text-rose-800";
 }
 
 function AuditMetricCard({
@@ -81,37 +155,48 @@ function AuditMetricCard({
     >
       <div className="flex flex-wrap items-start justify-between gap-2">
         <div>
-          <h3 className="text-base font-bold text-slate-900">{title}</h3>
-          <p className="mt-0.5 text-xs text-slate-500">{subtitle}</p>
+          <h3 className="text-sm font-bold text-slate-900">{title}</h3>
+          <p className="mt-0.5 text-[11px] text-slate-500">{subtitle}</p>
         </div>
 
-        <span
-          className={cn(
-            "inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs font-bold",
-            isPass
-              ? "bg-emerald-50 text-emerald-700 border border-emerald-200"
-              : isInsufficient
-              ? "bg-amber-50 text-amber-800 border border-amber-200"
-              : "bg-rose-50 text-rose-700 border border-rose-200"
-          )}
-        >
-          {isPass ? (
-            <>
-              <CheckCircle2 className="h-3.5 w-3.5" />
-              通过 t &gt; 2.85 检验
-            </>
-          ) : isInsufficient ? (
-            <>
-              <AlertTriangle className="h-3.5 w-3.5" />
-              样本不足（N={metrics.nTrades} &lt; 30）
-            </>
-          ) : (
-            <>
-              <XCircle className="h-3.5 w-3.5" />
-              未通过多重检验门槛
-            </>
-          )}
-        </span>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span
+            className={cn(
+              "inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-semibold",
+              confidenceBadgeClass(metrics.sampleConfidence)
+            )}
+            title={metrics.sampleConfidence.note}
+          >
+            {metrics.sampleConfidence.label}
+          </span>
+          <span
+            className={cn(
+              "inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-bold",
+              isPass
+                ? "bg-emerald-50 text-emerald-700 border border-emerald-200"
+                : isInsufficient
+                ? "bg-amber-50 text-amber-800 border border-amber-200"
+                : "bg-rose-50 text-rose-700 border border-rose-200"
+            )}
+          >
+            {isPass ? (
+              <>
+                <CheckCircle2 className="h-3 w-3" />
+                通过 t &gt; 2.85
+              </>
+            ) : isInsufficient ? (
+              <>
+                <AlertTriangle className="h-3 w-3" />
+                样本不足（N&lt;30）
+              </>
+            ) : (
+              <>
+                <XCircle className="h-3 w-3" />
+                未过多重检验
+              </>
+            )}
+          </span>
+        </div>
       </div>
 
       <div className="mt-3 grid grid-cols-2 gap-2.5 sm:grid-cols-4 tabular-nums">
@@ -132,7 +217,7 @@ function AuditMetricCard({
         </div>
 
         <div className="rounded-xl bg-slate-50 p-2.5">
-          <div className="text-[11px] font-medium text-slate-500">单样本 t 值 / p 值</div>
+          <div className="text-[11px] font-medium text-slate-500">单样本 t / p 值</div>
           <div
             className={cn(
               "mt-0.5 text-base font-extrabold",
@@ -189,9 +274,54 @@ function AuditMetricCard({
   );
 }
 
-function SignalCard({ card }: { card: LiveNewHighSignalCard }) {
+function PreferredSignalCard({
+  card,
+  manualDraft,
+  onSaveDraft,
+  onResetDraft,
+  onSelectIndustry,
+}: {
+  card: LiveNewHighSignalCard;
+  manualDraft?: ManualThesisDraft;
+  onSaveDraft: (code: string, draft: ManualThesisDraft) => void;
+  onResetDraft: (code: string) => void;
+  onSelectIndustry: (industry: string) => void;
+}) {
+  const [editing, setEditing] = useState(false);
+  const [hypeInput, setHypeInput] = useState(
+    manualDraft?.hypeLogic ?? card.researchThesis.hypeLogic
+  );
+  const [gapInput, setGapInput] = useState(
+    manualDraft?.expectationGap ?? card.researchThesis.expectationGap
+  );
+  const [riskInput, setRiskInput] = useState(
+    manualDraft?.riskFactors ?? card.researchThesis.riskFactors
+  );
+
   const isVetoed = card.poolStatus === "risk_vetoed";
   const isNearMiss = card.poolStatus === "near_miss_no_resonance";
+  const circuitStyle = circuitStyleForLevel(card.circuitRiskBadge.level);
+
+  const activeHype = manualDraft?.hypeLogic ?? card.researchThesis.hypeLogic;
+  const activeGap = manualDraft?.expectationGap ?? card.researchThesis.expectationGap;
+  const activeRisk = manualDraft?.riskFactors ?? card.researchThesis.riskFactors;
+
+  const openEditor = () => {
+    setHypeInput(activeHype);
+    setGapInput(activeGap);
+    setRiskInput(activeRisk);
+    setEditing(true);
+  };
+
+  const handleSave = () => {
+    onSaveDraft(card.code, {
+      hypeLogic: hypeInput.trim() || card.researchThesis.hypeLogic,
+      expectationGap: gapInput.trim() || card.researchThesis.expectationGap,
+      riskFactors: riskInput.trim() || card.researchThesis.riskFactors,
+      updatedAt: new Date().toISOString(),
+    });
+    setEditing(false);
+  };
 
   return (
     <article
@@ -204,16 +334,22 @@ function SignalCard({ card }: { card: LiveNewHighSignalCard }) {
           : "border-slate-200 hover:border-blue-300"
       )}
     >
-      <div className="flex flex-wrap items-start justify-between gap-2">
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="text-lg font-bold text-slate-900">{card.name}</span>
+      {/* 头部：标的身份 + 策略/评分 + 风控降级徽章 */}
+      <div className="flex flex-wrap items-start justify-between gap-2 border-b border-slate-100 pb-3">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <span className="text-lg font-extrabold text-slate-900">{card.name}</span>
           <span className="font-mono text-xs text-slate-500">{card.code}</span>
-          <span className="rounded-md border border-blue-200 bg-blue-50 px-2 py-0.5 text-xs font-semibold text-blue-800">
+          <span className="rounded-md border border-blue-200 bg-blue-50 px-2 py-0.5 text-[11px] font-semibold text-blue-800">
             {card.boardLabel}
           </span>
-          <span className="rounded-md bg-slate-100 px-2 py-0.5 text-xs font-semibold text-slate-700">
+          <button
+            type="button"
+            onClick={() => onSelectIndustry(card.industry)}
+            className="rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-700 transition hover:bg-blue-100 hover:text-blue-800"
+            title="点击按此细分行业过滤标的池"
+          >
             {card.industry}（10日新高 {card.industryNewHigh10dCount} 家）
-          </span>
+          </button>
           <span
             className={cn(
               "rounded-full px-2.5 py-0.5 text-[11px] font-bold",
@@ -221,156 +357,364 @@ function SignalCard({ card }: { card: LiveNewHighSignalCard }) {
                 ? "bg-purple-700 text-white"
                 : card.plan === "plan2"
                 ? "bg-blue-700 text-white"
-                : "bg-indigo-700 text-white"
+                : card.plan === "plan3"
+                ? "bg-indigo-700 text-white"
+                : "bg-teal-700 text-white"
             )}
           >
             {card.plan === "both"
-              ? "方案二+三双命中"
+              ? "方案二+三双共振"
               : card.plan === "plan2"
               ? "方案二 · 波动压缩特质新高"
-              : "方案三 · 二阶新高反包"}
+              : card.plan === "plan3"
+              ? "方案三 · 二阶新高反包"
+              : "高共振行业核心标杆"}
+          </span>
+          <span className="rounded-full border border-slate-300 bg-slate-900 px-2.5 py-0.5 text-[11px] font-extrabold text-white tabular-nums">
+            综合分 {card.compositeScore}
           </span>
         </div>
 
-        <div className="flex items-baseline gap-2.5 tabular-nums">
-          <span className="text-xl font-extrabold text-slate-900">
-            ¥{card.close.toFixed(2)}
-          </span>
-          <span
-            className={cn(
-              "text-sm font-bold",
-              card.pctChgPct > 0
-                ? "text-[var(--up)]"
-                : card.pctChgPct < 0
-                ? "text-[var(--down)]"
-                : "text-slate-600"
-            )}
-          >
-            {fmtDirectPct(card.pctChgPct)}
-          </span>
-        </div>
-      </div>
-
-      {/* 3/7/10日新高状态 + P0-1 风控核验透明标签 */}
-      <div className="mt-2.5 flex flex-wrap items-center gap-1.5 text-[11px]">
-        {card.isNewHigh3d ? (
-          <span className="rounded-md bg-emerald-50 px-2 py-0.5 font-semibold text-emerald-700 border border-emerald-200">
-            3日新高
-          </span>
-        ) : null}
-        {card.isNewHigh7d ? (
-          <span className="rounded-md bg-emerald-50 px-2 py-0.5 font-semibold text-emerald-700 border border-emerald-200">
-            7日新高
-          </span>
-        ) : null}
-        {card.isNewHigh10d ? (
-          <span className="rounded-md bg-emerald-600 px-2 py-0.5 font-bold text-white">
-            10日新高
-          </span>
-        ) : null}
-
-        {card.riskStatus === "verified_clean" ? (
-          <span className="inline-flex items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-2 py-0.5 font-semibold text-emerald-800">
-            <ShieldCheck className="h-3 w-3" />
-            P0-1 30日法定公告已核验无雷（{fmtBeijingTime(card.riskCheckedAt)}）
-          </span>
-        ) : (
-          <span className="inline-flex items-center gap-1 rounded-md border border-rose-300 bg-rose-100 px-2 py-0.5 font-bold text-rose-800">
-            <ShieldAlert className="h-3 w-3" />
-            {card.riskStatus === "source_unavailable"
-              ? "Fail-Closed 拦截：公告风控源不可用"
-              : "一票否决拦截：命中30日法定公告风险"}
-          </span>
-        )}
-      </div>
-
-      {/* 核心量化指标网格 */}
-      <div className="mt-3 grid grid-cols-2 gap-2 rounded-xl bg-slate-50 p-3 text-xs sm:grid-cols-4 lg:grid-cols-6 tabular-nums">
-        <div>
-          <span className="text-slate-500">ATR3/ATR10</span>
-          <div className="font-bold text-slate-900">
-            {card.atrCompressionRatio !== null ? card.atrCompressionRatio.toFixed(3) : "--"}
-          </div>
-        </div>
-        <div>
-          <span className="text-slate-500">3日隔夜溢价</span>
-          <div
-            className={cn(
-              "font-bold",
-              card.overnight3dSumPct > 0 ? "text-[var(--up)]" : "text-slate-900"
-            )}
-          >
-            {fmtDirectPct(card.overnight3dSumPct)}
-          </div>
-        </div>
-        <div>
-          <span className="text-slate-500">日内对数收益</span>
-          <div className="font-bold text-slate-900">{fmtDirectPct(card.intradayRetPct)}</div>
-        </div>
-        <div>
-          <span className="text-slate-500">10日行业超额</span>
-          <div
-            className={cn(
-              "font-bold",
-              (card.excessRet10dPct ?? 0) > 0 ? "text-[var(--up)]" : "text-slate-900"
-            )}
-          >
-            {fmtDirectPct(card.excessRet10dPct)}
-          </div>
-        </div>
-        <div>
-          <span className="text-slate-500">5日量比 / 换手</span>
-          <div className="font-bold text-slate-900">
-            {card.volumeRatio5d !== null ? `${card.volumeRatio5d.toFixed(2)}x` : "--"} /{" "}
-            {card.turnoverRatePct.toFixed(1)}%
-          </div>
-        </div>
-        <div>
-          <span className="text-slate-500">成交额 / 流通市值</span>
-          <div className="font-bold text-slate-900">
-            {card.amountBillion.toFixed(2)}亿 / {card.circMvBillion.toFixed(0)}亿
-          </div>
-        </div>
-      </div>
-
-      {/* 触发逻辑清单 */}
-      <ul className="mt-2.5 space-y-1 text-xs leading-relaxed text-slate-700">
-        {card.triggerReasons.map((reason, idx) => (
-          <li key={idx} className="flex items-start gap-1.5">
-            <span className="mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full bg-blue-600" />
-            <span>{reason}</span>
-          </li>
-        ))}
-      </ul>
-
-      {/* 拦截原因与法定公告原文 */}
-      {card.failClosedReason ? (
-        <div className="mt-3 rounded-xl border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-900">
-          <div className="font-bold">{card.failClosedReason}</div>
-          {card.riskEvents.length > 0 ? (
-            <div className="mt-1.5 space-y-1">
-              {card.riskEvents.slice(0, 3).map((ev, i) => (
-                <div key={i} className="flex flex-wrap items-center justify-between gap-2">
-                  <span>
-                    [{ev.announcementDate}] {ev.title}
-                  </span>
-                  {ev.pdfUrl ? (
-                    <a
-                      href={ev.pdfUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="inline-flex items-center gap-0.5 font-semibold text-rose-700 hover:underline shrink-0"
-                    >
-                      核验公告原文
-                      <ExternalLink className="h-3 w-3" />
-                    </a>
-                  ) : null}
-                </div>
-              ))}
-            </div>
+        <div className="flex flex-wrap items-center gap-1.5">
+          {/* 卡片级风控降级徽章（解耦熔断后核心风控呈现） */}
+          {card.circuitRiskBadge.degraded ? (
+            <span
+              className={cn(
+                "inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-bold",
+                circuitStyle.cardBadge
+              )}
+            >
+              <ShieldAlert className="h-3 w-3" />
+              {card.circuitRiskBadge.label}
+            </span>
           ) : null}
+
+          {card.riskStatus === "verified_clean" ? (
+            <span className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-800">
+              <ShieldCheck className="h-3 w-3" />
+              P0-1 公告无雷
+            </span>
+          ) : (
+            <span className="inline-flex items-center gap-1 rounded-full border border-rose-300 bg-rose-100 px-2 py-0.5 text-[11px] font-bold text-rose-800">
+              <ShieldAlert className="h-3 w-3" />
+              {card.riskStatus === "source_unavailable"
+                ? "Fail-Closed 源不可用拦截"
+                : "P0-1 公告排雷拦截"}
+            </span>
+          )}
         </div>
-      ) : null}
+      </div>
+
+      {/* 主体两栏结构：左栏「交易锚点」+ 右栏「投研逻辑」（完整覆盖 8 大核心字段） */}
+      <div className="mt-3 grid grid-cols-1 gap-3 lg:grid-cols-12">
+        {/* 左栏：交易锚点（字段 1-4） */}
+        <div className="space-y-2.5 rounded-xl border border-slate-200/80 bg-slate-50/80 p-3 lg:col-span-5 tabular-nums">
+          <div className="flex items-center justify-between text-[11px] font-bold uppercase tracking-wide text-slate-500">
+            <span>交易锚点（4项实盘基准）</span>
+            <div className="flex items-center gap-1">
+              {card.isNewHigh3d ? (
+                <span className="rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 border border-emerald-200">
+                  3日新高
+                </span>
+              ) : null}
+              {card.isNewHigh7d ? (
+                <span className="rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-700 border border-emerald-200">
+                  7日新高
+                </span>
+              ) : null}
+              {card.isNewHigh10d ? (
+                <span className="rounded bg-emerald-600 px-1.5 py-0.5 text-[10px] font-bold text-white">
+                  10日新高
+                </span>
+              ) : null}
+            </div>
+          </div>
+
+          {/* 1. 收盘价格（含涨跌幅、换手率） */}
+          <div className="rounded-lg bg-white p-2.5 border border-slate-200/70">
+            <div className="text-[11px] font-semibold text-slate-500">
+              1. 收盘价格（涨跌幅 / 换手率）
+            </div>
+            <div className="mt-1 flex flex-wrap items-baseline justify-between gap-2">
+              <div className="flex items-baseline gap-2">
+                <span className="text-xl font-extrabold text-slate-900">
+                  ¥{card.close.toFixed(2)}
+                </span>
+                <span
+                  className={cn(
+                    "text-sm font-extrabold",
+                    card.pctChgPct > 0
+                      ? "text-[var(--up)]"
+                      : card.pctChgPct < 0
+                      ? "text-[var(--down)]"
+                      : "text-slate-600"
+                  )}
+                >
+                  {fmtDirectPct(card.pctChgPct)}
+                </span>
+              </div>
+              <span className="text-xs font-semibold text-slate-700">
+                换手 {card.turnoverRatePct.toFixed(2)}% · 额 {card.amountBillion.toFixed(2)}亿 · 流值{" "}
+                {card.circMvBillion.toFixed(0)}亿
+              </span>
+            </div>
+          </div>
+
+          {/* 2. 预期买入价格（参考区间 & 放弃追高上限） */}
+          <div className="rounded-lg bg-white p-2.5 border border-slate-200/70">
+            <div className="text-[11px] font-semibold text-slate-500">
+              2. 预期买入价格（参考区间 / 放弃追高上限）
+            </div>
+            <div className="mt-1 flex flex-wrap items-center justify-between gap-2">
+              <span className="text-sm font-extrabold text-blue-800">
+                ¥{card.tradePlan.buyZoneLow.toFixed(2)} ~ ¥{card.tradePlan.buyZoneHigh.toFixed(2)}
+              </span>
+              <span className="rounded-md bg-rose-50 px-2 py-0.5 text-[11px] font-bold text-rose-700 border border-rose-200">
+                放弃追高上限 ¥{card.tradePlan.chaseAbortPrice.toFixed(2)}（+{card.tradePlan.chaseAbortGapPct}%）
+              </span>
+            </div>
+          </div>
+
+          {/* 3. 止盈价格 & 止损价格（-6% 硬止损/结构止损 + 分批止盈 + 盈亏比） */}
+          <div className="rounded-lg bg-white p-2.5 border border-slate-200/70">
+            <div className="flex items-center justify-between">
+              <span className="text-[11px] font-semibold text-slate-500">
+                3. 止盈价格 &amp; 止损价格
+              </span>
+              <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-[11px] font-extrabold text-emerald-800 border border-emerald-200">
+                盈亏比 {card.tradePlan.payoffRatio.toFixed(2)} : 1
+              </span>
+            </div>
+            <div className="mt-1.5 grid grid-cols-2 gap-2 text-xs">
+              <div className="rounded-md bg-rose-50/70 px-2 py-1.5 border border-rose-100">
+                <div className="text-[10px] font-semibold text-slate-500">分批止盈目标</div>
+                <div className="font-extrabold text-[var(--up)]">
+                  ¥{card.tradePlan.takeProfitPartialPrice.toFixed(2)}{" "}
+                  <span className="text-[10px] font-semibold">
+                    (+{card.tradePlan.takeProfitPartialPct.toFixed(0)}%)
+                  </span>
+                </div>
+                <div className="text-[11px] font-bold text-slate-700">
+                  主目标 ¥{card.tradePlan.takeProfitTargetPrice.toFixed(2)} (+
+                  {card.tradePlan.takeProfitTargetPct.toFixed(0)}%)
+                </div>
+              </div>
+
+              <div className="rounded-md bg-emerald-50/70 px-2 py-1.5 border border-emerald-100">
+                <div className="text-[10px] font-semibold text-slate-500">止损防线</div>
+                <div className="font-extrabold text-[var(--down)]">
+                  ¥{card.tradePlan.stopLossPrice.toFixed(2)}{" "}
+                  <span className="text-[10px] font-semibold">
+                    ({card.tradePlan.stopLossPct.toFixed(1)}%)
+                  </span>
+                </div>
+                <div className="text-[10px] text-slate-600">
+                  -6%硬止损 ¥{card.tradePlan.hardStopLossPrice.toFixed(2)} / 结构 ¥
+                  {card.tradePlan.structuralStopLossPrice.toFixed(2)}
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* 4. 持有周期 */}
+          <div className="rounded-lg bg-white p-2.5 border border-slate-200/70">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-semibold text-slate-500">4. 持有周期</span>
+              <span className="rounded-md bg-indigo-50 px-2 py-0.5 text-[11px] font-bold text-indigo-800 border border-indigo-200">
+                {card.tradePlan.holdingHorizon}
+              </span>
+            </div>
+            <p className="mt-1 text-[11px] leading-relaxed text-slate-600">
+              {card.tradePlan.holdingHorizonNote}
+            </p>
+          </div>
+
+          {/* 量化因子快览 */}
+          <div className="grid grid-cols-4 gap-1.5 rounded-lg bg-white/80 p-2 text-[11px] border border-slate-200/60">
+            <div>
+              <div className="text-[10px] text-slate-400">ATR压缩</div>
+              <div className="font-bold text-slate-800">
+                {card.atrCompressionRatio !== null ? card.atrCompressionRatio.toFixed(2) : "--"}
+              </div>
+            </div>
+            <div>
+              <div className="text-[10px] text-slate-400">3日隔夜</div>
+              <div className="font-bold text-slate-800">
+                {fmtDirectPct(card.overnight3dSumPct, 1)}
+              </div>
+            </div>
+            <div>
+              <div className="text-[10px] text-slate-400">10日超额</div>
+              <div className="font-bold text-slate-800">
+                {fmtDirectPct(card.excessRet10dPct, 1)}
+              </div>
+            </div>
+            <div>
+              <div className="text-[10px] text-slate-400">5日量比</div>
+              <div className="font-bold text-slate-800">
+                {card.volumeRatio5d !== null ? `${card.volumeRatio5d.toFixed(2)}x` : "--"}
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* 右栏：投研逻辑（字段 5-8 + 预留 AI 总结 / 手动编辑入口） */}
+        <div className="flex flex-col justify-between space-y-2.5 rounded-xl border border-slate-200/80 bg-white p-3 lg:col-span-7">
+          <div className="space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5 text-[11px] font-bold text-slate-600">
+                <Sparkles className="h-3.5 w-3.5 text-purple-600" />
+                <span>投研逻辑（4项决策依据）</span>
+                <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-500">
+                  {manualDraft ? "手动编辑草稿" : "结构化模板 · 预留 AI/手动编辑"}
+                </span>
+              </div>
+
+              <div className="flex items-center gap-1.5">
+                {manualDraft && !editing ? (
+                  <button
+                    type="button"
+                    onClick={() => onResetDraft(card.code)}
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2 py-0.5 text-[11px] font-semibold text-slate-600 hover:bg-slate-50"
+                  >
+                    <RotateCcw className="h-3 w-3" />
+                    恢复模板
+                  </button>
+                ) : null}
+                {!editing ? (
+                  <button
+                    type="button"
+                    onClick={openEditor}
+                    className="inline-flex items-center gap-1 rounded-lg border border-blue-200 bg-blue-50 px-2 py-0.5 text-[11px] font-semibold text-blue-700 hover:bg-blue-100"
+                  >
+                    <Pencil className="h-3 w-3" />
+                    手动编辑
+                  </button>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      onClick={handleSave}
+                      className="inline-flex items-center gap-1 rounded-lg bg-blue-700 px-2.5 py-0.5 text-[11px] font-semibold text-white hover:bg-blue-800"
+                    >
+                      <Save className="h-3 w-3" />
+                      保存草稿
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setEditing(false)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-slate-200 px-2 py-0.5 text-[11px] font-semibold text-slate-600 hover:bg-slate-50"
+                    >
+                      取消
+                    </button>
+                  </>
+                )}
+              </div>
+            </div>
+
+            {/* 5. 推荐原因 */}
+            <div className="rounded-lg bg-blue-50/50 p-2.5 border border-blue-100">
+              <div className="text-[11px] font-bold text-blue-900">
+                5. 推荐原因（命中量化因子与共振评分）
+              </div>
+              <p className="mt-1 text-xs leading-relaxed text-slate-700">
+                {card.researchThesis.recommendReason}
+              </p>
+            </div>
+
+            {/* 6. 炒作逻辑 */}
+            <div className="rounded-lg bg-slate-50 p-2.5 border border-slate-200/70">
+              <div className="text-[11px] font-bold text-slate-800">
+                6. 炒作逻辑（行业共振与核心驱动题材）
+              </div>
+              {editing ? (
+                <textarea
+                  value={hypeInput}
+                  onChange={(e) => setHypeInput(e.target.value)}
+                  rows={2}
+                  className="mt-1 w-full rounded-lg border border-blue-300 bg-white p-2 text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-500/30"
+                />
+              ) : (
+                <p className="mt-1 text-xs leading-relaxed text-slate-700">{activeHype}</p>
+              )}
+            </div>
+
+            {/* 7. 预期差 */}
+            <div className="rounded-lg bg-purple-50/40 p-2.5 border border-purple-100">
+              <div className="text-[11px] font-bold text-purple-900">
+                7. 预期差（市场未充分定价的增量信息/逻辑）
+              </div>
+              {editing ? (
+                <textarea
+                  value={gapInput}
+                  onChange={(e) => setGapInput(e.target.value)}
+                  rows={2}
+                  className="mt-1 w-full rounded-lg border border-purple-300 bg-white p-2 text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-purple-500/30"
+                />
+              ) : (
+                <p className="mt-1 text-xs leading-relaxed text-slate-700">{activeGap}</p>
+              )}
+            </div>
+
+            {/* 8. 存在的风险 */}
+            <div
+              className={cn(
+                "rounded-lg p-2.5 border",
+                isVetoed
+                  ? "bg-rose-50 border-rose-200"
+                  : "bg-amber-50/50 border-amber-200/70"
+              )}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-1">
+                <span
+                  className={cn(
+                    "text-[11px] font-bold",
+                    isVetoed ? "text-rose-900" : "text-amber-950"
+                  )}
+                >
+                  8. 存在的风险（技术面抛压、板块退潮及 P0-1 公告核验提示）
+                </span>
+                <span className="text-[10px] text-slate-500 tabular-nums">
+                  核验于 {fmtBeijingTime(card.riskCheckedAt)}
+                </span>
+              </div>
+              {editing ? (
+                <textarea
+                  value={riskInput}
+                  onChange={(e) => setRiskInput(e.target.value)}
+                  rows={2}
+                  className="mt-1 w-full rounded-lg border border-amber-300 bg-white p-2 text-xs text-slate-800 focus:outline-none focus:ring-2 focus:ring-amber-500/30"
+                />
+              ) : (
+                <p className="mt-1 text-xs leading-relaxed text-slate-700">{activeRisk}</p>
+              )}
+
+              {card.riskEvents.length > 0 ? (
+                <div className="mt-2 space-y-1 border-t border-rose-200/70 pt-1.5 text-[11px] text-rose-900">
+                  {card.riskEvents.slice(0, 3).map((ev, i) => (
+                    <div key={i} className="flex flex-wrap items-center justify-between gap-2">
+                      <span>
+                        [{ev.announcementDate}] {ev.title}
+                      </span>
+                      {ev.pdfUrl ? (
+                        <a
+                          href={ev.pdfUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-0.5 font-semibold text-rose-700 hover:underline shrink-0"
+                        >
+                          核验原文
+                          <ExternalLink className="h-3 w-3" />
+                        </a>
+                      ) : null}
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+            </div>
+          </div>
+        </div>
+      </div>
     </article>
   );
 }
@@ -381,13 +725,39 @@ export function NewHighSystemView() {
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  // 策略宽松度（默认标准模式 >= 70分）、池子筛选、行业联动、排序、搜索
+  const [strictness, setStrictness] = useState<StrategyStrictness>("standard");
+  const [activeTab, setActiveTab] = useState<PoolFilterTab>("preferred");
+  const [selectedIndustry, setSelectedIndustry] = useState<string | null>(null);
+  const [sortBy, setSortBy] = useState<SortByKey>("score");
+  const [searchQuery, setSearchQuery] = useState("");
+
+  // 底部 T+1 EV 审计 & 漏斗默认折叠，点击展开
+  const [auditExpanded, setAuditExpanded] = useState(false);
   const [horizonMode, setHorizonMode] = useState<HorizonMode>("strict_t1o");
   const [clipMode, setClipMode] = useState<ClipMode>("unclipped");
-  const [activeTab, setActiveTab] = useState<SignalTab>("plan2");
+
+  // 手动编辑投研草稿（本地持久化，预留 AI/人工覆写接口）
+  const [manualDrafts, setManualDrafts] = useState<Record<string, ManualThesisDraft>>({});
+  const poolAnchorRef = useRef<HTMLElement | null>(null);
 
   useEffect(() => {
     let cancelled = false;
-    fetch("/api/research/new-high", { cache: "no-store" })
+    // 异步恢复本地手动编辑草稿（避免水合差异与 sync setState-in-effect）
+    Promise.resolve().then(() => {
+      if (cancelled || typeof window === "undefined") return;
+      try {
+        const raw = window.localStorage.getItem(MANUAL_THESIS_STORAGE_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw) as Record<string, ManualThesisDraft>;
+          if (parsed && typeof parsed === "object") setManualDrafts(parsed);
+        }
+      } catch {
+        // 忽略损坏草稿
+      }
+    });
+
+    fetch("/api/research/new-high?strictness=standard", { cache: "no-store" })
       .then(async (res) => {
         const json = (await res.json()) as NewHighAuditReport & { error?: string };
         if (!res.ok || json.error) {
@@ -399,18 +769,6 @@ export function NewHighSystemView() {
         if (!cancelled) {
           setData(report);
           setError(null);
-          if (
-            report.formalPlan2Signals.length === 0 &&
-            report.formalPlan3Signals.length > 0
-          ) {
-            setActiveTab("plan3");
-          } else if (
-            report.formalPlan2Signals.length === 0 &&
-            report.formalPlan3Signals.length === 0 &&
-            report.nearMissSingleStockSignals.length > 0
-          ) {
-            setActiveTab("near_miss");
-          }
         }
       })
       .catch((err) => {
@@ -426,13 +784,39 @@ export function NewHighSystemView() {
     };
   }, []);
 
+  const handleSaveDraft = (code: string, draft: ManualThesisDraft) => {
+    setManualDrafts((prev) => {
+      const next = { ...prev, [code]: draft };
+      try {
+        window.localStorage.setItem(MANUAL_THESIS_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // ignore quota errors
+      }
+      return next;
+    });
+  };
+
+  const handleResetDraft = (code: string) => {
+    setManualDrafts((prev) => {
+      const next = { ...prev };
+      delete next[code];
+      try {
+        window.localStorage.setItem(MANUAL_THESIS_STORAGE_KEY, JSON.stringify(next));
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
+
   const handleForceRefresh = async () => {
     setRefreshing(true);
     setError(null);
     try {
-      const res = await fetch("/api/research/new-high?force=true", {
-        cache: "no-store",
-      });
+      const res = await fetch(
+        `/api/research/new-high?force=true&strictness=${encodeURIComponent(strictness)}`,
+        { cache: "no-store" }
+      );
       const json = (await res.json()) as NewHighAuditReport & { error?: string };
       if (!res.ok || json.error) {
         throw new Error(json.error || `HTTP ${res.status}`);
@@ -445,71 +829,319 @@ export function NewHighSystemView() {
     }
   };
 
-  const plan2Metrics = data
-    ? pickMetrics(data.backtestAudit.plan2, horizonMode, clipMode)
+  const handleSelectIndustryFromBoard = (industry: string) => {
+    setSelectedIndustry((prev) => (prev === industry ? null : industry));
+    if (poolAnchorRef.current) {
+      poolAnchorRef.current.scrollIntoView({ behavior: "smooth", block: "start" });
+    }
+  };
+
+  const activeSnap: StrictnessModeSnapshot | null = useMemo(() => {
+    if (!data) return null;
+    return data.byStrictness?.[strictness] ?? {
+      strictness: data.activeStrictness ?? "standard",
+      label: "标准",
+      minScore: 70,
+      plan2: data.backtestAudit.plan2,
+      plan3: data.backtestAudit.plan3,
+      plan2Funnel: data.backtestAudit.plan2Funnel,
+      plan3Funnel: data.backtestAudit.plan3Funnel,
+      formalPlan2Signals: data.formalPlan2Signals,
+      formalPlan3Signals: data.formalPlan3Signals,
+      resonanceLeaderSignals: data.resonanceLeaderSignals ?? [],
+      nearMissSingleStockSignals: data.nearMissSingleStockSignals,
+      riskVetoedSignals: data.riskVetoedSignals,
+    };
+  }, [data, strictness]);
+
+  // 合并首屏「今日优选标的池」（去重合并方案二、方案三与高共振行业核心标杆，策略命中优先置顶）
+  const mergedPreferredCards = useMemo(() => {
+    if (!activeSnap) return [];
+    const byCode = new Map<string, LiveNewHighSignalCard>();
+    for (const c of activeSnap.formalPlan2Signals) byCode.set(c.code, c);
+    for (const c of activeSnap.formalPlan3Signals) {
+      if (!byCode.has(c.code) || c.plan === "both") byCode.set(c.code, c);
+    }
+    for (const c of activeSnap.resonanceLeaderSignals) {
+      if (!byCode.has(c.code)) byCode.set(c.code, c);
+    }
+    return Array.from(byCode.values());
+  }, [activeSnap]);
+
+  // 供行业筛选下拉框使用的全部可用行业列表
+  const availableIndustries = useMemo(() => {
+    const set = new Set<string>();
+    if (data) {
+      for (const ind of data.industryResonanceTop) set.add(ind.industry);
+    }
+    for (const c of mergedPreferredCards) set.add(c.industry);
+    for (const c of activeSnap?.nearMissSingleStockSignals ?? []) set.add(c.industry);
+    return Array.from(set);
+  }, [data, mergedPreferredCards, activeSnap]);
+
+  const displayedCards = useMemo(() => {
+    if (!activeSnap) return [];
+    let base: LiveNewHighSignalCard[] = [];
+    if (activeTab === "preferred") base = mergedPreferredCards;
+    else if (activeTab === "plan2") base = activeSnap.formalPlan2Signals;
+    else if (activeTab === "plan3") base = activeSnap.formalPlan3Signals;
+    else if (activeTab === "leaders") base = activeSnap.resonanceLeaderSignals;
+    else if (activeTab === "near_miss") base = activeSnap.nearMissSingleStockSignals;
+    else base = activeSnap.riskVetoedSignals;
+
+    const q = searchQuery.trim().toLowerCase();
+    const filtered = base.filter((c) => {
+      if (selectedIndustry && c.industry !== selectedIndustry) return false;
+      if (
+        q &&
+        !c.name.toLowerCase().includes(q) &&
+        !c.code.toLowerCase().includes(q) &&
+        !c.industry.toLowerCase().includes(q)
+      ) {
+        return false;
+      }
+      return true;
+    });
+
+    const planPriority = (p: LiveNewHighSignalCard["plan"]) =>
+      p === "both" ? 3 : p === "plan2" || p === "plan3" ? 2 : 1;
+
+    return [...filtered].sort((a, b) => {
+      if (sortBy === "score") {
+        if (activeTab === "preferred" && planPriority(b.plan) !== planPriority(a.plan)) {
+          return planPriority(b.plan) - planPriority(a.plan);
+        }
+        if (b.compositeScore !== a.compositeScore) return b.compositeScore - a.compositeScore;
+        return b.industryNewHigh10dCount - a.industryNewHigh10dCount;
+      }
+      if (sortBy === "resonance") {
+        if (b.industryNewHigh10dCount !== a.industryNewHigh10dCount) {
+          return b.industryNewHigh10dCount - a.industryNewHigh10dCount;
+        }
+        return b.compositeScore - a.compositeScore;
+      }
+      if (sortBy === "excess") {
+        return (b.excessRet10dPct ?? -999) - (a.excessRet10dPct ?? -999);
+      }
+      if (sortBy === "pctChg") {
+        return b.pctChgPct - a.pctChgPct;
+      }
+      return b.amountBillion - a.amountBillion;
+    });
+  }, [activeSnap, activeTab, mergedPreferredCards, selectedIndustry, searchQuery, sortBy]);
+
+  const plan2Metrics = activeSnap
+    ? pickMetrics(activeSnap.plan2, horizonMode, clipMode)
     : null;
-  const plan3Metrics = data
-    ? pickMetrics(data.backtestAudit.plan3, horizonMode, clipMode)
+  const plan3Metrics = activeSnap
+    ? pickMetrics(activeSnap.plan3, horizonMode, clipMode)
     : null;
 
-  const activeCards: LiveNewHighSignalCard[] = (() => {
-    if (!data) return [];
-    if (activeTab === "plan2") return data.formalPlan2Signals;
-    if (activeTab === "plan3") return data.formalPlan3Signals;
-    if (activeTab === "near_miss") return data.nearMissSingleStockSignals;
-    return data.riskVetoedSignals;
-  })();
+  const circuitStyles = data
+    ? circuitStyleForLevel(data.marketCircuit.circuitBreakerLevel)
+    : circuitStyleForLevel(0);
 
   return (
-    <div className="space-y-6 px-4 py-5 md:px-6">
-      {/* 顶栏 */}
-      <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
-        <div>
-          <div className="flex items-center gap-2 text-xs font-semibold text-blue-700">
-            <Link
-              href="/research"
-              className="inline-flex items-center gap-1 rounded-lg px-2 py-1 transition hover:bg-blue-50"
-            >
-              <ArrowLeft className="h-3.5 w-3.5" />
-              返回四大投研总览
-            </Link>
-            <span className="text-slate-300">/</span>
-            <span>独立量化模块</span>
+    <div className="space-y-5 px-4 py-4 md:px-6">
+      {/* ==================== 1. 顶部精简控制栏：基准日 + 宽度 + 动态熔断 + 宽松度切换 ==================== */}
+      <header className="space-y-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs">
+        <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+          <div>
+            <div className="flex flex-wrap items-center gap-2 text-xs font-semibold text-blue-700">
+              <Link
+                href="/research"
+                className="inline-flex items-center gap-1 rounded-lg px-2 py-0.5 transition hover:bg-blue-50"
+              >
+                <ArrowLeft className="h-3.5 w-3.5" />
+                返回四大投研
+              </Link>
+              <span className="text-slate-300">/</span>
+              <span className="text-slate-600">独立量化与实盘交易模块 V2.3</span>
+            </div>
+            <h1 className="mt-1 text-xl font-extrabold tracking-tight text-slate-900 sm:text-2xl">
+              3/7/10日新高异构选股 &amp; T+1 净期望审计
+            </h1>
           </div>
-          <h1 className="mt-1 text-2xl font-bold tracking-tight text-slate-900">
-            3/7/10日新高异构选股 &amp; T+1 净期望审计
-          </h1>
-          <p className="mt-1 text-sm text-slate-600">
-            严格执行<strong>方案二（隔夜强势×波动压缩×特质新高）</strong>与
-            <strong>方案三（二阶新高唤醒→缩量洗盘→反包穿透）</strong>，强制校验同官方细分行业10日新高 ≥ 3 家共振、P0-1 Fail-Closed 30日法定公告排雷，以及扣除 25bps 真实摩擦后的{" "}
-            <code className="rounded bg-slate-100 px-1 py-0.5 text-xs">t &gt; 2.85</code>{" "}
-            多重检验门槛。
-          </p>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {/* 策略宽松度切换器（严格 / 标准默认 / 宽松） */}
+            <div className="inline-flex items-center rounded-xl border border-slate-200 bg-slate-100 p-0.5 text-xs">
+              {STRICTNESS_TABS.map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  title={tab.hint}
+                  onClick={() => setStrictness(tab.id)}
+                  className={cn(
+                    "rounded-lg px-3 py-1.5 font-bold transition",
+                    strictness === tab.id
+                      ? "bg-blue-700 text-white shadow-2xs"
+                      : "text-slate-600 hover:text-slate-900"
+                  )}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+
+            <button
+              type="button"
+              onClick={() => void handleForceRefresh()}
+              disabled={loading || refreshing}
+              className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white shadow-2xs transition hover:bg-slate-800 disabled:opacity-60"
+            >
+              {refreshing ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <RefreshCw className="h-3.5 w-3.5" />
+              )}
+              {refreshing ? "全市场重扫中…" : "强制实时重扫"}
+            </button>
+          </div>
         </div>
 
-        <button
-          type="button"
-          onClick={() => void handleForceRefresh()}
-          disabled={loading || refreshing}
-          className="inline-flex items-center justify-center gap-1.5 self-start rounded-xl bg-blue-700 px-4 py-2.5 text-sm font-semibold text-white shadow-xs transition hover:bg-blue-800 disabled:opacity-60 lg:self-center"
-        >
-          {refreshing ? (
-            <Loader2 className="h-4 w-4 animate-spin" />
-          ) : (
-            <RefreshCw className="h-4 w-4" />
-          )}
-          {refreshing ? "全市场重扫中…" : "强制实时重扫"}
-        </button>
-      </div>
+        {/* 精简状态指标条（仅加载成功后展示） */}
+        {!loading && data && activeSnap ? (
+          <div className="space-y-2.5 border-t border-slate-100 pt-3">
+            <div className="grid grid-cols-1 gap-2.5 md:grid-cols-3 tabular-nums">
+              {/* 基准日 & 面板覆盖 */}
+              <div className="flex items-center justify-between rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2 text-xs">
+                <div>
+                  <div className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-500">
+                    <Layers className="h-3.5 w-3.5 text-blue-600" />
+                    数据基准日 &amp; 滚动历史源
+                  </div>
+                  <div className="mt-0.5 font-extrabold text-slate-900">
+                    {data.asOfDate}
+                    <span className="ml-2 text-[11px] font-medium text-slate-500">
+                      5,225 股初筛 · {data.universeStats.klinePanelStocks}×{data.universeStats.klineTradingDays}日面板
+                    </span>
+                  </div>
+                </div>
+                <span
+                  className={cn(
+                    "shrink-0 rounded-md border px-2 py-0.5 text-[10px] font-semibold",
+                    data.rollingHistoryMeta.available
+                      ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+                      : "border-slate-200 bg-white text-slate-600"
+                  )}
+                  title={data.rollingHistoryMeta.note}
+                >
+                  {data.rollingHistoryMeta.available ? "Supabase ≥1年库" : "已预留 Supabase 1年库"}
+                </span>
+              </div>
+
+              {/* 市场情绪宽度（含动态跌停占比） */}
+              <div className="rounded-xl border border-slate-200 bg-slate-50/70 px-3 py-2 text-xs">
+                <div className="flex items-center justify-between text-[11px] font-semibold text-slate-500">
+                  <span className="inline-flex items-center gap-1">
+                    <Activity className="h-3.5 w-3.5 text-indigo-600" />
+                    市场情绪宽度（动态占比）
+                  </span>
+                  <span>成交 {data.marketCircuit.totalTurnoverBillion.toFixed(0)}亿</span>
+                </div>
+                <div className="mt-0.5 flex flex-wrap items-center gap-x-2.5 gap-y-0.5 font-bold text-slate-900">
+                  <span>上涨 {data.marketCircuit.upRatioPct.toFixed(1)}%</span>
+                  <span
+                    className={
+                      data.marketCircuit.medianReturnPct >= 0
+                        ? "text-[var(--up)]"
+                        : "text-[var(--down)]"
+                    }
+                  >
+                    中位数 {fmtDirectPct(data.marketCircuit.medianReturnPct)}
+                  </span>
+                  <span className="text-[11px] font-semibold text-slate-600">
+                    跌停 {data.marketCircuit.limitDownCount}家 ({data.marketCircuit.limitDownRatioPct.toFixed(2)}%) · 共振行业{" "}
+                    {data.marketCircuit.resonantIndustryCount}个
+                  </span>
+                </div>
+              </div>
+
+              {/* 重构后的熔断风控状态（解耦仓位提示） */}
+              <div className={cn("rounded-xl border px-3 py-2 text-xs", circuitStyles.banner)}>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1 font-extrabold">
+                    {data.marketCircuit.circuitBreakerLevel >= 1 ? (
+                      <ShieldAlert className="h-3.5 w-3.5" />
+                    ) : (
+                      <ShieldCheck className="h-3.5 w-3.5" />
+                    )}
+                    {data.marketCircuit.circuitStatusLabel}
+                  </span>
+                  <span className="rounded-md bg-white/80 px-1.5 py-0.5 text-[11px] font-extrabold">
+                    建议总仓 ≤ {data.marketCircuit.positionCapPct}%
+                  </span>
+                </div>
+                <p className="mt-0.5 line-clamp-1 text-[11px] opacity-90" title={data.marketCircuit.positionAdvice}>
+                  {data.marketCircuit.positionAdvice}
+                </p>
+              </div>
+            </div>
+
+            {/* 第二行精简条：P0-1 公告核验 + 当前宽松度样本置信度 */}
+            <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600">
+              <div className="flex flex-wrap items-center gap-2">
+                <span
+                  className={cn(
+                    "inline-flex items-center gap-1 rounded-full border px-2 py-0.5 font-semibold",
+                    data.riskGuardSummary.overallStatus === "verified"
+                      ? "border-emerald-200 bg-emerald-50 text-emerald-800"
+                      : "border-rose-300 bg-rose-50 text-rose-800"
+                  )}
+                >
+                  {data.riskGuardSummary.overallStatus === "verified" ? (
+                    <ShieldCheck className="h-3 w-3" />
+                  ) : (
+                    <ShieldAlert className="h-3 w-3" />
+                  )}
+                  P0-1 30日公告：审核 {data.riskGuardSummary.auditedCandidates} · 放行{" "}
+                  {data.riskGuardSummary.verifiedCleanCount} · 拦截{" "}
+                  {data.riskGuardSummary.riskVetoedCount + data.riskGuardSummary.sourceUnavailableCount}
+                </span>
+                <span className="text-slate-400">
+                  核验 {fmtBeijingTime(data.riskGuardSummary.riskCheckedAt)}
+                </span>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5 tabular-nums">
+                <span className="text-slate-500">当前模式样本置信度：</span>
+                {plan2Metrics ? (
+                  <span
+                    className={cn(
+                      "rounded-full border px-2 py-0.5 font-semibold",
+                      confidenceBadgeClass(plan2Metrics.sampleConfidence)
+                    )}
+                  >
+                    方案二 · {plan2Metrics.sampleConfidence.label}
+                  </span>
+                ) : null}
+                {plan3Metrics ? (
+                  <span
+                    className={cn(
+                      "rounded-full border px-2 py-0.5 font-semibold",
+                      confidenceBadgeClass(plan3Metrics.sampleConfidence)
+                    )}
+                  >
+                    方案三 · {plan3Metrics.sampleConfidence.label}
+                  </span>
+                ) : null}
+              </div>
+            </div>
+          </div>
+        ) : null}
+      </header>
 
       {/* 加载态 */}
       {loading ? (
         <div className="flex flex-col items-center justify-center rounded-2xl border border-slate-200 bg-white py-16 text-center shadow-2xs">
           <Loader2 className="h-8 w-8 animate-spin text-blue-700" />
           <p className="mt-3 text-sm font-semibold text-slate-800">
-            正在扫描全市场 5,225 股实时快照、拉取前复权 105 日 K 线面板并执行 P0-1 法定公告排雷…
+            正在扫描全市场 5,225 股实时快照、计算三档加权评分与 P0-1 法定公告排雷…
           </p>
-          <p className="mt-1 text-xs text-slate-500">预计耗时 4–8 秒，首次加载完成后将自动缓存 10 分钟</p>
+          <p className="mt-1 text-xs text-slate-500">
+            预计耗时 4–8 秒，完成后支持 严格 / 标准 / 宽松 瞬时零延迟切换
+          </p>
         </div>
       ) : null}
 
@@ -524,298 +1156,225 @@ export function NewHighSystemView() {
         </div>
       ) : null}
 
-      {!loading && data ? (
+      {!loading && data && activeSnap ? (
         <>
-          {/* 全局熔断红线警告 */}
-          {data.marketCircuit.circuitBreakerLevel === 2 ? (
-            <div className="rounded-2xl border-2 border-rose-400 bg-rose-50 px-4 py-3.5 text-sm text-rose-900">
-              <div className="flex items-center gap-2 font-extrabold text-rose-800">
-                <ShieldAlert className="h-5 w-5 shrink-0" />
-                全市场 Level 2 熔断红线已触发（建议总仓位 0%）
-              </div>
-              <p className="mt-1 text-xs leading-relaxed">
-                {data.marketCircuit.breakerReason}。以下新高信号仅供盘面结构研究与历史核验，严禁逆势开仓追高。
-              </p>
-            </div>
-          ) : null}
-
-          {/* P0-1 公告风控透明条 */}
-          <div
-            className={cn(
-              "flex flex-wrap items-center justify-between gap-2 rounded-xl border px-4 py-2.5 text-xs",
-              data.riskGuardSummary.overallStatus === "verified"
-                ? "border-emerald-200 bg-emerald-50/70 text-emerald-900"
-                : "border-rose-300 bg-rose-50 text-rose-900"
-            )}
+          {/* ==================== 2. 首屏核心区（置顶优先）：今日优选标的池 ==================== */}
+          <section
+            ref={poolAnchorRef}
+            id="preferred-pool-anchor"
+            className="space-y-3 rounded-2xl border border-slate-200 bg-slate-50/70 p-4"
           >
-            <div className="flex flex-wrap items-center gap-2 font-semibold">
-              {data.riskGuardSummary.overallStatus === "verified" ? (
-                <ShieldCheck className="h-4 w-4 text-emerald-700" />
-              ) : (
-                <ShieldAlert className="h-4 w-4 text-rose-700" />
-              )}
-              <span>
-                P0-1 法定公告风控源：
-                {data.riskGuardSummary.overallStatus === "verified"
-                  ? "已核验（双源正常）"
-                  : data.riskGuardSummary.overallStatus === "partial_degraded"
-                  ? "部分降级拦截（Fail-Closed）"
-                  : "风控源不可用（全部拦截）"}
-              </span>
-              <span className="text-slate-500 font-normal">
-                · 核验时间 {fmtBeijingTime(data.riskGuardSummary.riskCheckedAt)}
-              </span>
-            </div>
-            <div className="tabular-nums text-slate-700">
-              审核 {data.riskGuardSummary.auditedCandidates} 只 · 放行{" "}
-              <strong>{data.riskGuardSummary.verifiedCleanCount}</strong> · 排雷拦截{" "}
-              <strong className="text-rose-700">{data.riskGuardSummary.riskVetoedCount}</strong> ·
-              源不可用拦截{" "}
-              <strong className="text-rose-700">
-                {data.riskGuardSummary.sourceUnavailableCount}
-              </strong>
-            </div>
-          </div>
-
-          {/* 顶部四宫格总览 */}
-          <section className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4 tabular-nums">
-            <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs">
-              <div className="flex items-center justify-between text-xs font-semibold text-slate-500">
-                <span>数据基准日 &amp; 面板覆盖</span>
-                <Layers className="h-4 w-4 text-blue-600" />
-              </div>
-              <div className="mt-1.5 text-xl font-extrabold text-slate-900">
-                {data.asOfDate}
-              </div>
-              <p className="mt-1 text-xs text-slate-500">
-                全市场 {data.universeStats.totalCatalog.toLocaleString()} 股 ·{" "}
-                {data.universeStats.distinctIndustries} 细分行业 · 面板{" "}
-                {data.universeStats.klinePanelStocks} 股 × {data.universeStats.klineTradingDays} 日
-                （耗时 {(data.scanDurationMs / 1000).toFixed(1)}s）
-              </p>
-            </div>
-
-            <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs">
-              <div className="flex items-center justify-between text-xs font-semibold text-slate-500">
-                <span>全市场情绪宽度</span>
-                <Activity className="h-4 w-4 text-indigo-600" />
-              </div>
-              <div className="mt-1.5 flex items-baseline gap-2">
-                <span className="text-xl font-extrabold text-slate-900">
-                  上涨 {data.marketCircuit.upRatioPct.toFixed(1)}%
-                </span>
-                <span
-                  className={cn(
-                    "text-xs font-bold",
-                    data.marketCircuit.medianReturnPct >= 0
-                      ? "text-[var(--up)]"
-                      : "text-[var(--down)]"
-                  )}
-                >
-                  中位数 {fmtDirectPct(data.marketCircuit.medianReturnPct)}
-                </span>
-              </div>
-              <p className="mt-1 text-xs text-slate-500">
-                非ST涨停 {data.marketCircuit.limitUpCount} / 跌停{" "}
-                {data.marketCircuit.limitDownCount} · 成交{" "}
-                {data.marketCircuit.totalTurnoverBillion.toFixed(0)}亿 · Level{" "}
-                {data.marketCircuit.circuitBreakerLevel}
-              </p>
-            </div>
-
-            <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs">
-              <div className="flex items-center justify-between text-xs font-semibold text-slate-500">
-                <span>今日正式共振信号</span>
-                <Flame className="h-4 w-4 text-amber-600" />
-              </div>
-              <div className="mt-1.5 text-xl font-extrabold text-slate-900">
-                方案二 {data.formalPlan2Signals.length} 只 / 方案三{" "}
-                {data.formalPlan3Signals.length} 只
-              </div>
-              <p className="mt-1 text-xs text-slate-500">
-                单股观察池 {data.nearMissSingleStockSignals.length} 只 · 排雷/Fail-Closed 拦截{" "}
-                {data.riskVetoedSignals.length} 只
-              </p>
-            </div>
-
-            <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs">
-              <div className="flex items-center justify-between text-xs font-semibold text-slate-500">
-                <span>T+1 净期望多重检验</span>
-                <TrendingUp className="h-4 w-4 text-emerald-600" />
-              </div>
-              <div className="mt-1.5 flex flex-wrap items-center gap-2 text-sm font-extrabold">
-                <span
-                  className={cn(
-                    "rounded-md px-2 py-0.5",
-                    plan2Metrics?.passMultipleTestingHurdle285
-                      ? "bg-emerald-50 text-emerald-700"
-                      : "bg-slate-100 text-slate-700"
-                  )}
-                >
-                  方案二：{plan2Metrics?.passMultipleTestingHurdle285 ? "PASS" : plan2Metrics?.status === "INSUFFICIENT_SAMPLES" ? "样本不足" : "FAIL"}
-                </span>
-                <span
-                  className={cn(
-                    "rounded-md px-2 py-0.5",
-                    plan3Metrics?.passMultipleTestingHurdle285
-                      ? "bg-emerald-50 text-emerald-700"
-                      : "bg-slate-100 text-slate-700"
-                  )}
-                >
-                  方案三：{plan3Metrics?.passMultipleTestingHurdle285 ? "PASS" : plan3Metrics?.status === "INSUFFICIENT_SAMPLES" ? "样本不足" : "FAIL"}
-                </span>
-              </div>
-              <p className="mt-1 text-xs text-slate-500">
-                区间 {data.backtestAudit.sampleStartDate ?? "--"} ~{" "}
-                {data.backtestAudit.sampleEndDate ?? "--"}（摩擦 {data.backtestAudit.frictionCostBps} bps）
-              </p>
-            </div>
-          </section>
-
-          {/* T+1 净期望与 t > 2.85 多重检验独立审计面板 */}
-          <section className="space-y-3 rounded-2xl border border-slate-200 bg-slate-50/70 p-4">
-            <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
+            <div className="flex flex-col gap-2.5 lg:flex-row lg:items-center lg:justify-between">
               <div>
-                <h2 className="text-base font-bold text-slate-900">
-                  T+1 净期望（EV）与多重检验（t &gt; 2.85）独立核验审计
-                </h2>
-                <p className="text-xs text-slate-600">
-                  强制叠加截面「同行业当日创10日新高 ≥ 3家」板块共振约束，扣除 0.25% 双边摩擦；可自由切换严格可执行竞价口径与模板原版盘尾口径对照。
+                <div className="flex flex-wrap items-center gap-2">
+                  <Flame className="h-5 w-5 text-amber-600" />
+                  <h2 className="text-lg font-extrabold text-slate-900">
+                    今日优选标的池
+                  </h2>
+                  <span className="rounded-full bg-blue-50 px-2.5 py-0.5 text-xs font-bold text-blue-800 border border-blue-200">
+                    {activeSnap.label}
+                  </span>
+                  {data.marketCircuit.circuitBreakerLevel >= 1 ? (
+                    <span
+                      className={cn(
+                        "inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-xs font-bold",
+                        circuitStyles.pill
+                      )}
+                    >
+                      <ShieldAlert className="h-3.5 w-3.5" />
+                      不清空标的 · 已挂接降级控仓徽章（≤{data.marketCircuit.positionCapPct}%）
+                    </span>
+                  ) : null}
+                </div>
+                <p className="mt-0.5 text-xs text-slate-600">
+                  方案二/方案三命中标的与高共振行业核心标杆置顶展示；每张卡片含「交易锚点 + 投研逻辑」8 项实盘字段，支持按评分、行业与策略实时过滤。
                 </p>
               </div>
 
+              {/* 搜索 / 行业 / 排序控制条 */}
               <div className="flex flex-wrap items-center gap-2 text-xs">
-                <div className="inline-flex rounded-xl border border-slate-200 bg-white p-0.5">
-                  <button
-                    type="button"
-                    onClick={() => setHorizonMode("strict_t1o")}
-                    className={cn(
-                      "rounded-lg px-2.5 py-1.5 font-semibold transition",
-                      horizonMode === "strict_t1o"
-                        ? "bg-blue-700 text-white"
-                        : "text-slate-600 hover:text-slate-900"
-                    )}
-                  >
-                    T+1开盘→T+2收盘（严口径）
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setHorizonMode("template_t0c")}
-                    className={cn(
-                      "rounded-lg px-2.5 py-1.5 font-semibold transition",
-                      horizonMode === "template_t0c"
-                        ? "bg-blue-700 text-white"
-                        : "text-slate-600 hover:text-slate-900"
-                    )}
-                  >
-                    T0收盘→T+1收盘（模板口径）
-                  </button>
+                <div className="relative">
+                  <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-slate-400" />
+                  <input
+                    type="text"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="搜代码/名称/行业"
+                    className="w-40 rounded-xl border border-slate-200 bg-white py-1.5 pl-8 pr-2.5 text-xs text-slate-800 placeholder:text-slate-400 focus:border-blue-400 focus:outline-none"
+                  />
                 </div>
 
-                <div className="inline-flex rounded-xl border border-slate-200 bg-white p-0.5">
-                  <button
-                    type="button"
-                    onClick={() => setClipMode("unclipped")}
-                    className={cn(
-                      "rounded-lg px-2.5 py-1.5 font-semibold transition",
-                      clipMode === "unclipped"
-                        ? "bg-slate-900 text-white"
-                        : "text-slate-600 hover:text-slate-900"
-                    )}
-                  >
-                    不截断跳空（真实尾部）
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setClipMode("clipped_6pct")}
-                    className={cn(
-                      "rounded-lg px-2.5 py-1.5 font-semibold transition",
-                      clipMode === "clipped_6pct"
-                        ? "bg-slate-900 text-white"
-                        : "text-slate-600 hover:text-slate-900"
-                    )}
-                  >
-                    -6%日线止损近似
-                  </button>
-                </div>
+                <select
+                  value={selectedIndustry ?? ""}
+                  onChange={(e) => setSelectedIndustry(e.target.value || null)}
+                  aria-label="按行业筛选"
+                  className="rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 focus:border-blue-400 focus:outline-none"
+                >
+                  <option value="">全部细分行业</option>
+                  {availableIndustries.map((ind) => (
+                    <option key={ind} value={ind}>
+                      {ind}
+                    </option>
+                  ))}
+                </select>
+
+                <select
+                  value={sortBy}
+                  onChange={(e) => setSortBy(e.target.value as SortByKey)}
+                  aria-label="排序方式"
+                  className="rounded-xl border border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-700 focus:border-blue-400 focus:outline-none"
+                >
+                  <option value="score">按综合评分排序</option>
+                  <option value="resonance">按行业共振家数</option>
+                  <option value="excess">按10日超额收益</option>
+                  <option value="pctChg">按当日涨幅</option>
+                  <option value="amount">按当日成交额</option>
+                </select>
               </div>
             </div>
 
-            {plan2Metrics && plan3Metrics ? (
-              <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
-                <AuditMetricCard
-                  title="方案二：隔夜强势 × 波动压缩 × 特质新高"
-                  subtitle="10日新高 + ATR3/ATR10<0.75 + 3日隔夜正溢价 + 温和阳线 + 跑赢行业>2% + 股价≥15元"
-                  metrics={plan2Metrics}
-                />
-                <AuditMetricCard
-                  title="方案三：二阶新高（首破唤醒 → 缩量洗盘 → 3日新高反包）"
-                  subtitle="t-4~t-2 放量长阳唤醒 + 昨日缩量不破MA10 + 3日新高穿透10日高点 + 实体≥55% + 换手6~28%"
-                  metrics={plan3Metrics}
-                />
+            {/* 策略/池子筛选标签 + 当前行业联动芯片 */}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                {(
+                  [
+                    {
+                      id: "preferred",
+                      label: `全部优选（${mergedPreferredCards.length}）`,
+                    },
+                    {
+                      id: "plan2",
+                      label: `方案二（${activeSnap.formalPlan2Signals.length}）`,
+                    },
+                    {
+                      id: "plan3",
+                      label: `方案三二阶新高（${activeSnap.formalPlan3Signals.length}）`,
+                    },
+                    {
+                      id: "leaders",
+                      label: `高共振核心标杆（${activeSnap.resonanceLeaderSignals.length}）`,
+                    },
+                    {
+                      id: "near_miss",
+                      label: `单股观察池（${activeSnap.nearMissSingleStockSignals.length}）`,
+                    },
+                    {
+                      id: "vetoed",
+                      label: `P0-1 排雷拦截（${activeSnap.riskVetoedSignals.length}）`,
+                    },
+                  ] as const
+                ).map((tab) => (
+                  <button
+                    key={tab.id}
+                    type="button"
+                    onClick={() => setActiveTab(tab.id)}
+                    className={cn(
+                      "rounded-xl border px-3 py-1.5 text-xs font-bold transition",
+                      activeTab === tab.id
+                        ? tab.id === "vetoed"
+                          ? "border-rose-700 bg-rose-700 text-white"
+                          : "border-blue-700 bg-blue-700 text-white"
+                        : "border-slate-200 bg-white text-slate-700 hover:bg-slate-100"
+                    )}
+                  >
+                    {tab.label}
+                  </button>
+                ))}
               </div>
-            ) : null}
 
-            {/* 实证条件漏斗诊断（揭示过度约束与 ATR shift(1) 漏洞） */}
-            <div className="rounded-xl border border-amber-200 bg-amber-50/60 p-3.5 text-xs">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="font-bold text-amber-950">
-                  实证条件漏斗诊断（全样本 {data.universeStats.totalPanelObservations.toLocaleString()} 条观测）
-                </span>
-                <span className="rounded-md bg-white px-2 py-0.5 font-semibold text-amber-900 border border-amber-200 tabular-nums">
-                  ATR 改用突破前 shift(1) 对照：单股命中 {data.backtestAudit.plan2Shift1AtrMatchCount} 笔 / 叠加行业≥3共振{" "}
-                  {data.backtestAudit.plan2Shift1AtrWithResonanceCount} 笔
-                </span>
-              </div>
-              <div className="mt-2.5 grid grid-cols-1 gap-3 lg:grid-cols-2 tabular-nums">
-                <div className="rounded-lg bg-white/90 p-2.5 border border-amber-100">
-                  <div className="font-bold text-slate-800 mb-1.5">方案二逐层衰减漏斗</div>
-                  <div className="space-y-1">
-                    {data.backtestAudit.plan2Funnel.map((f, idx) => (
-                      <div key={idx} className="flex items-center justify-between gap-2 text-[11px]">
-                        <span className="text-slate-600">{f.step}</span>
-                        <span className={cn("font-bold shrink-0", f.count === 0 ? "text-rose-700" : "text-slate-900")}>
-                          {f.count.toLocaleString()}
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-                <div className="rounded-lg bg-white/90 p-2.5 border border-amber-100">
-                  <div className="font-bold text-slate-800 mb-1.5">方案三（二阶新高）逐层衰减漏斗</div>
-                  <div className="space-y-1">
-                    {data.backtestAudit.plan3Funnel.map((f, idx) => (
-                      <div key={idx} className="flex items-center justify-between gap-2 text-[11px]">
-                        <span className="text-slate-600">{f.step}</span>
-                        <span className={cn("font-bold shrink-0", f.count === 0 ? "text-rose-700" : "text-slate-900")}>
-                          {f.count.toLocaleString()}
-                        </span>
-                      </div>
-                    ))}
-                  </div>
-                  <p className="mt-2 rounded bg-amber-50 px-2 py-1 text-[11px] leading-relaxed text-amber-900">
-                    诊断提示：模板原版方案二将 <code className="font-mono">atr_3/atr_10 &lt; 0.75</code> 作用在突破当日（未 <code className="font-mono">.shift(1)</code>），而突破日放量阳线本身会拉高当日 TR 与 ATR3，导致超过 95% 的真实新高标的在此步被误杀；即使改为突破前 <code className="font-mono">shift(1)</code>，九重串联条件仍属极低频策略，样本量需靠多年全市场离线回测积累。
-                  </p>
-                </div>
-              </div>
+              {selectedIndustry ? (
+                <button
+                  type="button"
+                  onClick={() => setSelectedIndustry(null)}
+                  className="inline-flex items-center gap-1 rounded-full border border-blue-300 bg-blue-50 px-3 py-1 text-xs font-bold text-blue-800 hover:bg-blue-100"
+                >
+                  <Filter className="h-3 w-3" />
+                  已联动行业：{selectedIndustry}
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              ) : null}
             </div>
+
+            {/* 标的卡片列表 */}
+            {displayedCards.length === 0 ? (
+              <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-10 text-center text-sm text-slate-600">
+                {selectedIndustry ? (
+                  <div className="space-y-2">
+                    <p>
+                      当前筛选条件（{activeSnap.label} · 行业「{selectedIndustry}」）下暂无匹配标的。
+                    </p>
+                    <button
+                      type="button"
+                      onClick={() => setSelectedIndustry(null)}
+                      className="rounded-lg bg-blue-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-800"
+                    >
+                      清除行业筛选查看全部
+                    </button>
+                  </div>
+                ) : activeTab === "vetoed" ? (
+                  "今日无命中法定公告排雷或 Fail-Closed 拦截的候选标的。"
+                ) : (
+                  <div className="space-y-2">
+                    <p>
+                      当前宽松度（{activeSnap.label}）下该池暂无满足条件且通过 P0-1 公告核验的标的。
+                    </p>
+                    {strictness !== "loose" ? (
+                      <button
+                        type="button"
+                        onClick={() => setStrictness("loose")}
+                        className="rounded-lg border border-blue-300 bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-800 hover:bg-blue-100"
+                      >
+                        切换至「宽松」模式探索更多候选
+                      </button>
+                    ) : null}
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {displayedCards.map((card) => (
+                  <PreferredSignalCard
+                    key={`${card.code}-${card.poolStatus}-${strictness}`}
+                    card={card}
+                    manualDraft={manualDrafts[card.code]}
+                    onSaveDraft={handleSaveDraft}
+                    onResetDraft={handleResetDraft}
+                    onSelectIndustry={handleSelectIndustryFromBoard}
+                  />
+                ))}
+              </div>
+            )}
           </section>
 
-          {/* 同行业 10 日新高截面共振榜 */}
+          {/* ==================== 3. 中部核心区：截面板块共振榜（点击行业直接联动过滤上方标的池） ==================== */}
           <section className="rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
                 <h2 className="text-base font-bold text-slate-900">
-                  截面板块共振榜（同官方细分行业当日创 10 日新高家数）
+                  截面板块共振榜（点击任意行业直接联动筛选上方标的池）
                 </h2>
                 <p className="text-xs text-slate-500">
-                  硬约束：仅「10日新高 ≥ 3 家」行业内的个股允许进入正式池；不足 3 家自动降级至单股观察池。
+                  官方 128 细分行业当日创 10 日新高家数排行；当全市场上涨占比 &lt; 20% 但 ≥ 3 个行业达标时自动切换为 Level 1.5 结构性分化。
                 </p>
               </div>
-              <span className="text-xs font-semibold text-slate-500 tabular-nums">
-                达标行业：
-                {data.industryResonanceTop.filter((x) => x.passedResonanceGate).length} 个
-              </span>
+              <div className="flex items-center gap-2 text-xs font-semibold text-slate-600 tabular-nums">
+                <span>
+                  ≥3 共振达标行业：
+                  <strong className="text-emerald-700">
+                    {data.marketCircuit.resonantIndustryCount}
+                  </strong>{" "}
+                  个
+                </span>
+                {selectedIndustry ? (
+                  <button
+                    type="button"
+                    onClick={() => setSelectedIndustry(null)}
+                    className="rounded-lg border border-slate-200 px-2 py-0.5 text-[11px] text-blue-700 hover:bg-blue-50"
+                  >
+                    清除联动
+                  </button>
+                ) : null}
+              </div>
             </div>
 
             {data.industryResonanceTop.length === 0 ? (
@@ -824,155 +1383,344 @@ export function NewHighSystemView() {
               </div>
             ) : (
               <div className="mt-3 overflow-x-auto">
-                <table className="w-full min-w-[640px] text-left text-xs tabular-nums">
+                <table className="w-full min-w-[660px] text-left text-xs tabular-nums">
                   <thead>
                     <tr className="border-b border-slate-200 text-slate-500">
-                      <th className="py-2 pr-3 font-semibold">细分行业</th>
+                      <th className="py-2 pr-3 font-semibold">细分行业（点击联动筛选）</th>
                       <th className="py-2 px-2 font-semibold">10日新高家数</th>
                       <th className="py-2 px-2 font-semibold">共振状态</th>
                       <th className="py-2 px-2 font-semibold">行业10日均收益</th>
-                      <th className="py-2 px-2 font-semibold">方案二 / 方案三</th>
+                      <th className="py-2 px-2 font-semibold">标准方案二 / 三</th>
                       <th className="py-2 pl-2 font-semibold">行业内新高核心标杆</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {data.industryResonanceTop.map((ind) => (
-                      <tr key={ind.industry} className="hover:bg-slate-50/70">
-                        <td className="py-2 pr-3 font-bold text-slate-900">{ind.industry}</td>
-                        <td className="py-2 px-2 font-extrabold text-slate-900">
-                          {ind.newHigh10dCount}
-                          <span className="ml-1 font-normal text-slate-400">
-                            / {ind.samplePeerCount}
-                          </span>
-                        </td>
-                        <td className="py-2 px-2">
-                          {ind.passedResonanceGate ? (
-                            <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-[11px] font-bold text-emerald-700 border border-emerald-200">
-                              ≥3 达标
-                            </span>
-                          ) : (
-                            <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-600">
-                              &lt;3 观察
-                            </span>
-                          )}
-                        </td>
-                        <td
+                    {data.industryResonanceTop.map((ind) => {
+                      const isSelected = selectedIndustry === ind.industry;
+                      return (
+                        <tr
+                          key={ind.industry}
+                          onClick={() => handleSelectIndustryFromBoard(ind.industry)}
                           className={cn(
-                            "py-2 px-2 font-semibold",
-                            (ind.industryRet10dPct ?? 0) > 0
-                              ? "text-[var(--up)]"
-                              : (ind.industryRet10dPct ?? 0) < 0
-                              ? "text-[var(--down)]"
-                              : "text-slate-600"
+                            "cursor-pointer transition",
+                            isSelected
+                              ? "bg-blue-50/90 ring-1 ring-inset ring-blue-300"
+                              : "hover:bg-slate-50"
                           )}
                         >
-                          {fmtDirectPct(ind.industryRet10dPct)}
-                        </td>
-                        <td className="py-2 px-2 text-slate-700">
-                          {ind.plan2Count} / {ind.plan3Count}
-                        </td>
-                        <td className="py-2 pl-2 text-slate-600">
-                          {ind.leaders.length > 0
-                            ? ind.leaders
-                                .map(
-                                  (l) =>
-                                    `${l.name}(${l.pctChgPct > 0 ? "+" : ""}${l.pctChgPct.toFixed(1)}%)`
-                                )
-                                .join(" · ")
-                            : "--"}
-                        </td>
-                      </tr>
-                    ))}
+                          <td className="py-2.5 pr-3 font-bold text-slate-900">
+                            <span className="inline-flex items-center gap-1.5">
+                              {ind.industry}
+                              {isSelected ? (
+                                <span className="rounded bg-blue-700 px-1.5 py-0.5 text-[10px] font-semibold text-white">
+                                  已联动
+                                </span>
+                              ) : null}
+                            </span>
+                          </td>
+                          <td className="py-2.5 px-2 font-extrabold text-slate-900">
+                            {ind.newHigh10dCount}
+                            <span className="ml-1 font-normal text-slate-400">
+                              / {ind.samplePeerCount}
+                            </span>
+                          </td>
+                          <td className="py-2.5 px-2">
+                            {ind.passedResonanceGate ? (
+                              <span className="rounded-full bg-emerald-50 px-2 py-0.5 text-[11px] font-bold text-emerald-700 border border-emerald-200">
+                                ≥3 达标
+                              </span>
+                            ) : (
+                              <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-600">
+                                &lt;3 观察
+                              </span>
+                            )}
+                          </td>
+                          <td
+                            className={cn(
+                              "py-2.5 px-2 font-semibold",
+                              (ind.industryRet10dPct ?? 0) > 0
+                                ? "text-[var(--up)]"
+                                : (ind.industryRet10dPct ?? 0) < 0
+                                ? "text-[var(--down)]"
+                                : "text-slate-600"
+                            )}
+                          >
+                            {fmtDirectPct(ind.industryRet10dPct)}
+                          </td>
+                          <td className="py-2.5 px-2 text-slate-700">
+                            {ind.plan2Count} / {ind.plan3Count}
+                          </td>
+                          <td className="py-2.5 pl-2 text-slate-600">
+                            {ind.leaders.length > 0
+                              ? ind.leaders
+                                  .map(
+                                    (l) =>
+                                      `${l.name}(${l.pctChgPct > 0 ? "+" : ""}${l.pctChgPct.toFixed(1)}%)`
+                                  )
+                                  .join(" · ")
+                              : "--"}
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>
             )}
           </section>
 
-          {/* 实时信号分组列表 */}
-          <section className="space-y-3">
-            <div className="flex flex-wrap items-center gap-2">
-              {(
-                [
-                  {
-                    id: "plan2",
-                    label: `方案二正式池（${data.formalPlan2Signals.length}）`,
-                  },
-                  {
-                    id: "plan3",
-                    label: `方案三二阶新高正式池（${data.formalPlan3Signals.length}）`,
-                  },
-                  {
-                    id: "near_miss",
-                    label: `未达行业≥3共振观察池（${data.nearMissSingleStockSignals.length}）`,
-                  },
-                  {
-                    id: "vetoed",
-                    label: `P0-1 排雷/Fail-Closed 拦截（${data.riskVetoedSignals.length}）`,
-                  },
-                ] as const
-              ).map((tab) => (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={() => setActiveTab(tab.id)}
-                  className={cn(
-                    "rounded-xl border px-3.5 py-2 text-xs font-bold transition",
-                    activeTab === tab.id
-                      ? tab.id === "vetoed"
-                        ? "border-rose-700 bg-rose-700 text-white"
-                        : "border-blue-700 bg-blue-700 text-white"
-                      : "border-slate-200 bg-white text-slate-700 hover:bg-slate-50"
+          {/* ==================== 4. 底部默认折叠：T+1 净期望 EV 审计 & 实证条件漏斗诊断 ==================== */}
+          <section className="rounded-2xl border border-slate-200 bg-white shadow-2xs overflow-hidden">
+            <button
+              type="button"
+              onClick={() => setAuditExpanded((v) => !v)}
+              aria-expanded={auditExpanded}
+              className="flex w-full flex-col gap-2 bg-slate-50/80 px-4 py-3.5 text-left transition hover:bg-slate-100/80 md:flex-row md:items-center md:justify-between"
+            >
+              <div className="flex flex-wrap items-center gap-2">
+                <TrendingUp className="h-4 w-4 text-emerald-600 shrink-0" />
+                <span className="text-sm font-extrabold text-slate-900">
+                  T+1 净期望（EV）多重检验审计 &amp; 实证条件漏斗诊断
+                </span>
+                <span className="rounded-md bg-white px-2 py-0.5 text-[11px] font-semibold text-slate-600 border border-slate-200">
+                  {activeSnap.label} · 摩擦 {data.backtestAudit.frictionCostBps} bps
+                </span>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 text-xs tabular-nums">
+                {plan2Metrics ? (
+                  <span className="rounded-lg bg-white px-2 py-1 border border-slate-200 text-slate-700">
+                    方案二 EV <strong>{fmtPct(plan2Metrics.netEvPerTrade, 2)}</strong> · t=
+                    {plan2Metrics.tStat?.toFixed(2) ?? "--"} (N={plan2Metrics.nTrades})
+                  </span>
+                ) : null}
+                {plan3Metrics ? (
+                  <span className="rounded-lg bg-white px-2 py-1 border border-slate-200 text-slate-700">
+                    方案三 EV <strong>{fmtPct(plan3Metrics.netEvPerTrade, 2)}</strong> · t=
+                    {plan3Metrics.tStat?.toFixed(2) ?? "--"} (N={plan3Metrics.nTrades})
+                  </span>
+                ) : null}
+                <span className="inline-flex items-center gap-1 rounded-lg bg-blue-50 px-2.5 py-1 font-bold text-blue-700 border border-blue-200">
+                  {auditExpanded ? (
+                    <>
+                      收起审计与漏斗
+                      <ChevronUp className="h-3.5 w-3.5" />
+                    </>
+                  ) : (
+                    <>
+                      展开审计与漏斗
+                      <ChevronDown className="h-3.5 w-3.5" />
+                    </>
                   )}
-                >
-                  {tab.label}
-                </button>
-              ))}
-            </div>
+                </span>
+              </div>
+            </button>
 
-            {activeCards.length === 0 ? (
-              <div className="rounded-2xl border border-dashed border-slate-300 bg-slate-50/70 p-10 text-center text-sm text-slate-600">
-                {activeTab === "plan2"
-                  ? "今日暂无同时满足【方案二全部量化条件 + 同行业10日新高≥3 + P0-1公告无雷】的标的（严格执行空仓优先原则，不降低标准凑数）。"
-                  : activeTab === "plan3"
-                  ? "今日暂无同时满足【方案三二阶新高全部条件 + 同行业10日新高≥3 + P0-1公告无雷】的标的（二阶新高属高门槛低频形态，允许为空）。"
-                  : activeTab === "near_miss"
-                  ? "今日无单股技术面达标但缺少行业共振的观察标的。"
-                  : "今日无命中法定公告排雷或 Fail-Closed 拦截的新高候选。"}
-              </div>
-            ) : (
-              <div className="space-y-3">
-                {activeCards.map((card) => (
-                  <SignalCard key={`${card.code}-${card.poolStatus}`} card={card} />
-                ))}
-              </div>
-            )}
-          </section>
+            {auditExpanded ? (
+              <div className="space-y-4 border-t border-slate-200 p-4">
+                {/* 审计口径切换 */}
+                <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
+                  <p className="text-xs text-slate-600">
+                    审计区间 {data.backtestAudit.sampleStartDate ?? "--"} ~{" "}
+                    {data.backtestAudit.sampleEndDate ?? "--"}（
+                    {data.universeStats.totalPanelObservations.toLocaleString()} 条截面观测），强制叠加同行业当日创 10 日新高 ≥ 3 家共振与 t &gt; 2.85 多重检验门槛。
+                  </p>
 
-          {/* 透明数据源与审计局限说明 */}
-          <section className="rounded-2xl border border-slate-200 bg-white p-4 text-xs text-slate-600 shadow-2xs">
-            <div className="flex items-center gap-1.5 font-bold text-slate-800">
-              <Info className="h-4 w-4 text-blue-600" />
-              数据源出处与量化核验边界（防过拟合与前视偏差声明）
-            </div>
-            <div className="mt-2 grid grid-cols-1 gap-3 md:grid-cols-2">
-              <div>
-                <div className="font-semibold text-slate-700">实际接入数据源</div>
-                <ul className="mt-1 list-disc space-y-1 pl-4">
-                  {data.dataSources.map((src, i) => (
-                    <li key={i}>{src}</li>
-                  ))}
-                </ul>
+                  <div className="flex flex-wrap items-center gap-2 text-xs">
+                    <div className="inline-flex rounded-xl border border-slate-200 bg-slate-50 p-0.5">
+                      <button
+                        type="button"
+                        onClick={() => setHorizonMode("strict_t1o")}
+                        className={cn(
+                          "rounded-lg px-2.5 py-1 font-semibold transition",
+                          horizonMode === "strict_t1o"
+                            ? "bg-blue-700 text-white"
+                            : "text-slate-600 hover:text-slate-900"
+                        )}
+                      >
+                        T+1开盘→T+2收盘（严口径）
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setHorizonMode("template_t0c")}
+                        className={cn(
+                          "rounded-lg px-2.5 py-1 font-semibold transition",
+                          horizonMode === "template_t0c"
+                            ? "bg-blue-700 text-white"
+                            : "text-slate-600 hover:text-slate-900"
+                        )}
+                      >
+                        T0收盘→T+1收盘（模板口径）
+                      </button>
+                    </div>
+
+                    <div className="inline-flex rounded-xl border border-slate-200 bg-slate-50 p-0.5">
+                      <button
+                        type="button"
+                        onClick={() => setClipMode("unclipped")}
+                        className={cn(
+                          "rounded-lg px-2.5 py-1 font-semibold transition",
+                          clipMode === "unclipped"
+                            ? "bg-slate-900 text-white"
+                            : "text-slate-600 hover:text-slate-900"
+                        )}
+                      >
+                        不截断跳空（真实尾部）
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setClipMode("clipped_6pct")}
+                        className={cn(
+                          "rounded-lg px-2.5 py-1 font-semibold transition",
+                          clipMode === "clipped_6pct"
+                            ? "bg-slate-900 text-white"
+                            : "text-slate-600 hover:text-slate-900"
+                        )}
+                      >
+                        -6%日线止损近似
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                {/* 方案二 & 方案三 EV 审计卡 */}
+                {plan2Metrics && plan3Metrics ? (
+                  <div className="grid grid-cols-1 gap-3 lg:grid-cols-2">
+                    <AuditMetricCard
+                      title="方案二：隔夜强势 × 波动压缩 × 特质新高"
+                      subtitle={
+                        strictness === "strict"
+                          ? "严格硬过滤：10日新高 + ATR3/ATR10<0.75 + 3日隔夜>0.5% + 温和阳线 + 跑赢行业>2%"
+                          : `加权评分入池（≥${activeSnap.minScore}分）：ATR3/ATR10 波动压缩纳入 20 分权重，不作一票否决`
+                      }
+                      metrics={plan2Metrics}
+                    />
+                    <AuditMetricCard
+                      title="方案三：二阶新高（首破唤醒 → 缩量洗盘 → 3日新高反包）"
+                      subtitle={
+                        strictness === "strict"
+                          ? "严格硬过滤：唤醒日 + 缩量守MA10 + 实体≥55% + 换手6~28% + 二次放量"
+                          : `加权评分入池（≥${activeSnap.minScore}分）：实体占比(15分)与换手率(13分)纳入加权评分项`
+                      }
+                      metrics={plan3Metrics}
+                    />
+                  </div>
+                ) : null}
+
+                {/* 实证条件衰减漏斗图 */}
+                <div className="rounded-xl border border-amber-200 bg-amber-50/50 p-3.5 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="font-bold text-amber-950">
+                      实证条件衰减漏斗（{activeSnap.label} · 全样本{" "}
+                      {data.universeStats.totalPanelObservations.toLocaleString()} 条观测）
+                    </span>
+                    <span className="rounded-md bg-white px-2 py-0.5 font-semibold text-amber-900 border border-amber-200 tabular-nums">
+                      严格 shift(1) 对照：单股 {data.backtestAudit.plan2Shift1AtrMatchCount} 笔 / 叠加共振{" "}
+                      {data.backtestAudit.plan2Shift1AtrWithResonanceCount} 笔
+                    </span>
+                  </div>
+                  <div className="mt-2.5 grid grid-cols-1 gap-3 lg:grid-cols-2 tabular-nums">
+                    <div className="rounded-lg bg-white/95 p-3 border border-amber-100">
+                      <div className="mb-2 font-bold text-slate-800">方案二逐层衰减漏斗</div>
+                      <div className="space-y-1.5">
+                        {activeSnap.plan2Funnel.map((f, idx) => {
+                          const maxCnt = Math.max(1, activeSnap.plan2Funnel[0]?.count ?? 1);
+                          const widthPct = Math.max(2, Math.min(100, (f.count / maxCnt) * 100));
+                          return (
+                            <div key={idx} className="space-y-0.5">
+                              <div className="flex items-center justify-between gap-2 text-[11px]">
+                                <span className="text-slate-600">{f.step}</span>
+                                <span
+                                  className={cn(
+                                    "font-bold shrink-0",
+                                    f.count === 0 ? "text-rose-700" : "text-slate-900"
+                                  )}
+                                >
+                                  {f.count.toLocaleString()}
+                                </span>
+                              </div>
+                              <div className="h-1.5 w-full rounded-full bg-slate-100 overflow-hidden">
+                                <div
+                                  className="h-full rounded-full bg-blue-600/80"
+                                  style={{ width: `${widthPct}%` }}
+                                />
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <div className="rounded-lg bg-white/95 p-3 border border-amber-100">
+                      <div className="mb-2 font-bold text-slate-800">方案三（二阶新高）逐层衰减漏斗</div>
+                      <div className="space-y-1.5">
+                        {activeSnap.plan3Funnel.map((f, idx) => {
+                          const maxCnt = Math.max(1, activeSnap.plan3Funnel[0]?.count ?? 1);
+                          const widthPct = Math.max(2, Math.min(100, (f.count / maxCnt) * 100));
+                          return (
+                            <div key={idx} className="space-y-0.5">
+                              <div className="flex items-center justify-between gap-2 text-[11px]">
+                                <span className="text-slate-600">{f.step}</span>
+                                <span
+                                  className={cn(
+                                    "font-bold shrink-0",
+                                    f.count === 0 ? "text-rose-700" : "text-slate-900"
+                                  )}
+                                >
+                                  {f.count.toLocaleString()}
+                                </span>
+                              </div>
+                              <div className="h-1.5 w-full rounded-full bg-slate-100 overflow-hidden">
+                                <div
+                                  className="h-full rounded-full bg-indigo-600/80"
+                                  style={{ width: `${widthPct}%` }}
+                                />
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                {/* Supabase >= 1年历史滚动快照架构预留说明 + 数据边界 */}
+                <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 text-xs text-slate-600">
+                  <div className="flex flex-wrap items-center justify-between gap-2 font-bold text-slate-800">
+                    <span className="inline-flex items-center gap-1.5">
+                      <Database className="h-4 w-4 text-blue-600" />
+                      Supabase 全市场历史滚动快照预留（目标 ≥ 1 年 / 250+ 交易日）
+                    </span>
+                    <code className="rounded bg-white px-2 py-0.5 text-[11px] font-mono text-slate-700 border border-slate-200">
+                      table: {data.rollingHistoryMeta.tableName} · ?historySource=supabase
+                    </code>
+                  </div>
+                  <p className="mt-1.5 leading-relaxed">{data.rollingHistoryMeta.note}</p>
+
+                  <div className="mt-3 grid grid-cols-1 gap-3 border-t border-slate-200 pt-3 md:grid-cols-2">
+                    <div>
+                      <div className="flex items-center gap-1 font-semibold text-slate-700">
+                        <Info className="h-3.5 w-3.5 text-blue-600" />
+                        实际接入数据源
+                      </div>
+                      <ul className="mt-1 list-disc space-y-1 pl-4 text-[11px]">
+                        {data.dataSources.map((src, i) => (
+                          <li key={i}>{src}</li>
+                        ))}
+                      </ul>
+                    </div>
+                    <div>
+                      <div className="font-semibold text-slate-700">已知边界与风险提示</div>
+                      <ul className="mt-1 list-disc space-y-1 pl-4 text-[11px]">
+                        {data.dataGaps.map((gap, i) => (
+                          <li key={i}>{gap}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  </div>
+                </div>
               </div>
-              <div>
-                <div className="font-semibold text-slate-700">已知边界与风险提示</div>
-                <ul className="mt-1 list-disc space-y-1 pl-4">
-                  {data.dataGaps.map((gap, i) => (
-                    <li key={i}>{gap}</li>
-                  ))}
-                </ul>
-              </div>
-            </div>
+            ) : null}
           </section>
         </>
       ) : null}

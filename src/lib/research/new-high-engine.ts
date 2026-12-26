@@ -2,29 +2,91 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import type { BoardType } from "@/lib/data/types";
 import { BOARD_FULL_LABELS } from "@/lib/data/screener";
+import { isSupabaseServerPersistenceConfigured, supabaseRestSelect } from "@/lib/supabase/server";
+import { getBeijingDateStr } from "@/lib/time/beijing";
 import {
   auditStocksCninfoRisk,
   type RiskAnnouncementHit,
   type RiskAuditStatus,
   type StockRiskAuditResult,
 } from "./risk-guard";
+import { resolveMacroThemeKey } from "./scorers";
 
 /**
- * A股 3/7/10日新高异构选股与 T+1 净期望审计独立引擎
+ * A股 3/7/10日新高异构选股与 T+1 净期望审计独立引擎（V2.3 结构重构版）
  *
- * 严格实现两套异构信号策略与独立核验审计口径：
- * - 方案二（Plan 2）：隔夜强势 × 波动压缩 × 特质新高
- * - 方案三（Plan 3）：二阶新高（首破唤醒 → 1~3日缩量洗盘 → 3日新高反包穿透10日新高）
- * - 截面硬约束：同官方细分行业当日创 10 日新高家数 >= 3（板块共振）
- * - 严格 P0-1 Fail-Closed 排雷：实时 T0 候选强制过 30 日巨潮/东财双源法定公告核验，源不可用一律拦截
- * - 透明量化审计：同步输出模板默认口径（T0收盘买→T+1收盘卖 & -6%日线近似止损）与严格可执行口径
- *   （T+1开盘买→T+2收盘卖、剔除T+1一字涨停不可买、不截断跳空缺口），并用精确双侧 Student-t 检验 t > 2.85 多重检验门槛。
+ * 核心升级：
+ * 1. 熔断风控与选股信号解耦：
+ *    - 绝对跌停家数红线改为动态占比（非ST跌停占比 >= 1.5% 且全市场中位数 <= -3.0%）；
+ *    - 新增 Level 1.5「结构性分化」状态：上涨占比 < 20% 但存在 >= 3 个行业 10 日新高家数达标时，
+ *      不触发清仓，提示「主线抱团试错（建议总仓位 ≤ 20%）」；
+ *    - 任何熔断状态下均不再强行清空合规筛选列表，仅通过顶部与标的卡片风控降级徽章提示控仓。
+ * 2. 策略宽松度（严格 / 标准默认 / 宽松）与加权评分制（0–100分）：
+ *    - 将方案二 `ATR3/ATR10 < 0.75` 与方案三 `实体>=55% / 换手6~28%` 从硬一票否决升级为加权评分项，
+ *      标准模式 >= 70 分即可入池排序，缓解极低频过拟合导致的样本不足（N < 30）问题。
+ * 3. 预留 Supabase 全市场历史滚动快照（>= 1 年，表 `new_high_daily_panel_snapshots`）读取接口。
+ * 4. 每只优选标的完整生成交易锚点 + 投研逻辑 8 大结构化字段，并预留 AI 总结/手动编辑扩展口。
  */
 
 export const DEFAULT_FRICTION_COST = 0.0025; // 0.05%印花税 + 0.04%双边佣金 + 0.16%双边冲击滑点
 export const MULTIPLE_TESTING_T_HURDLE = 2.85;
 export const MIN_AUDIT_SAMPLE_SIZE = 30;
 export const INDUSTRY_RESONANCE_MIN_COUNT = 3;
+
+export type StrategyStrictness = "strict" | "standard" | "loose";
+export type CircuitBreakerLevel = 0 | 1 | 1.5 | 2;
+export type SampleConfidenceLevel = "high" | "medium" | "low" | "insufficient";
+
+export const STRICTNESS_CONFIG: Record<
+  StrategyStrictness,
+  {
+    id: StrategyStrictness;
+    label: string;
+    shortLabel: string;
+    minScore: number;
+    description: string;
+  }
+> = {
+  strict: {
+    id: "strict",
+    label: "严格（原版硬门控）",
+    shortLabel: "严格",
+    minScore: 80,
+    description: "保留 ATR3/ATR10<0.75 与实体≥55%/换手6~28% 全部硬过滤，信号稀缺、精度优先",
+  },
+  standard: {
+    id: "standard",
+    label: "标准（加权评分≥70·默认）",
+    shortLabel: "标准",
+    minScore: 70,
+    description: "ATR压缩、实体占比与换手率改为百分支加权评分，综合分≥70即可入池，兼顾样本量与胜率",
+  },
+  loose: {
+    id: "loose",
+    label: "宽松（扩大样本探索≥58）",
+    shortLabel: "宽松",
+    minScore: 58,
+    description: "放宽唤醒窗口与回踩容忍度，综合分≥58入池，适合弱势结构探索与大样本回测对照",
+  },
+};
+
+export interface SampleConfidenceBadge {
+  level: SampleConfidenceLevel;
+  label: string;
+  note: string;
+}
+
+export interface SupabaseRollingHistoryMeta {
+  source: "supabase_rolling_1y" | "live_panel_fallback";
+  /** 预留 Supabase 全市场 >= 1 年（250+ 交易日）历史滚动日线快照表名 */
+  tableName: "new_high_daily_panel_snapshots";
+  configured: boolean;
+  available: boolean;
+  targetLookbackDays: number;
+  actualTradingDays: number;
+  actualStockCoverage: number;
+  note: string;
+}
 
 export interface DailyOhlcvBar {
   tradeDate: string; // YYYY-MM-DD
@@ -91,12 +153,23 @@ export interface EnrichedSignalRow {
   bodyRatio: number | null;
   wakeUpDay: boolean;
   wakeInWindow: boolean;
+  wakeInWindowLoose?: boolean;
   healthyPullback: boolean;
   isNewHigh3d: boolean;
   isNewHigh7d: boolean;
   isNewHigh10d: boolean;
+  /** 严格模式布尔命中（兼容既有逻辑与严格对比） */
   sigPlan2: boolean;
   sigPlan3: boolean;
+  /** 方案二 / 方案三加权评分（0–100，ATR 压缩 / 实体占比 / 换手率纳入加权评分项） */
+  plan2Score?: number;
+  plan3Score?: number;
+  /** 标准模式（默认，加权评分 >= 70）命中标记 */
+  sigPlan2Standard?: boolean;
+  sigPlan3Standard?: boolean;
+  /** 宽松模式（加权评分 >= 58）命中标记 */
+  sigPlan2Loose?: boolean;
+  sigPlan3Loose?: boolean;
   /** 截面当日同行业创 10 日新高家数 */
   industryNewHigh10dCount: number;
   /** T日收盘买 → T+1收盘卖 */
@@ -111,6 +184,8 @@ export type BacktestReturnHorizon = "ret_t0c_to_t1c" | "ret_t1o_to_t2c";
 
 export interface BacktestAuditMetrics {
   status: "OK" | "INSUFFICIENT_SAMPLES";
+  strictness?: StrategyStrictness;
+  sampleConfidence: SampleConfidenceBadge;
   sigCol: "sig_plan2" | "sig_plan3";
   retCol: BacktestReturnHorizon;
   clipStopLoss: number | null;
@@ -141,6 +216,56 @@ export interface PlanAuditBundle {
   strictT1oUnclipped: BacktestAuditMetrics;
 }
 
+export interface NewHighCardTradePlan {
+  /** 预期买入区间下沿（元） */
+  buyZoneLow: number;
+  /** 预期买入区间上沿（元） */
+  buyZoneHigh: number;
+  /** 放弃追高上限（元） */
+  chaseAbortPrice: number;
+  /** 放弃追高涨幅红线（%） */
+  chaseAbortGapPct: number;
+  /** -6% 硬止损价（元） */
+  hardStopLossPrice: number;
+  /** 结构止损价（MA10/回踩支撑位，元） */
+  structuralStopLossPrice: number;
+  /** 生效止损价（取结构止损与 -6% 硬止损中更保守的有效位，元） */
+  stopLossPrice: number;
+  stopLossPct: number;
+  /** 分批止盈第一目标价（减半锁利，元） */
+  takeProfitPartialPrice: number;
+  takeProfitPartialPct: number;
+  /** 主止盈目标价（元） */
+  takeProfitTargetPrice: number;
+  takeProfitTargetPct: number;
+  /** 预期盈亏比（主目标空间 / 有效止损空间） */
+  payoffRatio: number;
+  /** 持有周期标签 */
+  holdingHorizon: string;
+  holdingHorizonNote: string;
+}
+
+export interface NewHighQualitativeThesis {
+  /** 推荐原因：命中量化因子与共振评分摘要 */
+  recommendReason: string;
+  /** 炒作逻辑：行业共振与核心驱动题材（模板占位，预留 AI 总结/手动编辑） */
+  hypeLogic: string;
+  /** 预期差：市场未充分定价的增量信息/微观结构逻辑 */
+  expectationGap: string;
+  /** 存在的风险：技术面抛压、板块退潮及 P0-1 公告核验提示 */
+  riskFactors: string;
+  /** 内容来源标记（预留后续接入 AI 总结或前端手动编辑覆盖） */
+  source: "rule_template" | "ai_summary" | "manual_override";
+  editable: boolean;
+}
+
+export interface CardCircuitRiskBadge {
+  level: CircuitBreakerLevel;
+  label: string;
+  positionCapPct: number;
+  degraded: boolean;
+}
+
 export interface LiveNewHighSignalCard {
   code: string;
   symbol: string;
@@ -149,9 +274,14 @@ export interface LiveNewHighSignalCard {
   boardLabel: string;
   industry: string;
   tradeDate: string;
-  plan: "plan2" | "plan3" | "both";
+  plan: "plan2" | "plan3" | "both" | "resonance_leader";
   planLabel: string;
   poolStatus: "formal" | "near_miss_no_resonance" | "risk_vetoed";
+  /** 当前宽松度下的综合加权评分（0–100） */
+  compositeScore: number;
+  plan2Score: number;
+  plan3Score: number;
+  scoreBreakdown: string;
   close: number;
   open: number;
   preClose: number;
@@ -178,6 +308,12 @@ export interface LiveNewHighSignalCard {
   riskEvents: RiskAnnouncementHit[];
   failClosedReason?: string;
   triggerReasons: string[];
+  /** 解耦后的卡片级风控降级徽章（不因全局熔断清空列表） */
+  circuitRiskBadge: CardCircuitRiskBadge;
+  /** 结构化交易锚点（买入区间/追高上限/止盈止损/盈亏比/持有周期） */
+  tradePlan: NewHighCardTradePlan;
+  /** 结构化投研逻辑（推荐原因/炒作逻辑/预期差/存在风险，预留 AI & 手动编辑） */
+  researchThesis: NewHighQualitativeThesis;
 }
 
 export interface IndustryResonanceSummary {
@@ -206,8 +342,15 @@ export interface MarketCircuitSnapshot {
   medianReturnPct: number;
   limitUpCount: number;
   limitDownCount: number;
+  /** 非ST跌停占全市场活跃非ST标的动态比例（%） */
+  limitDownRatioPct: number;
+  /** 当日创 10 日新高家数 >= 3 的达标行业数量（用于判断 Level 1.5 结构性分化） */
+  resonantIndustryCount: number;
   totalTurnoverBillion: number;
-  circuitBreakerLevel: 0 | 1 | 2;
+  circuitBreakerLevel: CircuitBreakerLevel;
+  circuitStatusLabel: string;
+  positionCapPct: number;
+  positionAdvice: string;
   breakerReason: string;
 }
 
@@ -217,10 +360,27 @@ export interface FunnelStep {
   note?: string;
 }
 
+export interface StrictnessModeSnapshot {
+  strictness: StrategyStrictness;
+  label: string;
+  minScore: number;
+  plan2: PlanAuditBundle;
+  plan3: PlanAuditBundle;
+  plan2Funnel: FunnelStep[];
+  plan3Funnel: FunnelStep[];
+  formalPlan2Signals: LiveNewHighSignalCard[];
+  formalPlan3Signals: LiveNewHighSignalCard[];
+  resonanceLeaderSignals: LiveNewHighSignalCard[];
+  nearMissSingleStockSignals: LiveNewHighSignalCard[];
+  riskVetoedSignals: LiveNewHighSignalCard[];
+}
+
 export interface NewHighAuditReport {
   generatedAt: string;
   asOfDate: string;
   scanDurationMs: number;
+  activeStrictness: StrategyStrictness;
+  rollingHistoryMeta: SupabaseRollingHistoryMeta;
   universeStats: {
     totalCatalog: number;
     industryMapCoverage: number;
@@ -255,9 +415,13 @@ export interface NewHighAuditReport {
     plan2Shift1AtrMatchCount: number;
     plan2Shift1AtrWithResonanceCount: number;
   };
+  /** 三档宽松度即时切换快照（严格 / 标准默认 / 宽松） */
+  byStrictness: Record<StrategyStrictness, StrictnessModeSnapshot>;
   industryResonanceTop: IndustryResonanceSummary[];
   formalPlan2Signals: LiveNewHighSignalCard[];
   formalPlan3Signals: LiveNewHighSignalCard[];
+  /** 高共振行业核心标杆（同行业10日新高>=3且通过P0-1公告排雷，与方案二/三合并在首屏置顶展示） */
+  resonanceLeaderSignals: LiveNewHighSignalCard[];
   nearMissSingleStockSignals: LiveNewHighSignalCard[];
   riskVetoedSignals: LiveNewHighSignalCard[];
   dataSources: string[];
@@ -424,10 +588,201 @@ export function computeAtrSeries(bars: DailyOhlcvBar[], window: number): Array<n
   return atr;
 }
 
+export function classifySampleConfidence(nTrades: number): SampleConfidenceBadge {
+  if (nTrades >= 60) {
+    return {
+      level: "high",
+      label: `高置信度 (N=${nTrades}≥60)`,
+      note: "有效交易笔数充足，单样本 t 检验与净期望具备较高统计代表性",
+    };
+  }
+  if (nTrades >= MIN_AUDIT_SAMPLE_SIZE) {
+    return {
+      level: "medium",
+      label: `达标样本 (N=${nTrades}≥30)`,
+      note: "已达到最小统计门槛（N≥30），建议结合 Supabase ≥1年全市场滚动快照进一步验证跨周期稳健性",
+    };
+  }
+  if (nTrades >= 15) {
+    return {
+      level: "low",
+      label: `样本偏少 (N=${nTrades}<30·参考)`,
+      note: "样本低于 30 笔稳健门槛，可切换至「标准/宽松」模式或接入 Supabase 1年全市场滚动库扩容",
+    };
+  }
+  return {
+    level: "insufficient",
+    label: `样本不足 (N=${nTrades}<15)`,
+    note: "当前口径触发极低频，统计检验暂不具显著性，不建议单独凭此 EV 做实盘仓位决策",
+  };
+}
+
+/**
+ * 方案二加权评分（0–100分）：
+ * 将原硬过滤 `ATR3(t-1)/ATR10(t-1) < 0.75` 转为 20 分加权项，避免突破前轻微波动波动误杀全部高质标的；
+ * 标准模式 >= 70 分即可入池排序，严格模式仍保留全部原版硬约束。
+ */
+export function computePlan2WeightedScore(input: {
+  close: number;
+  close10Prev: number | null;
+  high10Prev: number | null;
+  atrCompressionRatio: number | null;
+  overnight3dSum: number | null;
+  intradayRet: number | null;
+  excessRet10d: number | null;
+  volumeRatio5d: number | null;
+}): number {
+  let score = 0;
+
+  // 1. 10日新高突破与高点锚定（20分）
+  if (input.close10Prev !== null && input.close > input.close10Prev) {
+    score += 10;
+  }
+  if (input.high10Prev !== null && input.high10Prev > 0) {
+    const ratio = input.close / input.high10Prev;
+    if (ratio >= 0.98) score += 10;
+    else if (ratio >= 0.97) score += 7;
+    else if (ratio >= 0.955) score += 4;
+  }
+
+  // 2. 突破前波动压缩 ATR3(t-1)/ATR10(t-1)（20分 — 由硬否决改为加权评分项）
+  if (input.atrCompressionRatio !== null && Number.isFinite(input.atrCompressionRatio)) {
+    if (input.atrCompressionRatio < 0.75) score += 20;
+    else if (input.atrCompressionRatio < 0.90) score += 14;
+    else if (input.atrCompressionRatio < 1.05) score += 9;
+    else if (input.atrCompressionRatio < 1.20) score += 5;
+    else score += 2;
+  }
+
+  // 3. 近 3 日隔夜溢价（18分）
+  if (input.overnight3dSum !== null && Number.isFinite(input.overnight3dSum)) {
+    if (input.overnight3dSum > 0.015) score += 18;
+    else if (input.overnight3dSum > 0.005) score += 14;
+    else if (input.overnight3dSum > 0) score += 9;
+    else if (input.overnight3dSum > -0.005) score += 4;
+  }
+
+  // 4. 10日跑赢行业超额收益（18分）
+  if (input.excessRet10d !== null && Number.isFinite(input.excessRet10d)) {
+    if (input.excessRet10d > 0.06) score += 18;
+    else if (input.excessRet10d > 0.02) score += 14;
+    else if (input.excessRet10d > 0) score += 9;
+    else if (input.excessRet10d > -0.02) score += 4;
+  }
+
+  // 5. 日内温和阳线 + 中高价质量（12分）
+  if (input.intradayRet !== null && Number.isFinite(input.intradayRet)) {
+    if (input.intradayRet > 0.01 && input.intradayRet < 0.085) score += 8;
+    else if (input.intradayRet > 0 && input.intradayRet < 0.10) score += 5;
+    else if (input.intradayRet > -0.005 && input.intradayRet < 0.12) score += 2;
+  }
+  if (input.close >= 15.0) score += 4;
+  else if (input.close >= 10.0) score += 2;
+  else if (input.close >= 6.0) score += 1;
+
+  // 6. 5日量比健康度（12分）
+  if (input.volumeRatio5d !== null && Number.isFinite(input.volumeRatio5d)) {
+    if (input.volumeRatio5d >= 1.3 && input.volumeRatio5d <= 3.2) score += 12;
+    else if (input.volumeRatio5d >= 1.1 && input.volumeRatio5d <= 4.0) score += 8;
+    else if (input.volumeRatio5d >= 0.9 && input.volumeRatio5d <= 5.0) score += 4;
+  }
+
+  return Math.max(0, Math.min(100, Math.round(score)));
+}
+
+/**
+ * 方案三（二阶新高）加权评分（0–100分）：
+ * 将原硬过滤 `实体占比 >= 55%`（15分）与 `换手率 6%~28%`（13分）转为加权评分项，
+ * 标准模式 >= 70 分即可入池排序，严格模式仍保留原版全硬过滤。
+ */
+export function computePlan3WeightedScore(input: {
+  wakeInWindow: boolean;
+  wakeInWindowLoose: boolean;
+  healthyPullback: boolean;
+  aboveMa10: boolean;
+  close: number;
+  high3Prev: number | null;
+  high10Prev: number | null;
+  pctChg: number;
+  bodyRatio: number | null;
+  amount: number;
+  prevAmount: number | null;
+  turnoverRate: number;
+}): number {
+  let score = 0;
+
+  // 1. 股性唤醒日质量（20分）
+  if (input.wakeInWindow) score += 20;
+  else if (input.wakeInWindowLoose) score += 13;
+
+  // 2. 缩量洗盘与 MA10 支撑（20分）
+  if (input.healthyPullback) score += 20;
+  else if (input.aboveMa10) score += 10;
+
+  // 3. 3日新高反包穿透 10 日高点（20分）
+  if (input.high3Prev !== null && input.close > input.high3Prev) score += 10;
+  if (input.high10Prev !== null && input.high10Prev > 0) {
+    const ratio = input.close / input.high10Prev;
+    if (ratio >= 0.99) score += 10;
+    else if (ratio >= 0.97) score += 7;
+    else if (ratio >= 0.95) score += 4;
+  }
+
+  // 4. 阳线实体占比 bodyRatio（15分 — 由硬否决改为加权评分项）
+  if (input.bodyRatio !== null && Number.isFinite(input.bodyRatio)) {
+    if (input.bodyRatio >= 0.55) score += 15;
+    else if (input.bodyRatio >= 0.40) score += 10;
+    else if (input.bodyRatio >= 0.25) score += 6;
+    else if (input.bodyRatio >= 0.10) score += 2;
+  }
+
+  // 5. 换手率区间 turnoverRate（13分 — 由硬否决改为加权评分项）
+  if (Number.isFinite(input.turnoverRate)) {
+    if (input.turnoverRate >= 6.0 && input.turnoverRate <= 28.0) score += 13;
+    else if (
+      (input.turnoverRate >= 3.5 && input.turnoverRate < 6.0) ||
+      (input.turnoverRate > 28.0 && input.turnoverRate <= 35.0)
+    ) {
+      score += 8;
+    } else if (
+      (input.turnoverRate >= 2.0 && input.turnoverRate < 3.5) ||
+      (input.turnoverRate > 35.0 && input.turnoverRate <= 42.0)
+    ) {
+      score += 4;
+    }
+  }
+
+  // 6. 二次放量 + 当日涨幅强度（12分）
+  if (input.prevAmount !== null && input.prevAmount > 0) {
+    if (input.amount > input.prevAmount * 1.15) score += 6;
+    else if (input.amount > input.prevAmount * 1.0) score += 3;
+  }
+  if (input.pctChg >= 0.03) score += 6;
+  else if (input.pctChg >= 0.02) score += 4;
+  else if (input.pctChg >= 0.01) score += 2;
+
+  return Math.max(0, Math.min(100, Math.round(score)));
+}
+
+export function isRowMatchedByStrictness(
+  row: EnrichedSignalRow,
+  sigCol: "sig_plan2" | "sig_plan3",
+  strictness: StrategyStrictness = "strict"
+): boolean {
+  if (sigCol === "sig_plan2") {
+    if (strictness === "strict") return row.sigPlan2;
+    if (strictness === "standard") return row.sigPlan2Standard ?? row.sigPlan2;
+    return row.sigPlan2Loose ?? row.sigPlan2Standard ?? row.sigPlan2;
+  }
+  if (strictness === "strict") return row.sigPlan3;
+  if (strictness === "standard") return row.sigPlan3Standard ?? row.sigPlan3;
+  return row.sigPlan3Loose ?? row.sigPlan3Standard ?? row.sigPlan3;
+}
+
 /**
  * 第一阶段：按单只股票时间序列计算全部公共技术特征与 10 日收益率（无截面依赖部分）
- * 第二阶段（computePanelSignals）统一计算截面 industry_ret_10d 与 industryNewHigh10dCount，
- * 随后回填 Plan 2 / Plan 3 最终信号，保证杜绝任何前视偏差。
+ * 第二阶段（buildCrossSectionalSignalPanel）统一计算截面 industry_ret_10d 与 industryNewHigh10dCount，
+ * 随后回填 Plan 2 / Plan 3 严格/标准/宽松三档信号与 0–100 加权评分，保证杜绝任何前视偏差。
  */
 export function generateSignalsForStockBars(
   rawBars: DailyOhlcvBar[],
@@ -445,6 +800,7 @@ export function generateSignalsForStockBars(
   const intradayRets = new Array<number | null>(n).fill(null);
   const ma10Series = new Array<number | null>(n).fill(null);
   const wakeUpDays = new Array<boolean>(n).fill(false);
+  const wakeUpDaysLoose = new Array<boolean>(n).fill(false);
 
   // 先计算基础逐日序列
   let closeSum10 = 0;
@@ -528,8 +884,7 @@ export function generateSignalsForStockBars(
     const volumeRatio5d =
       volMa5Prev !== null && volMa5Prev > 0 ? b.amount / volMa5Prev : null;
 
-    // Batch 3B 修复：突破前波动压缩严格采用 shift(1)（atr3[i - 1] / atr10[i - 1]），
-    // 仅使用突破日之前（≤ t-1）的历史波动率，彻底消除当日突破K线前视与放量突破自相矛盾。
+    // 突破前波动压缩严格采用 shift(1)（atr3[i - 1] / atr10[i - 1]）
     const atrCompressionRatio =
       i >= 1 &&
       atr3[i - 1] !== null &&
@@ -563,7 +918,7 @@ export function generateSignalsForStockBars(
     const isNewHigh7d = high7Prev !== null && b.close > high7Prev;
     const isNewHigh10d = close10Prev !== null && b.close > close10Prev;
 
-    // 方案三：股性唤醒日定义
+    // 方案三：股性唤醒日定义（严格版 + 宽松版）
     const wakeUpDay =
       close10Prev !== null &&
       volMa5Prev !== null &&
@@ -572,9 +927,24 @@ export function generateSignalsForStockBars(
       b.amount >= 1.5 * volMa5Prev;
     wakeUpDays[i] = wakeUpDay;
 
-    // 唤醒日发生在过去 t-4 到 t-2 日之间（精确对应 wake_up_day.shift(2).rolling(3).max() == 1）
+    const wakeUpDayLoose =
+      (isNewHigh7d || isNewHigh10d) &&
+      volMa5Prev !== null &&
+      pctChg >= 0.05 &&
+      b.amount >= 1.25 * volMa5Prev;
+    wakeUpDaysLoose[i] = wakeUpDay || wakeUpDayLoose;
+
+    // 唤醒日发生在过去 t-4 到 t-2 日之间（严格）或 t-5 到 t-1 日之间（宽松）
     const wakeInWindow =
       i >= 4 && (wakeUpDays[i - 4] || wakeUpDays[i - 3] || wakeUpDays[i - 2]);
+    const wakeInWindowLoose =
+      wakeInWindow ||
+      (i >= 5 &&
+        (wakeUpDaysLoose[i - 5] ||
+          wakeUpDaysLoose[i - 4] ||
+          wakeUpDaysLoose[i - 3] ||
+          wakeUpDaysLoose[i - 2] ||
+          wakeUpDaysLoose[i - 1]));
 
     // 洗盘期验证：昨日相对过去5日最大成交额缩量 <= 75%，且近2日(t-2,t-1)最低价未破昨日MA10 * 0.985
     const healthyPullback =
@@ -583,10 +953,23 @@ export function generateSignalsForStockBars(
       ma10Series[i - 1] !== null &&
       bars[i - 1].amount <= 0.75 * maxAmt5Prev &&
       Math.min(bars[i - 2].low, bars[i - 1].low) >= (ma10Series[i - 1] as number) * 0.985;
+    const aboveMa10 =
+      i >= 1 && ma10Series[i - 1] !== null && b.close >= (ma10Series[i - 1] as number) * 0.99;
 
     const bodyRatio = (b.close - b.open) / (b.high - b.low + 1e-8);
 
-    // 方案二：隔夜强势 × 波动压缩 × 特质新高
+    // 方案二：0–100 加权评分 + 三档命中（strict / standard>=70 / loose>=58）
+    const plan2Score = computePlan2WeightedScore({
+      close: b.close,
+      close10Prev,
+      high10Prev,
+      atrCompressionRatio,
+      overnight3dSum,
+      intradayRet: intradayRets[i],
+      excessRet10d,
+      volumeRatio5d,
+    });
+
     const sigPlan2 =
       baseValid &&
       close10Prev !== null &&
@@ -607,7 +990,48 @@ export function generateSignalsForStockBars(
       volumeRatio5d >= 1.3 &&
       volumeRatio5d <= 3.2;
 
-    // 方案三：二阶新高
+    const sigPlan2Standard =
+      sigPlan2 ||
+      (baseValid &&
+        close10Prev !== null &&
+        high10Prev !== null &&
+        intradayRets[i] !== null &&
+        b.close > close10Prev &&
+        b.close >= 0.97 * high10Prev &&
+        b.close >= 10.0 &&
+        (intradayRets[i] as number) > 0 &&
+        (intradayRets[i] as number) < 0.095 &&
+        plan2Score >= STRICTNESS_CONFIG.standard.minScore);
+
+    const sigPlan2Loose =
+      sigPlan2Standard ||
+      (baseValid &&
+        close10Prev !== null &&
+        high10Prev !== null &&
+        intradayRets[i] !== null &&
+        b.close > close10Prev &&
+        b.close >= 0.955 * high10Prev &&
+        (intradayRets[i] as number) > -0.005 &&
+        (intradayRets[i] as number) < 0.11 &&
+        plan2Score >= STRICTNESS_CONFIG.loose.minScore);
+
+    // 方案三：0–100 加权评分 + 三档命中（strict / standard>=70 / loose>=58）
+    const prevAmount = i >= 1 ? bars[i - 1].amount : null;
+    const plan3Score = computePlan3WeightedScore({
+      wakeInWindow,
+      wakeInWindowLoose,
+      healthyPullback,
+      aboveMa10,
+      close: b.close,
+      high3Prev,
+      high10Prev,
+      pctChg,
+      bodyRatio,
+      amount: b.amount,
+      prevAmount,
+      turnoverRate: b.turnoverRate,
+    });
+
     const sigPlan3 =
       baseValid &&
       wakeInWindow &&
@@ -622,6 +1046,30 @@ export function generateSignalsForStockBars(
       b.amount > bars[i - 1].amount * 1.15 &&
       b.turnoverRate >= 6.0 &&
       b.turnoverRate <= 28.0;
+
+    const sigPlan3Standard =
+      sigPlan3 ||
+      (baseValid &&
+        wakeInWindow &&
+        healthyPullback &&
+        high3Prev !== null &&
+        high10Prev !== null &&
+        b.close > high3Prev &&
+        b.close >= 0.97 * high10Prev &&
+        pctChg >= 0.02 &&
+        plan3Score >= STRICTNESS_CONFIG.standard.minScore);
+
+    const sigPlan3Loose =
+      sigPlan3Standard ||
+      (baseValid &&
+        wakeInWindowLoose &&
+        (healthyPullback || aboveMa10) &&
+        high3Prev !== null &&
+        high10Prev !== null &&
+        b.close > high3Prev &&
+        b.close >= 0.95 * high10Prev &&
+        pctChg >= 0.015 &&
+        plan3Score >= STRICTNESS_CONFIG.loose.minScore);
 
     // 前瞻收益（仅用于历史回测审计，严禁进入任何信号特征）
     const retT0cToT1c =
@@ -676,12 +1124,19 @@ export function generateSignalsForStockBars(
       bodyRatio,
       wakeUpDay,
       wakeInWindow,
+      wakeInWindowLoose,
       healthyPullback,
       isNewHigh3d,
       isNewHigh7d,
       isNewHigh10d,
       sigPlan2,
       sigPlan3,
+      plan2Score,
+      plan3Score,
+      sigPlan2Standard,
+      sigPlan3Standard,
+      sigPlan2Loose,
+      sigPlan3Loose,
       industryNewHigh10dCount: 0,
       retT0cToT1c,
       retT1oToT2c,
@@ -696,7 +1151,7 @@ export function generateSignalsForStockBars(
  * 截面面板整合器：
  * 1. 先计算全市场面板每交易日、每个官方行业的等权 10 日收益率 `industry_ret_10d`
  *    和当日创 10 日新高家数 `industryNewHigh10dCount`；
- * 2. 回填每只股票的 `excessRet10d` 并重新精确求值 `sigPlan2`；
+ * 2. 回填每只股票的 `excessRet10d` 并重新精确求值 `plan2Score` 与三档 `sigPlan2*`；
  * 3. 返回全量截面 EnrichedSignalRow[] 供实时展示与 T+1 审计。
  */
 export function buildCrossSectionalSignalPanel(
@@ -724,7 +1179,7 @@ export function buildCrossSectionalSignalPanel(
     }
   }
 
-  // 第二遍：回填截面 industryRet10d、excessRet10d、industryNewHigh10dCount 并重算 sigPlan2
+  // 第二遍：回填截面 industryRet10d、excessRet10d、industryNewHigh10dCount 并重算 plan2Score 与三档 sigPlan2
   for (const r of firstPassRows) {
     const key = `${r.tradeDate}::${r.industry}`;
     const agg = indRetAgg.get(key);
@@ -733,6 +1188,17 @@ export function buildCrossSectionalSignalPanel(
     r.excessRet10d =
       r.stockRet10d !== null && indRet !== null ? r.stockRet10d - indRet : null;
     r.industryNewHigh10dCount = indNewHighAgg.get(key) ?? 0;
+
+    r.plan2Score = computePlan2WeightedScore({
+      close: r.close,
+      close10Prev: r.close10Prev,
+      high10Prev: r.high10Prev,
+      atrCompressionRatio: r.atrCompressionRatio,
+      overnight3dSum: r.overnight3dSum,
+      intradayRet: r.intradayRet,
+      excessRet10d: r.excessRet10d,
+      volumeRatio5d: r.volumeRatio5d,
+    });
 
     r.sigPlan2 =
       r.baseValid &&
@@ -753,15 +1219,40 @@ export function buildCrossSectionalSignalPanel(
       r.close >= 15.0 &&
       r.volumeRatio5d >= 1.3 &&
       r.volumeRatio5d <= 3.2;
+
+    r.sigPlan2Standard =
+      r.sigPlan2 ||
+      (r.baseValid &&
+        r.close10Prev !== null &&
+        r.high10Prev !== null &&
+        r.intradayRet !== null &&
+        r.close > r.close10Prev &&
+        r.close >= 0.97 * r.high10Prev &&
+        r.close >= 10.0 &&
+        r.intradayRet > 0 &&
+        r.intradayRet < 0.095 &&
+        r.plan2Score >= STRICTNESS_CONFIG.standard.minScore);
+
+    r.sigPlan2Loose =
+      r.sigPlan2Standard ||
+      (r.baseValid &&
+        r.close10Prev !== null &&
+        r.high10Prev !== null &&
+        r.intradayRet !== null &&
+        r.close > r.close10Prev &&
+        r.close >= 0.955 * r.high10Prev &&
+        r.intradayRet > -0.005 &&
+        r.intradayRet < 0.11 &&
+        r.plan2Score >= STRICTNESS_CONFIG.loose.minScore);
   }
 
   return firstPassRows;
 }
 
 /**
- * 独立核验审计函数（严格匹配模板 audit_backtest_metrics）：
+ * 独立核验审计函数（支持 strict / standard / loose 三档策略宽松度）：
  * - 截面硬约束：同行业当日创 10 日新高家数 >= minIndustryNewHighCount（默认 3）
- * - 样本量 < 30 强制返回 INSUFFICIENT_SAMPLES 且 passMultipleTestingHurdle285 = false
+ * - 样本量 < 30 强制返回 INSUFFICIENT_SAMPLES 且 passMultipleTestingHurdle285 = false，并附样本置信度标签
  * - 显式扣除真实摩擦成本 frictionCost（默认 0.0025 = 25 bps）
  * - 计算胜率、平均盈利、平均亏损、盈亏比、单笔净期望 EV、单样本 t 统计量、精确双侧 p 值与 t > 2.85 门槛
  */
@@ -769,6 +1260,7 @@ export function auditBacktestMetrics(
   panelRows: EnrichedSignalRow[],
   sigCol: "sig_plan2" | "sig_plan3",
   options?: {
+    strictness?: StrategyStrictness;
     retCol?: BacktestReturnHorizon;
     frictionCost?: number;
     clipStopLoss?: number | null;
@@ -777,6 +1269,7 @@ export function auditBacktestMetrics(
     minSampleSize?: number;
   }
 ): BacktestAuditMetrics {
+  const strictness: StrategyStrictness = options?.strictness ?? "strict";
   const retCol: BacktestReturnHorizon = options?.retCol ?? "ret_t0c_to_t1c";
   const frictionCost = options?.frictionCost ?? DEFAULT_FRICTION_COST;
   const clipStopLoss =
@@ -791,7 +1284,7 @@ export function auditBacktestMetrics(
   let excludedUntradableCount = 0;
 
   for (const r of panelRows) {
-    const matched = sigCol === "sig_plan2" ? r.sigPlan2 : r.sigPlan3;
+    const matched = isRowMatchedByStrictness(r, sigCol, strictness);
     if (!matched) continue;
     if (r.industryNewHigh10dCount < minIndustryNewHighCount) continue;
 
@@ -808,9 +1301,12 @@ export function auditBacktestMetrics(
   }
 
   const nTrades = netReturns.length;
+  const sampleConfidence = classifySampleConfidence(nTrades);
   if (nTrades === 0) {
     return {
       status: "INSUFFICIENT_SAMPLES",
+      strictness,
+      sampleConfidence,
       sigCol,
       retCol,
       clipStopLoss,
@@ -867,6 +1363,8 @@ export function auditBacktestMetrics(
 
   return {
     status,
+    strictness,
+    sampleConfidence,
     sigCol,
     retCol,
     clipStopLoss,
@@ -891,28 +1389,33 @@ export function auditBacktestMetrics(
 export function buildPlanAuditBundle(
   panelRows: EnrichedSignalRow[],
   sigCol: "sig_plan2" | "sig_plan3",
-  frictionCost = DEFAULT_FRICTION_COST
+  frictionCost = DEFAULT_FRICTION_COST,
+  strictness: StrategyStrictness = "strict"
 ): PlanAuditBundle {
   return {
     templateT0cClipped: auditBacktestMetrics(panelRows, sigCol, {
+      strictness,
       retCol: "ret_t0c_to_t1c",
       frictionCost,
       clipStopLoss: -0.06,
       excludeUntradableT1: false,
     }),
     templateT0cUnclipped: auditBacktestMetrics(panelRows, sigCol, {
+      strictness,
       retCol: "ret_t0c_to_t1c",
       frictionCost,
       clipStopLoss: null,
       excludeUntradableT1: false,
     }),
     strictT1oClipped: auditBacktestMetrics(panelRows, sigCol, {
+      strictness,
       retCol: "ret_t1o_to_t2c",
       frictionCost,
       clipStopLoss: -0.06,
       excludeUntradableT1: true,
     }),
     strictT1oUnclipped: auditBacktestMetrics(panelRows, sigCol, {
+      strictness,
       retCol: "ret_t1o_to_t2c",
       frictionCost,
       clipStopLoss: null,
@@ -1115,9 +1618,107 @@ function roundHalfUp2(value: number): number {
   return Math.floor(value * 100 + 0.5) / 100;
 }
 
+/**
+ * 动态熔断风控纯函数（解耦信号与仓位）：
+ * 1. 动态跌停占比红线：非ST跌停占比 >= 1.5% 且全市场中位数 <= -3.0% -> Level 2（系统性恐慌，建议总仓位 0%）
+ * 2. 新增「Level 1.5 结构性分化」：全市场上涨占比 < 20% 但存在 >= 3 个行业 10 日新高家数达标时，
+ *    不触发全市场清仓，提示「主线抱团试错（建议总仓位 ≤ 20%）」
+ * 3. 全市场上涨占比 < 20% 且达标行业 < 3 个 -> Level 2（无主线普跌，建议总仓位 0%）
+ * 4. 跌停占比 >= 0.8% 或上涨占比 < 30% 或中位数 <= -1.2% -> Level 1（情绪偏弱警戒，建议总仓位 ≤ 40%）
+ * 注：任何熔断级别下均不再强行清空合规标的池，仅通过顶部与卡片风控降级徽章提示控仓。
+ */
+export function evaluateMarketCircuitBreaker(input: {
+  totalCatalog: number;
+  totalActiveNonSt: number;
+  upCount: number;
+  downCount: number;
+  upRatioPct: number;
+  medianReturnPct: number;
+  limitUpCount: number;
+  limitDownCount: number;
+  totalTurnoverBillion: number;
+  resonantIndustryCount: number;
+}): MarketCircuitSnapshot {
+  const limitDownRatioPct =
+    input.totalActiveNonSt > 0
+      ? round2((input.limitDownCount / input.totalActiveNonSt) * 100)
+      : 0;
+  const resonantCount = Math.max(0, Math.round(input.resonantIndustryCount));
+
+  let level: CircuitBreakerLevel = 0;
+  let circuitStatusLabel = "Level 0 · 情绪正常";
+  let positionCapPct = 80;
+  let positionAdvice = "市场宽度正常，可按单票计划与板块共振纪律正常执行";
+  const reasons: string[] = [];
+
+  const hitDynamicCrash = limitDownRatioPct >= 1.5 && input.medianReturnPct <= -3.0;
+  const hitLowBreadth = input.upRatioPct < 20;
+
+  if (hitDynamicCrash) {
+    level = 2;
+    circuitStatusLabel = "Level 2 · 系统性风险降级";
+    positionCapPct = 0;
+    positionAdvice = "系统性恐慌降级（建议总仓位 0%，标的仅作结构观察与复盘，严禁逆势追高）";
+    reasons.push(
+      `非ST跌停占比 ${limitDownRatioPct.toFixed(2)}%（${input.limitDownCount}家 ≥ 1.5%动态红线）且中位数 ${input.medianReturnPct.toFixed(2)}%（≤ -3.0%）`
+    );
+  } else if (hitLowBreadth && resonantCount >= 3) {
+    level = 1.5;
+    circuitStatusLabel = "Level 1.5 · 结构性分化";
+    positionCapPct = 20;
+    positionAdvice = "主线抱团试错（建议总仓位 ≤ 20%，仅聚焦高共振主线核心标杆、快进快出）";
+    reasons.push(
+      `全市场上涨占比 ${input.upRatioPct.toFixed(1)}%（<20%），但存在 ${resonantCount} 个行业 10 日新高家数达标（≥3），判定为结构性分化主线抱团`
+    );
+  } else if (hitLowBreadth) {
+    level = 2;
+    circuitStatusLabel = "Level 2 · 普跌无主线降级";
+    positionCapPct = 0;
+    positionAdvice = "全市场普跌且缺乏主线共振（建议总仓位 0%，标的仅列研究复盘）";
+    reasons.push(
+      `全市场上涨占比仅 ${input.upRatioPct.toFixed(1)}%（<20%），且 10 日新高共振达标行业仅 ${resonantCount} 个（<3）`
+    );
+  } else if (
+    limitDownRatioPct >= 0.8 ||
+    input.upRatioPct < 30 ||
+    input.medianReturnPct <= -1.2
+  ) {
+    level = 1;
+    circuitStatusLabel = "Level 1 · 情绪偏弱警戒";
+    positionCapPct = 40;
+    positionAdvice = "情绪偏弱警戒（建议总仓位 ≤ 40%，严格精选高分共振标的、严控追高）";
+    reasons.push(
+      `情绪偏弱（上涨占比 ${input.upRatioPct.toFixed(1)}% / 中位数 ${input.medianReturnPct.toFixed(2)}% / 跌停占比 ${limitDownRatioPct.toFixed(2)}%）`
+    );
+  }
+
+  return {
+    totalCatalog: input.totalCatalog,
+    totalActiveNonSt: input.totalActiveNonSt,
+    upCount: input.upCount,
+    downCount: input.downCount,
+    upRatioPct: input.upRatioPct,
+    medianReturnPct: input.medianReturnPct,
+    limitUpCount: input.limitUpCount,
+    limitDownCount: input.limitDownCount,
+    limitDownRatioPct,
+    resonantIndustryCount: resonantCount,
+    totalTurnoverBillion: input.totalTurnoverBillion,
+    circuitBreakerLevel: level,
+    circuitStatusLabel,
+    positionCapPct,
+    positionAdvice,
+    breakerReason:
+      reasons.length > 0
+        ? reasons.join("；")
+        : `全市场 ${input.totalActiveNonSt} 只非ST标的情绪正常（上涨占比 ${input.upRatioPct.toFixed(1)}%，中位数 ${input.medianReturnPct.toFixed(2)}%，跌停占比 ${limitDownRatioPct.toFixed(2)}%）`,
+  };
+}
+
 function computeMarketCircuitFromQuotes(
   quotes: Map<string, QuickQuote>,
-  totalCatalog: number
+  totalCatalog: number,
+  resonantIndustryCount = 0
 ): MarketCircuitSnapshot {
   const active: QuickQuote[] = [];
   let upCount = 0;
@@ -1149,24 +1750,7 @@ function computeMarketCircuitFromQuotes(
   const medianReturnPct = round2(medianOf(active.map((q) => q.changePct)));
   const totalTurnoverBillion = round2(totalTurnoverYuan / 1e8);
 
-  const reasons: string[] = [];
-  let level: 0 | 1 | 2 = 0;
-  if (limitDownCount >= 15) {
-    level = 2;
-    reasons.push(`非ST跌停 ${limitDownCount} 家（≥15红线）`);
-  }
-  if (upRatioPct < 20) {
-    level = 2;
-    reasons.push(`全市场上涨占比仅 ${upRatioPct}%（<20%红线）`);
-  }
-  if (level < 2 && (limitDownCount >= 8 || upRatioPct < 30 || medianReturnPct <= -1.2)) {
-    level = 1;
-    reasons.push(
-      `情绪偏弱（上涨占比 ${upRatioPct}% / 中位数 ${medianReturnPct}% / 跌停 ${limitDownCount} 家）`
-    );
-  }
-
-  return {
+  return evaluateMarketCircuitBreaker({
     totalCatalog,
     totalActiveNonSt,
     upCount,
@@ -1176,12 +1760,8 @@ function computeMarketCircuitFromQuotes(
     limitUpCount,
     limitDownCount,
     totalTurnoverBillion,
-    circuitBreakerLevel: level,
-    breakerReason:
-      reasons.length > 0
-        ? reasons.join("；")
-        : `全市场 ${totalActiveNonSt} 只非ST标的情绪正常（上涨占比 ${upRatioPct}%，中位数 ${medianReturnPct}%）`,
-  };
+    resonantIndustryCount,
+  });
 }
 
 /**
@@ -1284,72 +1864,390 @@ async function fetchQfqDailyBars(
   return bars;
 }
 
-function buildSignalReasons(row: EnrichedSignalRow, plan: "plan2" | "plan3" | "both"): string[] {
+export function buildCardCircuitRiskBadge(
+  marketCircuit: MarketCircuitSnapshot
+): CardCircuitRiskBadge {
+  const lvl = marketCircuit.circuitBreakerLevel;
+  if (lvl === 2) {
+    return {
+      level: 2,
+      label: "L2 风控降级 · 建议 0% 仓",
+      positionCapPct: 0,
+      degraded: true,
+    };
+  }
+  if (lvl === 1.5) {
+    return {
+      level: 1.5,
+      label: "L1.5 结构分化 · 抱团试错 ≤20%",
+      positionCapPct: 20,
+      degraded: true,
+    };
+  }
+  if (lvl === 1) {
+    return {
+      level: 1,
+      label: "L1 情绪警戒 · 控仓 ≤40%",
+      positionCapPct: 40,
+      degraded: true,
+    };
+  }
+  return {
+    level: 0,
+    label: "L0 情绪正常 · 正常执行",
+    positionCapPct: marketCircuit.positionCapPct ?? 80,
+    degraded: false,
+  };
+}
+
+/**
+ * 生成结构化交易锚点（买入区间/追高上限/-6%硬止损与结构止损/分批止盈位/盈亏比/持有周期）
+ * 严格防护零值与 NaN，确保任意异常输入均输出有限有效价格与正盈亏比。
+ */
+export function buildNewHighCardTradePlan(
+  row: EnrichedSignalRow,
+  plan: LiveNewHighSignalCard["plan"]
+): NewHighCardTradePlan {
+  const close = Number.isFinite(row.close) && row.close > 0 ? row.close : 1;
+  const is20cm = row.board === "CYB" || row.board === "KCB" || row.board === "BSE";
+  const atrRef =
+    row.atr3 !== null && Number.isFinite(row.atr3) && row.atr3 > 0
+      ? row.atr3
+      : close * (is20cm ? 0.045 : 0.03);
+  const ma10 =
+    row.ma10 !== null && Number.isFinite(row.ma10) && row.ma10 > 0 ? row.ma10 : null;
+
+  // 1. 预期买入价格区间 + 放弃追高上限
+  const rawBuyLow = Math.max(
+    ma10 !== null ? ma10 * 1.005 : close * 0.965,
+    close - atrRef * 0.45,
+    close * (is20cm ? 0.97 : 0.98)
+  );
+  const buyZoneLow = round2(Math.min(close, Math.max(close * 0.95, rawBuyLow)));
+  const buyZoneHigh = round2(close * (is20cm ? 1.025 : 1.018));
+  const chaseAbortGapPct = is20cm ? 4.5 : 3.5;
+  const chaseAbortPrice = round2(close * (1 + chaseAbortGapPct / 100));
+
+  // 2. -6% 硬止损 + MA10 结构止损（取较保守且合理落在 [-6%, -2.5%] 的生效止损位）
+  const hardStopLossPrice = round2(close * 0.94);
+  const rawStructStop =
+    ma10 !== null && ma10 >= close * 0.945 && ma10 <= close * 0.98
+      ? round2(ma10 * 0.995)
+      : hardStopLossPrice;
+  const structuralStopLossPrice = round2(
+    Math.max(hardStopLossPrice, Math.min(round2(close * 0.975), rawStructStop))
+  );
+  const stopLossPrice = structuralStopLossPrice;
+  const stopLossPct = round2(((stopLossPrice - close) / close) * 100);
+
+  // 3. 分批止盈位（第一减半锁利位 + 主止盈目标位）
+  const partialMult = plan === "plan3" || plan === "both" ? (is20cm ? 1.10 : 1.08) : is20cm ? 1.085 : 1.07;
+  const targetMult = plan === "plan3" || plan === "both" ? (is20cm ? 1.18 : 1.14) : is20cm ? 1.15 : 1.12;
+  const takeProfitPartialPrice = round2(close * partialMult);
+  const takeProfitPartialPct = round2((partialMult - 1) * 100);
+  const takeProfitTargetPrice = round2(close * targetMult);
+  const takeProfitTargetPct = round2((targetMult - 1) * 100);
+
+  const riskDenom = Math.max(0.015, (close - stopLossPrice) / close);
+  const rewardNum = Math.max(0.01, (takeProfitTargetPrice - close) / close);
+  const payoffRatio = round2(rewardNum / riskDenom);
+
+  // 4. 持有周期
+  let holdingHorizon = "T+1~T+2 超短博弈";
+  let holdingHorizonNote = "次日竞价承接偏强择机持有，冲高分批兑现，转弱不恋战";
+  if (plan === "both") {
+    holdingHorizon = "T+1~T+5 主升波段";
+    holdingHorizonNote = "双策略共振标的：T+1 冲高减半锁利，剩余底仓沿 5 日/10 日均线博弈主升";
+  } else if (plan === "plan3") {
+    holdingHorizon = "T+2~T+5 波段趋势";
+    holdingHorizonNote = "二阶新高反包穿透后易走趋势延续，不破 MA10 支撑线可滚动持有";
+  } else if (plan === "resonance_leader") {
+    holdingHorizon = "T+2~T+5 主线趋势";
+    holdingHorizonNote = "高共振行业核心标杆，紧跟板块 10 日新高家数与龙头接力节奏";
+  }
+
+  return {
+    buyZoneLow,
+    buyZoneHigh,
+    chaseAbortPrice,
+    chaseAbortGapPct,
+    hardStopLossPrice,
+    structuralStopLossPrice,
+    stopLossPrice,
+    stopLossPct,
+    takeProfitPartialPrice,
+    takeProfitPartialPct,
+    takeProfitTargetPrice,
+    takeProfitTargetPct,
+    payoffRatio,
+    holdingHorizon,
+    holdingHorizonNote,
+  };
+}
+
+/**
+ * 生成结构化投研逻辑（推荐原因 / 炒作逻辑 / 预期差 / 存在的风险）
+ * 定性字段基于行业共振与真实行情特征生成结构化占位数据，并标记 `source: "rule_template", editable: true`，
+ * 预留后续无缝接入 AI 总结或前端手动编辑覆盖。
+ */
+export function buildNewHighCardResearchThesis(params: {
+  row: EnrichedSignalRow;
+  plan: LiveNewHighSignalCard["plan"];
+  compositeScore: number;
+  strictness: StrategyStrictness;
+  industryPeerSampleCount: number;
+  industryLeaderNames?: string[];
+  marketCircuit: MarketCircuitSnapshot;
+  riskStatus: RiskAuditStatus;
+  riskCheckedAt: string;
+  riskEvents: RiskAnnouncementHit[];
+  failClosedReason?: string;
+}): NewHighQualitativeThesis {
+  const { row, plan, compositeScore, strictness, marketCircuit } = params;
+  const macroTheme = resolveMacroThemeKey(row.industry);
+  const strictLabel = STRICTNESS_CONFIG[strictness].shortLabel;
+  const atrTxt =
+    row.atrCompressionRatio !== null && Number.isFinite(row.atrCompressionRatio)
+      ? row.atrCompressionRatio.toFixed(2)
+      : "--";
+  const ovnTxt = `${(row.overnight3dSum ?? 0) >= 0 ? "+" : ""}${((row.overnight3dSum ?? 0) * 100).toFixed(2)}%`;
+  const excTxt =
+    row.excessRet10d !== null && Number.isFinite(row.excessRet10d)
+      ? `${row.excessRet10d >= 0 ? "+" : ""}${(row.excessRet10d * 100).toFixed(2)}%`
+      : "--";
+  const volTxt =
+    row.volumeRatio5d !== null && Number.isFinite(row.volumeRatio5d)
+      ? `${row.volumeRatio5d.toFixed(2)}x`
+      : "--";
+  const bodyTxt =
+    row.bodyRatio !== null && Number.isFinite(row.bodyRatio)
+      ? `${(row.bodyRatio * 100).toFixed(0)}%`
+      : "--";
+
+  // 1. 推荐原因（命中量化因子与共振评分）
+  const reasonParts: string[] = [
+    `[${strictLabel}模式 · 综合评分 ${compositeScore}/100]`,
+  ];
+  if (plan === "plan2" || plan === "both") {
+    reasonParts.push(
+      `方案二命中：10日新高锚定，ATR3/ATR10=${atrTxt}，3日隔夜溢价 ${ovnTxt}，10日跑赢行业 ${excTxt}，量比 ${volTxt}`
+    );
+  }
+  if (plan === "plan3" || plan === "both") {
+    reasonParts.push(
+      `方案三二阶新高：前期放量唤醒→缩量守MA10→今日3日新高穿透，实体占比 ${bodyTxt}，换手 ${row.turnoverRate.toFixed(1)}%`
+    );
+  }
+  if (plan === "resonance_leader") {
+    reasonParts.push(
+      `高共振行业核心标杆：创10日新高且成交额 ${(row.amount / 1e8).toFixed(2)} 亿，10日超额 ${excTxt}，量比 ${volTxt}`
+    );
+  }
+  reasonParts.push(
+    row.industryNewHigh10dCount >= INDUSTRY_RESONANCE_MIN_COUNT
+      ? `板块共振达标：「${row.industry}」当日 ${row.industryNewHigh10dCount} 家创10日新高（≥3）`
+      : `单股观察：「${row.industry}」当日 ${row.industryNewHigh10dCount} 家创10日新高（暂未满3家共振）`
+  );
+
+  // 2. 炒作逻辑（行业共振与核心驱动题材）
+  const indRetTxt =
+    row.industryRet10d !== null && Number.isFinite(row.industryRet10d)
+      ? `近10日行业均收益 ${row.industryRet10d >= 0 ? "+" : ""}${(row.industryRet10d * 100).toFixed(1)}%`
+      : "行业资金活跃度提升";
+  const peersTxt =
+    params.industryLeaderNames && params.industryLeaderNames.length > 0
+      ? `，同板块标杆联动（${params.industryLeaderNames.slice(0, 3).join(" / ")}）`
+      : "";
+  const hypeLogic = `归属「${macroTheme} → ${row.industry}」方向，当前细分行业共有 ${row.industryNewHigh10dCount}/${params.industryPeerSampleCount} 只活跃样本创 10 日新高（${indRetTxt}${peersTxt}）；个股成交额 ${(row.amount / 1e8).toFixed(2)} 亿元、流通市值 ${(row.circMv / 1e8).toFixed(0)} 亿元，具备板块主线容量与资金辨识度。`;
+
+  // 3. 预期差（市场未充分定价的增量信息/微观结构逻辑）
+  const gapNotes: string[] = [];
+  if (row.atrCompressionRatio !== null && row.atrCompressionRatio < 0.85) {
+    gapNotes.push(
+      `突破前波动率收敛至 ATR3/ATR10=${atrTxt}，筹码经过充分换手锁仓后首次放量向上突破，市场尚未进入一致加速阶段`
+    );
+  }
+  if ((row.overnight3dSum ?? 0) > 0.005) {
+    gapNotes.push(
+      `连续 3 日集合竞价隔夜溢价累计 ${ovnTxt}，反映主力/机构隔夜定价意愿强于盘中散户情绪`
+    );
+  }
+  if ((row.excessRet10d ?? 0) > 0.03) {
+    gapNotes.push(
+      `近 10 日显著跑赢「${row.industry}」行业均值 ${excTxt}，存在个股基本面/订单或细分卡位的特质 Alpha 预期差`
+    );
+  }
+  if (row.wakeInWindow && row.healthyPullback) {
+    gapNotes.push(
+      `前期放量长阳唤醒后缩量回踩不破 MA10，洗盘出清浮筹后再度反包，二次启动往往强于首次脉冲`
+    );
+  }
+  if (gapNotes.length === 0) {
+    gapNotes.push(
+      `在「${row.industry}」主线轮动中率先站上 10 日新高，日内涨幅 ${(row.pctChg * 100).toFixed(2)}% 未达极端过热，存在情绪补涨与资金接力预期差`
+    );
+  }
+
+  // 4. 存在的风险（技术面抛压、板块退潮及 P0-1 公告核验提示）
+  const riskNotes: string[] = [];
+  if (row.turnoverRate >= 22) {
+    riskNotes.push(`高换手分歧风险：当日换手率 ${row.turnoverRate.toFixed(1)}%，警惕次日获利盘集中兑现`);
+  } else if (row.pctChg >= 0.07) {
+    riskNotes.push(`短期追高风险：当日涨幅 +${(row.pctChg * 100).toFixed(2)}%，次日高开超放弃追高上限严禁追单`);
+  } else {
+    riskNotes.push("技术面抛压：新高突破若次日缩量滞涨或跌破 MA10/结构止损位，需防范假突破回撤");
+  }
+  if (row.industryNewHigh10dCount < INDUSTRY_RESONANCE_MIN_COUNT) {
+    riskNotes.push(`板块退潮/孤军风险：「${row.industry}」仅 ${row.industryNewHigh10dCount} 家创10日新高，缺乏同业梯队掩护`);
+  } else {
+    riskNotes.push(`板块退潮风险：若「${row.industry}」次日核心标杆分歧掉队，需果断降仓防守`);
+  }
+  if (marketCircuit.circuitBreakerLevel >= 1.5) {
+    riskNotes.push(
+      `大盘风控降级：当前处于 ${marketCircuit.circuitStatusLabel}（建议总仓位 ≤ ${marketCircuit.positionCapPct}%）`
+    );
+  }
+  if (params.riskStatus === "verified_clean") {
+    riskNotes.push("P0-1 公告核验：近 30 日双源法定公告核验无雷（仍需盘前复查突发晚间公告）");
+  } else {
+    riskNotes.push(
+      `P0-1 公告硬拦截：${params.failClosedReason ?? "存在法定公告风险或风控源不可用，严禁实盘介入"}`
+    );
+  }
+
+  return {
+    recommendReason: reasonParts.join("；"),
+    hypeLogic,
+    expectationGap: gapNotes.join("；"),
+    riskFactors: riskNotes.join("；"),
+    source: "rule_template",
+    editable: true,
+  };
+}
+
+function buildSignalReasons(
+  row: EnrichedSignalRow,
+  plan: LiveNewHighSignalCard["plan"],
+  strictness: StrategyStrictness,
+  compositeScore: number
+): string[] {
   const reasons: string[] = [];
+  const strictLabel = STRICTNESS_CONFIG[strictness].shortLabel;
   if (plan === "plan2" || plan === "both") {
     reasons.push(
-      `方案二命中：收盘价 ¥${row.close.toFixed(2)} 创10日新高且站稳10日高点锚定区，突破前 ATR3(t-1)/ATR10(t-1)=${row.atrCompressionRatio?.toFixed(2) ?? "--"} (<0.75严格shift(1)波动压缩)`
+      `方案二命中（${strictLabel}模式 · ${row.plan2Score ?? compositeScore}分）：收盘价 ¥${row.close.toFixed(2)} 创10日新高，突破前 ATR3(t-1)/ATR10(t-1)=${row.atrCompressionRatio?.toFixed(2) ?? "--"}`
     );
     reasons.push(
-      `隔夜与相对强弱：近3日隔夜对数收益 +${((row.overnight3dSum ?? 0) * 100).toFixed(2)}%，日内温和阳线 +${((row.intradayRet ?? 0) * 100).toFixed(2)}%，10日跑赢「${row.industry}」+${((row.excessRet10d ?? 0) * 100).toFixed(2)}%，量比 ${row.volumeRatio5d?.toFixed(2) ?? "--"}x`
+      `隔夜与特质强弱：近3日隔夜对数收益 ${(row.overnight3dSum ?? 0) >= 0 ? "+" : ""}${((row.overnight3dSum ?? 0) * 100).toFixed(2)}%，日内对数收益 ${(row.intradayRet ?? 0) >= 0 ? "+" : ""}${((row.intradayRet ?? 0) * 100).toFixed(2)}%，10日跑赢「${row.industry}」${(row.excessRet10d ?? 0) >= 0 ? "+" : ""}${((row.excessRet10d ?? 0) * 100).toFixed(2)}%，量比 ${row.volumeRatio5d?.toFixed(2) ?? "--"}x`
     );
   }
   if (plan === "plan3" || plan === "both") {
     reasons.push(
-      `方案三二阶新高命中：t-4~t-2 曾出现放量长阳股性唤醒，昨日缩量回踩守住MA10，今日3日新高反包穿透10日高点`
+      `方案三二阶新高命中（${strictLabel}模式 · ${row.plan3Score ?? compositeScore}分）：前期放量唤醒→缩量回踩守住MA10→今日3日新高反包穿透10日高点`
     );
     reasons.push(
-      `二阶点火质量：当日涨幅 +${(row.pctChg * 100).toFixed(2)}%，实体占比 ${((row.bodyRatio ?? 0) * 100).toFixed(0)}% (≥55%)，换手率 ${row.turnoverRate.toFixed(2)}% (6%~28%)，二次放量转一致`
+      `二阶点火质量：当日涨幅 +${(row.pctChg * 100).toFixed(2)}%，实体占比 ${((row.bodyRatio ?? 0) * 100).toFixed(0)}%，换手率 ${row.turnoverRate.toFixed(2)}%，二次放量转一致`
+    );
+  }
+  if (plan === "resonance_leader") {
+    reasons.push(
+      `高共振行业核心标杆（综合分 ${compositeScore}）：「${row.industry}」当日 ${row.industryNewHigh10dCount} 家创10日新高，个股成交 ${(row.amount / 1e8).toFixed(2)} 亿领涨领跑`
     );
   }
   if (row.industryNewHigh10dCount >= INDUSTRY_RESONANCE_MIN_COUNT) {
     reasons.push(
-      `板块共振达标：「${row.industry}」当日创 10 日新高 ${row.industryNewHigh10dCount} 家（≥3家硬约束）`
+      `板块共振达标：「${row.industry}」当日创 10 日新高 ${row.industryNewHigh10dCount} 家（≥3家共振约束）`
     );
   } else {
     reasons.push(
-      `未达板块共振硬约束：「${row.industry}」当日仅 ${row.industryNewHigh10dCount} 家创 10 日新高（<3家），仅列观察池`
+      `未达板块共振约束：「${row.industry}」当日仅 ${row.industryNewHigh10dCount} 家创 10 日新高（<3家），列单股观察池`
     );
   }
   return reasons;
 }
 
 /**
- * 实时 T0 信号分层归类纯函数（Batch 3B：补齐 Level 2 全局空仓熔断硬拦截）：
- * - 任一未通过 P0-1 公告核验（risk_vetoed / source_unavailable）的标的强制进 riskVetoedSignals；
- * - 当全市场触发 Level 2 熔断（circuitBreakerLevel === 2）时，强制清空 formalPlan2Signals 与 formalPlan3Signals，
- *   所有合规候选一律降级至观察区（nearMissSingleStockSignals），严禁放行至正式池！
+ * 实时 T0 信号分层归类纯函数（V2.3 熔断与选股解耦版）：
+ * - P0-1 法定公告排雷严格保持 Fail-Closed：任何 risk_vetoed / source_unavailable 标的强制进入 riskVetoedSignals；
+ * - 熔断解耦铁律：无论全市场处于 Level 0 / 1 / 1.5 / 2，均不再强行清空合规筛选列表，
+ *   而是在每张标的卡片上挂接 `circuitRiskBadge` 风控降级徽章与仓位上限提示；
+ * - 同步生成 8 大结构化交易锚点与投研逻辑字段，并支持高共振行业核心标杆入池展示。
  */
 export function classifyNewHighLiveSignals(params: {
   t0SignalRows: EnrichedSignalRow[];
+  t0ResonanceLeaderRows?: EnrichedSignalRow[];
+  strictness?: StrategyStrictness;
   riskMap: Map<string, StockRiskAuditResult>;
   riskCheckedAt: string;
-  indSummaryMap: Map<string, { samplePeerCount: number }>;
+  indSummaryMap: Map<
+    string,
+    {
+      samplePeerCount: number;
+      leaders?: Array<{ code: string; name: string; pctChgPct: number; amountBillion: number }>;
+    }
+  >;
   marketCircuit: MarketCircuitSnapshot;
 }): {
   formalPlan2Signals: LiveNewHighSignalCard[];
   formalPlan3Signals: LiveNewHighSignalCard[];
+  resonanceLeaderSignals: LiveNewHighSignalCard[];
   nearMissSingleStockSignals: LiveNewHighSignalCard[];
   riskVetoedSignals: LiveNewHighSignalCard[];
 } {
+  const strictness: StrategyStrictness = params.strictness ?? "standard";
   const formalPlan2Signals: LiveNewHighSignalCard[] = [];
   const formalPlan3Signals: LiveNewHighSignalCard[] = [];
+  const resonanceLeaderSignals: LiveNewHighSignalCard[] = [];
   const nearMissSingleStockSignals: LiveNewHighSignalCard[] = [];
   const riskVetoedSignals: LiveNewHighSignalCard[] = [];
-  const level2Blocked = params.marketCircuit.circuitBreakerLevel === 2;
+  const circuitRiskBadge = buildCardCircuitRiskBadge(params.marketCircuit);
 
-  for (const r of params.t0SignalRows) {
-    const plan: "plan2" | "plan3" | "both" =
-      r.sigPlan2 && r.sigPlan3 ? "both" : r.sigPlan2 ? "plan2" : "plan3";
+  const buildCard = (
+    r: EnrichedSignalRow,
+    plan: LiveNewHighSignalCard["plan"]
+  ): LiveNewHighSignalCard => {
+    const plan2Score = r.plan2Score ?? computePlan2WeightedScore({
+      close: r.close,
+      close10Prev: r.close10Prev,
+      high10Prev: r.high10Prev,
+      atrCompressionRatio: r.atrCompressionRatio,
+      overnight3dSum: r.overnight3dSum,
+      intradayRet: r.intradayRet,
+      excessRet10d: r.excessRet10d,
+      volumeRatio5d: r.volumeRatio5d,
+    });
+    const plan3Score = r.plan3Score ?? 0;
+
+    let compositeScore = 0;
+    if (plan === "both") {
+      compositeScore = Math.min(100, Math.round(Math.max(plan2Score, plan3Score) + 4));
+    } else if (plan === "plan2") {
+      compositeScore = plan2Score;
+    } else if (plan === "plan3") {
+      compositeScore = plan3Score;
+    } else {
+      // 高共振行业核心标杆：结合主策略最高分 + 板块共振深度
+      const resBonus = Math.min(18, r.industryNewHigh10dCount * 4);
+      const excBonus =
+        r.excessRet10d !== null && r.excessRet10d > 0
+          ? Math.min(12, Math.round(r.excessRet10d * 150))
+          : 0;
+      compositeScore = Math.min(
+        96,
+        Math.max(66, Math.round(Math.max(plan2Score, plan3Score) * 0.72 + resBonus + excBonus))
+      );
+    }
+
     const planLabel =
       plan === "both"
         ? "方案二 + 方案三双共振"
         : plan === "plan2"
         ? "方案二 · 隔夜强势×波动压缩×特质新高"
-        : "方案三 · 二阶新高（唤醒→缩量洗盘→反包穿透）";
+        : plan === "plan3"
+        ? "方案三 · 二阶新高（唤醒→缩量洗盘→反包穿透）"
+        : "高共振行业核心标杆";
 
     const risk = params.riskMap.get(r.tsCode);
-    // 严格 Fail-Closed：无结果或 source_unavailable 一律拦截，禁止静默放行
     const riskStatus: RiskAuditStatus = risk?.status ?? "source_unavailable";
     const failClosedReason =
       riskStatus === "source_unavailable"
@@ -1361,24 +2259,52 @@ export function classifyNewHighLiveSignals(params: {
         : undefined;
 
     const passedResonance = r.industryNewHigh10dCount >= INDUSTRY_RESONANCE_MIN_COUNT;
+    // 解耦核心：仅 P0-1 公告风险拦截至 risk_vetoed，绝不因大盘熔断清空 formal 筛选列表！
     const poolStatus: LiveNewHighSignalCard["poolStatus"] =
       riskStatus !== "verified_clean"
         ? "risk_vetoed"
-        : level2Blocked
-        ? "near_miss_no_resonance"
         : passedResonance
         ? "formal"
         : "near_miss_no_resonance";
 
-    const triggerReasons = buildSignalReasons(r, plan);
-    if (level2Blocked && riskStatus === "verified_clean") {
+    const triggerReasons = buildSignalReasons(r, plan, strictness, compositeScore);
+    if (circuitRiskBadge.degraded && riskStatus === "verified_clean") {
       triggerReasons.unshift(
-        `【Level 2 熔断硬拦截】全市场触发 2 级空仓熔断（${params.marketCircuit.breakerReason}），强制清空正式池、仅列研究观察`
+        `【${circuitRiskBadge.label}】${params.marketCircuit.positionAdvice}`
       );
     }
 
     const indSummary = params.indSummaryMap.get(r.industry);
-    const card: LiveNewHighSignalCard = {
+    const industryPeerSampleCount = indSummary?.samplePeerCount ?? 1;
+    const industryLeaderNames = (indSummary?.leaders ?? [])
+      .filter((l) => l.code !== r.tsCode)
+      .map((l) => l.name);
+
+    const scoreBreakdown =
+      plan === "both"
+        ? `方案二 ${plan2Score}分 + 方案三 ${plan3Score}分 + 双共振加权`
+        : plan === "plan2"
+        ? `方案二加权 ${plan2Score}/100（ATR压缩/隔夜/超额/量比）`
+        : plan === "plan3"
+        ? `方案三加权 ${plan3Score}/100（唤醒/缩量回踩/实体/换手）`
+        : `行业共振标杆 ${compositeScore}/100（同业10日新高 ${r.industryNewHigh10dCount} 家）`;
+
+    const tradePlan = buildNewHighCardTradePlan(r, plan);
+    const researchThesis = buildNewHighCardResearchThesis({
+      row: r,
+      plan,
+      compositeScore,
+      strictness,
+      industryPeerSampleCount,
+      industryLeaderNames,
+      marketCircuit: params.marketCircuit,
+      riskStatus,
+      riskCheckedAt: risk?.riskCheckedAt ?? params.riskCheckedAt,
+      riskEvents: risk?.riskEvents ?? [],
+      failClosedReason,
+    });
+
+    return {
       code: r.tsCode,
       symbol: r.symbol,
       name: r.name,
@@ -1389,6 +2315,10 @@ export function classifyNewHighLiveSignals(params: {
       plan,
       planLabel,
       poolStatus,
+      compositeScore,
+      plan2Score,
+      plan3Score,
+      scoreBreakdown,
       close: round2(r.close),
       open: round2(r.open),
       preClose: round2(r.preClose),
@@ -1425,17 +2355,31 @@ export function classifyNewHighLiveSignals(params: {
       isNewHigh7d: r.isNewHigh7d,
       isNewHigh10d: r.isNewHigh10d,
       industryNewHigh10dCount: r.industryNewHigh10dCount,
-      industryPeerSampleCount: indSummary?.samplePeerCount ?? 1,
+      industryPeerSampleCount,
       riskStatus,
       riskCheckedAt: risk?.riskCheckedAt ?? params.riskCheckedAt,
       riskEvents: risk?.riskEvents ?? [],
       failClosedReason,
       triggerReasons,
+      circuitRiskBadge,
+      tradePlan,
+      researchThesis,
     };
+  };
 
-    if (poolStatus === "risk_vetoed") {
+  const seenStrategyCodes = new Set<string>();
+  for (const r of params.t0SignalRows) {
+    const m2 = isRowMatchedByStrictness(r, "sig_plan2", strictness);
+    const m3 = isRowMatchedByStrictness(r, "sig_plan3", strictness);
+    if (!m2 && !m3) continue;
+    seenStrategyCodes.add(r.tsCode);
+
+    const plan: LiveNewHighSignalCard["plan"] = m2 && m3 ? "both" : m2 ? "plan2" : "plan3";
+    const card = buildCard(r, plan);
+
+    if (card.poolStatus === "risk_vetoed") {
       riskVetoedSignals.push(card);
-    } else if (poolStatus === "near_miss_no_resonance") {
+    } else if (card.poolStatus === "near_miss_no_resonance") {
       nearMissSingleStockSignals.push(card);
     } else {
       if (plan === "plan2" || plan === "both") formalPlan2Signals.push(card);
@@ -1443,26 +2387,270 @@ export function classifyNewHighLiveSignals(params: {
     }
   }
 
+  // 高共振行业核心标杆（排除已命中策略二/三的重复代码，必须同样通过 P0-1 公告核验！）
+  for (const r of params.t0ResonanceLeaderRows ?? []) {
+    if (seenStrategyCodes.has(r.tsCode)) continue;
+    if (r.industryNewHigh10dCount < INDUSTRY_RESONANCE_MIN_COUNT) continue;
+    const card = buildCard(r, "resonance_leader");
+    if (card.poolStatus === "risk_vetoed") {
+      riskVetoedSignals.push(card);
+    } else {
+      resonanceLeaderSignals.push(card);
+    }
+  }
+
+  const byScoreDesc = (a: LiveNewHighSignalCard, b: LiveNewHighSignalCard) => {
+    if (b.compositeScore !== a.compositeScore) return b.compositeScore - a.compositeScore;
+    if (b.industryNewHigh10dCount !== a.industryNewHigh10dCount) {
+      return b.industryNewHigh10dCount - a.industryNewHigh10dCount;
+    }
+    return b.amountBillion - a.amountBillion;
+  };
+
+  formalPlan2Signals.sort(byScoreDesc);
+  formalPlan3Signals.sort(byScoreDesc);
+  resonanceLeaderSignals.sort(byScoreDesc);
+  nearMissSingleStockSignals.sort(byScoreDesc);
+  riskVetoedSignals.sort(byScoreDesc);
+
   return {
     formalPlan2Signals,
     formalPlan3Signals,
+    resonanceLeaderSignals,
     nearMissSingleStockSignals,
     riskVetoedSignals,
   };
 }
 
+function buildFunnelsForStrictness(
+  panelRows: EnrichedSignalRow[],
+  strictness: StrategyStrictness
+): {
+  plan2Funnel: FunnelStep[];
+  plan3Funnel: FunnelStep[];
+  plan2AllSingleCnt: number;
+  plan2ResonanceCnt: number;
+} {
+  let baseValidCnt = 0;
+  let p2Close10Cnt = 0;
+  let p2High10AnchorCnt = 0;
+  let p2AtrOrScoreGateCnt = 0;
+  let p2AllSingleCnt = 0;
+  let p2ResonanceCnt = 0;
+
+  let p3WakeWinCnt = 0;
+  let p3PullbackCnt = 0;
+  let p3BreakoutCnt = 0;
+  let p3AllSingleCnt = 0;
+  let p3ResonanceCnt = 0;
+
+  const minScore = STRICTNESS_CONFIG[strictness].minScore;
+
+  for (const r of panelRows) {
+    if (!r.baseValid) continue;
+    baseValidCnt += 1;
+
+    if (r.close10Prev !== null && r.close > r.close10Prev) {
+      p2Close10Cnt += 1;
+      const anchorMult = strictness === "strict" ? 0.98 : strictness === "standard" ? 0.97 : 0.955;
+      if (r.high10Prev !== null && r.close >= anchorMult * r.high10Prev) {
+        p2High10AnchorCnt += 1;
+        const passMid =
+          strictness === "strict"
+            ? r.atrCompressionRatio !== null && r.atrCompressionRatio < 0.75
+            : (r.plan2Score ?? 0) >= minScore;
+        if (passMid) {
+          p2AtrOrScoreGateCnt += 1;
+        }
+        if (isRowMatchedByStrictness(r, "sig_plan2", strictness)) {
+          p2AllSingleCnt += 1;
+          if (r.industryNewHigh10dCount >= INDUSTRY_RESONANCE_MIN_COUNT) {
+            p2ResonanceCnt += 1;
+          }
+        }
+      }
+    }
+
+    const wakeOk = strictness === "loose" ? Boolean(r.wakeInWindowLoose) : r.wakeInWindow;
+    if (wakeOk) {
+      p3WakeWinCnt += 1;
+      const pullOk =
+        strictness === "loose"
+          ? r.healthyPullback || (r.ma10 !== null && r.close >= r.ma10 * 0.99)
+          : r.healthyPullback;
+      if (pullOk) {
+        p3PullbackCnt += 1;
+        const p3Anchor = strictness === "strict" ? 0.99 : strictness === "standard" ? 0.97 : 0.95;
+        if (
+          r.high3Prev !== null &&
+          r.high10Prev !== null &&
+          r.close > r.high3Prev &&
+          r.close >= p3Anchor * r.high10Prev
+        ) {
+          p3BreakoutCnt += 1;
+          if (isRowMatchedByStrictness(r, "sig_plan3", strictness)) {
+            p3AllSingleCnt += 1;
+            if (r.industryNewHigh10dCount >= INDUSTRY_RESONANCE_MIN_COUNT) {
+              p3ResonanceCnt += 1;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  const plan2Funnel: FunnelStep[] = [
+    { step: "全量面板观测数", count: panelRows.length },
+    { step: "基础门 base_valid（非ST/次新≥60/额≥3亿/流值≤300亿/非一字）", count: baseValidCnt },
+    { step: "+ 收盘创10日新高 (close > close_10_prev)", count: p2Close10Cnt },
+    {
+      step:
+        strictness === "strict"
+          ? "+ 站稳10日高点锚定区 (≥0.98×high10)"
+          : strictness === "standard"
+          ? "+ 站稳10日高点锚定区 (≥0.97×high10)"
+          : "+ 逼近10日高点锚定区 (≥0.955×high10)",
+      count: p2High10AnchorCnt,
+    },
+    {
+      step:
+        strictness === "strict"
+          ? "+ 突破前硬过滤 ATR3(t-1)/ATR10(t-1) < 0.75（严格 shift(1)）"
+          : `+ 方案二加权综合评分 ≥ ${minScore} 分（ATR压缩转为20分权重项）`,
+      count: p2AtrOrScoreGateCnt,
+    },
+    {
+      step: `+ 单股方案二命中（${STRICTNESS_CONFIG[strictness].shortLabel}模式）`,
+      count: p2AllSingleCnt,
+    },
+    { step: "+ 截面板块共振（同行业10日新高 ≥ 3家）", count: p2ResonanceCnt },
+  ];
+
+  const plan3Funnel: FunnelStep[] = [
+    { step: "基础门 base_valid", count: baseValidCnt },
+    {
+      step:
+        strictness === "loose"
+          ? "+ t-5~t-1 存在放量唤醒日（宽松窗口）"
+          : "+ t-4~t-2 存在放量长阳唤醒日 (wake_in_window)",
+      count: p3WakeWinCnt,
+    },
+    {
+      step:
+        strictness === "loose"
+          ? "+ 缩量洗盘或站稳MA10支撑"
+          : "+ 昨日缩量≤75%且守住MA10 (healthy_pullback)",
+      count: p3PullbackCnt,
+    },
+    { step: "+ 创3日新高并穿透/逼近10日高点", count: p3BreakoutCnt },
+    {
+      step:
+        strictness === "strict"
+          ? "+ 硬过滤：涨幅≥3% & 实体≥55% & 换手6~28% & 二次放量"
+          : `+ 方案三加权综合评分 ≥ ${minScore} 分（实体占比/换手率改为加权评分项）`,
+      count: p3AllSingleCnt,
+    },
+    { step: "+ 截面板块共振（同行业10日新高 ≥ 3家）", count: p3ResonanceCnt },
+  ];
+
+  return {
+    plan2Funnel,
+    plan3Funnel,
+    plan2AllSingleCnt: p2AllSingleCnt,
+    plan2ResonanceCnt: p2ResonanceCnt,
+  };
+}
+
+/**
+ * 预留接口：探测并读取 Supabase 全市场历史滚动快照（>= 1 年，250+ 交易日）
+ * 表名约定：`public.new_high_daily_panel_snapshots`（按 trade_date, symbol 滚动落库），
+ * 当表未部署或尚无满 1 年快照时，优雅回退至当前实时拉取的高流动性面板并透出透明状态说明。
+ */
+async function probeSupabaseRollingHistoryMeta(params: {
+  actualTradingDays: number;
+  actualStockCoverage: number;
+  historySource?: "auto" | "live" | "supabase";
+}): Promise<SupabaseRollingHistoryMeta> {
+  const configured = isSupabaseServerPersistenceConfigured();
+  const tableName = "new_high_daily_panel_snapshots" as const;
+
+  if (configured && params.historySource === "supabase") {
+    try {
+      const probe = await supabaseRestSelect<{ trade_date?: string }>(
+        tableName,
+        "select=trade_date&order=trade_date.desc&limit=1"
+      );
+      if (Array.isArray(probe) && probe.length > 0) {
+        return {
+          source: "supabase_rolling_1y",
+          tableName,
+          configured: true,
+          available: true,
+          targetLookbackDays: 250,
+          actualTradingDays: params.actualTradingDays,
+          actualStockCoverage: params.actualStockCoverage,
+          note: `已探测到 Supabase 历史滚动快照表 ${tableName}，支持接入全市场 ≥1 年（250+ 交易日）全样本审计。`,
+        };
+      }
+    } catch {
+      // 表尚未创建或无数据，透明降级至实时面板
+    }
+  }
+
+  return {
+    source: "live_panel_fallback",
+    tableName,
+    configured,
+    available: false,
+    targetLookbackDays: 250,
+    actualTradingDays: params.actualTradingDays,
+    actualStockCoverage: params.actualStockCoverage,
+    note: configured
+      ? `当前使用实时高流动性截面（${params.actualStockCoverage} 股 × ${params.actualTradingDays} 交易日）；已预留 Supabase 滚动历史快照接口（表 ${tableName}，目标 ≥250 交易日 / 1 年全市场覆盖），落库后传 ?historySource=supabase 即可无缝切换。`
+      : `当前使用实时高流动性截面（${params.actualStockCoverage} 股 × ${params.actualTradingDays} 交易日）；待配置 Supabase 并定时写入 ${tableName}（≥1年全市场滚动快照）后即可解除前端面板样本数限制。`,
+  };
+}
+
+function projectReportForStrictness(
+  report: NewHighAuditReport,
+  strictness: StrategyStrictness
+): NewHighAuditReport {
+  const snap = report.byStrictness[strictness];
+  if (!snap) return report;
+  return {
+    ...report,
+    activeStrictness: strictness,
+    backtestAudit: {
+      ...report.backtestAudit,
+      plan2: snap.plan2,
+      plan3: snap.plan3,
+      plan2Funnel: snap.plan2Funnel,
+      plan3Funnel: snap.plan3Funnel,
+    },
+    formalPlan2Signals: snap.formalPlan2Signals,
+    formalPlan3Signals: snap.formalPlan3Signals,
+    resonanceLeaderSignals: snap.resonanceLeaderSignals,
+    nearMissSingleStockSignals: snap.nearMissSingleStockSignals,
+    riskVetoedSignals: snap.riskVetoedSignals,
+  };
+}
+
 /**
  * 执行完整的全市场 3/7/10 日新高异构扫描 + 105 日截面 T+1 净期望审计 + P0-1 Fail-Closed 实时排雷
+ * - 默认宽松度：`standard`（加权评分 ≥ 70 分），单次扫描预计算 `strict` / `standard` / `loose` 三档快照以实现前端零延迟切换。
  */
 export async function runNewHighHeteroScan(options?: {
   force?: boolean;
+  strictness?: StrategyStrictness;
+  historySource?: "auto" | "live" | "supabase";
   maxKlineStocks?: number;
   lookbackTradingDays?: number;
 }): Promise<NewHighAuditReport> {
   const force = Boolean(options?.force);
+  const strictness: StrategyStrictness = options?.strictness ?? "standard";
   const nowMs = Date.now();
   if (!force && latestReportCache && latestReportCache.expiresAtMs > nowMs) {
-    return latestReportCache.report;
+    return projectReportForStrictness(latestReportCache.report, strictness);
   }
 
   const startedAt = Date.now();
@@ -1472,7 +2660,7 @@ export async function runNewHighHeteroScan(options?: {
   // 1. 加载 5,225 只沪深 A 股基础代码 + 官方 128 细分行业与 IPO 上市日期映射
   const { catalog, industryMap } = await loadCatalogAndIndustryMap();
 
-  // 2. 全市场 5,225 股极速实时快照（约 1.2s；覆盖率不足时 Fail-Fast，防止残缺样本误判 Level 2 熔断）
+  // 2. 全市场 5,225 股极速实时快照（覆盖率不足时 Fail-Fast，防止残缺样本误判市场宽度）
   const quotes = await fetchAllMarketQuickQuotes(catalog);
   const minQuotesRequired = Math.max(100, Math.floor(catalog.length * 0.5));
   if (quotes.size < minQuotesRequired) {
@@ -1480,18 +2668,12 @@ export async function runNewHighHeteroScan(options?: {
       `全市场实时行情源（qt.gtimg.cn）响应异常，仅获取到 ${quotes.size}/${catalog.length} 只行情（低于 50% 最低门控），请稍后重试`
     );
   }
-  const marketCircuit = computeMarketCircuitFromQuotes(quotes, catalog.length);
+  const baseMarketCircuit = computeMarketCircuitFromQuotes(quotes, catalog.length, 0);
 
-  // 确定全市场最新日期参考（先用北京时间日期，待 K 线拉回后以真实交易日覆盖）
-  const todayIso = new Intl.DateTimeFormat("en-CA", {
-    timeZone: "Asia/Shanghai",
-    year: "numeric",
-    month: "2-digit",
-    day: "2-digit",
-  }).format(new Date());
+  // 统一北京时间日期（严格 h23，无 UTC 漂移）
+  const todayIso = getBeijingDateStr();
 
   // 3. 构造【零漏检实时候选 + 无方向偏误行业同业样本池】
-  // 3a) 先精确筛出全市场满足 T0 流动性/市值/次新/非ST/非一字基础门的标的
   const baseEligibleQuotes: Array<{ quote: QuickQuote; industry: string; listDate: string | null }> = [];
   const t0StrictPriority = new Map<string, QuickQuote>();
   const activeIndustries = new Set<string>();
@@ -1516,18 +2698,18 @@ export async function runNewHighHeteroScan(options?: {
     ) {
       baseEligibleQuotes.push({ quote: q, industry, listDate });
 
-      // T0 无漏检预筛选：只要可能触发 Plan 2 或 Plan 3 的当日价格/换手条件，全部强制纳入 K 线拉取！
+      // T0 无漏检预筛选（覆盖标准与宽松模式候选）：
       const intradayRet =
         q.openPrice > 0 && q.latestPrice > 0 ? Math.log(q.latestPrice / q.openPrice) : 0;
       const bodyRatio =
         (q.latestPrice - q.openPrice) / (q.highPrice - q.lowPrice + 1e-8);
       const couldBePlan2 =
-        q.latestPrice >= 15.0 && intradayRet > 0.01 && intradayRet < 0.085;
+        q.latestPrice >= 10.0 && intradayRet > 0.002 && intradayRet < 0.095;
       const couldBePlan3 =
-        q.changePct >= 3.0 &&
-        bodyRatio >= 0.55 &&
-        q.turnoverRatePct >= 6.0 &&
-        q.turnoverRatePct <= 28.0;
+        q.changePct >= 2.0 &&
+        bodyRatio >= 0.30 &&
+        q.turnoverRatePct >= 3.5 &&
+        q.turnoverRatePct <= 35.0;
 
       if (couldBePlan2 || couldBePlan3) {
         t0StrictPriority.set(q.code, q);
@@ -1539,7 +2721,6 @@ export async function runNewHighHeteroScan(options?: {
   // 3b) 补充无方向偏误的同行业高流动性同业（无论当日涨跌！确保 industry_ret_10d 与 ind_counts >= 3 真实且无方向偏差）
   const selectedQuotes = new Map<string, QuickQuote>(t0StrictPriority);
 
-  // 按行业聚合所有活跃非ST股票（按成交额降序，不看当日涨跌）
   const peersByIndustry = new Map<string, QuickQuote[]>();
   for (const q of quotes.values()) {
     if (q.isSuspended || q.isSt) continue;
@@ -1552,7 +2733,6 @@ export async function runNewHighHeteroScan(options?: {
     arr.sort((a, b) => b.amountYuan - a.amountYuan);
   }
 
-  // 为所有存在 T0 候选的行业各补齐最多 8 只成交额头部同业
   for (const ind of activeIndustries) {
     const peers = peersByIndustry.get(ind) ?? [];
     let added = 0;
@@ -1565,7 +2745,6 @@ export async function runNewHighHeteroScan(options?: {
     }
   }
 
-  // 再按全市场流动性（amount >= 3亿 & circMv <= 300亿，按成交额降序，不看当日涨跌）填满剩余面板名额
   const sortedBaseByTurnover = [...baseEligibleQuotes].sort(
     (a, b) => b.quote.amountYuan - a.quote.amountYuan
   );
@@ -1576,7 +2755,7 @@ export async function runNewHighHeteroScan(options?: {
     }
   }
 
-  // 4. 并发拉取面板前复权日线（24 并发，~1.8-2.5 秒）
+  // 4. 并发拉取面板前复权日线（24 并发）
   const selectedList = Array.from(selectedQuotes.values());
   const stockInputs: Array<{ meta: StockSignalMeta; bars: DailyOhlcvBar[] }> = [];
   const klineConcurrency = 24;
@@ -1609,10 +2788,9 @@ export async function runNewHighHeteroScan(options?: {
 
   await Promise.all(Array.from({ length: klineConcurrency }, () => klineWorker()));
 
-  // 5. 构建完整截面信号面板（零前视偏差）
+  // 5. 构建完整截面信号面板（零前视偏差，含三档评分与命中标记）
   const panelRows = buildCrossSectionalSignalPanel(stockInputs);
 
-  // 确定最新真实交易日 asOfDate（取面板中出现频次最高的最新日期）
   const dateCounts = new Map<string, number>();
   for (const r of panelRows) {
     dateCounts.set(r.tradeDate, (dateCounts.get(r.tradeDate) ?? 0) + 1);
@@ -1622,116 +2800,7 @@ export async function runNewHighHeteroScan(options?: {
   const sampleStartDate = sortedDates.length > 0 ? sortedDates[0] : null;
   const sampleEndDate = sortedDates.length > 0 ? sortedDates[sortedDates.length - 1] : null;
 
-  // 6. 计算 Plan 2 & Plan 3 四口径 T+1 净期望与 t > 2.85 审计矩阵 + 逐条件漏斗诊断
-  const plan2Audit = buildPlanAuditBundle(panelRows, "sig_plan2", DEFAULT_FRICTION_COST);
-  const plan3Audit = buildPlanAuditBundle(panelRows, "sig_plan3", DEFAULT_FRICTION_COST);
-
-  let baseValidCnt = 0;
-  let p2Close10Cnt = 0;
-  let p2High10AnchorCnt = 0;
-  let p2AtrCnt = 0;
-  let p2OvernightCnt = 0;
-  let p2IntradayCnt = 0;
-  let p2ExcessCnt = 0;
-  let p2Price15Cnt = 0;
-  let p2AllSingleCnt = 0;
-  let p2ResonanceCnt = 0;
-
-  let p3WakeWinCnt = 0;
-  let p3PullbackCnt = 0;
-  let p3BreakoutCnt = 0;
-  let p3AllSingleCnt = 0;
-  let p3ResonanceCnt = 0;
-
-  // Batch 3B：方案二主引擎已全面切换为严格 shift(1) 突破前波动压缩（atr3[t-1]/atr10[t-1]），
-  // 保留 plan2Shift1AtrMatchCount / plan2Shift1AtrWithResonanceCount 指标与主漏斗一致以兼容前端展示。
-  for (const r of panelRows) {
-    if (!r.baseValid) continue;
-    baseValidCnt += 1;
-
-    // Plan 2 funnel (strict shift(1) ATR compression)
-    if (r.close10Prev !== null && r.close > r.close10Prev) {
-      p2Close10Cnt += 1;
-      if (r.high10Prev !== null && r.close >= 0.98 * r.high10Prev) {
-        p2High10AnchorCnt += 1;
-        if (r.atrCompressionRatio !== null && r.atrCompressionRatio < 0.75) {
-          p2AtrCnt += 1;
-          if (r.overnight3dSum !== null && r.overnight3dSum > 0.005) {
-            p2OvernightCnt += 1;
-            if (r.intradayRet !== null && r.intradayRet > 0.01 && r.intradayRet < 0.085) {
-              p2IntradayCnt += 1;
-              if (r.excessRet10d !== null && r.excessRet10d > 0.02) {
-                p2ExcessCnt += 1;
-                if (r.close >= 15.0) {
-                  p2Price15Cnt += 1;
-                  if (r.sigPlan2) {
-                    p2AllSingleCnt += 1;
-                    if (r.industryNewHigh10dCount >= INDUSTRY_RESONANCE_MIN_COUNT) {
-                      p2ResonanceCnt += 1;
-                    }
-                  }
-                }
-              }
-            }
-          }
-        }
-      }
-    }
-
-    // Plan 3 funnel
-    if (r.wakeInWindow) {
-      p3WakeWinCnt += 1;
-      if (r.healthyPullback) {
-        p3PullbackCnt += 1;
-        if (
-          r.high3Prev !== null &&
-          r.high10Prev !== null &&
-          r.close > r.high3Prev &&
-          r.close >= 0.99 * r.high10Prev
-        ) {
-          p3BreakoutCnt += 1;
-          if (r.sigPlan3) {
-            p3AllSingleCnt += 1;
-            if (r.industryNewHigh10dCount >= INDUSTRY_RESONANCE_MIN_COUNT) {
-              p3ResonanceCnt += 1;
-            }
-          }
-        }
-      }
-    }
-  }
-
-  const plan2Shift1AtrMatchCount = p2AllSingleCnt;
-  const plan2Shift1AtrWithResonanceCount = p2ResonanceCnt;
-
-  const plan2Funnel: FunnelStep[] = [
-    { step: "全量面板观测数", count: panelRows.length },
-    { step: "基础门 base_valid（非ST/次新≥60/额≥3亿/流值≤300亿/非一字）", count: baseValidCnt },
-    { step: "+ 收盘创10日新高 (close > close_10_prev)", count: p2Close10Cnt },
-    { step: "+ 站稳10日高点锚定区 (close ≥ 0.98 × high_10_prev)", count: p2High10AnchorCnt },
-    {
-      step: "+ 突破前波动压缩 ATR3(t-1)/ATR10(t-1) < 0.75（严格 shift(1)）",
-      count: p2AtrCnt,
-      note: "已严格 shift(1) 仅使用突破日之前的历史波动率，消除当日突破K线前视与放量自相矛盾",
-    },
-    { step: "+ 近3日隔夜收益 > +0.5%", count: p2OvernightCnt },
-    { step: "+ 日内温和阳线 (1% < intraday_ret < 8.5%)", count: p2IntradayCnt },
-    { step: "+ 10日跑赢行业 > +2%", count: p2ExcessCnt },
-    { step: "+ 中高价过滤 (close ≥ 15元)", count: p2Price15Cnt },
-    { step: "+ 量比 1.3x~3.2x（单股方案二命中）", count: p2AllSingleCnt },
-    { step: "+ 截面板块共振（同行业10日新高 ≥ 3家）", count: p2ResonanceCnt },
-  ];
-
-  const plan3Funnel: FunnelStep[] = [
-    { step: "基础门 base_valid", count: baseValidCnt },
-    { step: "+ t-4~t-2 存在放量长阳唤醒日 (wake_in_window)", count: p3WakeWinCnt },
-    { step: "+ 昨日缩量≤75%且守住MA10 (healthy_pullback)", count: p3PullbackCnt },
-    { step: "+ 创3日新高并穿透/逼近10日高点 (≥0.99×high10)", count: p3BreakoutCnt },
-    { step: "+ 涨幅≥3% & 实体≥55% & 二次放量 & 换手6~28%（单股方案三）", count: p3AllSingleCnt },
-    { step: "+ 截面板块共振（同行业10日新高 ≥ 3家）", count: p3ResonanceCnt },
-  ];
-
-  // 7. 提取 T0（最新交易日）截面行业共振榜与候选信号
+  // 6. 提取 T0（最新交易日）截面行业共振榜，并以真实达标行业数完成动态熔断（含 Level 1.5 结构性分化）判定
   const t0Rows = panelRows.filter((r) => r.tradeDate === asOfDate);
 
   const indSummaryMap = new Map<
@@ -1766,12 +2835,12 @@ export async function runNewHighHeteroScan(options?: {
         amountBillion: round2(r.amount / 1e8),
       });
     }
-    if (r.sigPlan2) cur.plan2Count += 1;
-    if (r.sigPlan3) cur.plan3Count += 1;
+    if (isRowMatchedByStrictness(r, "sig_plan2", "standard")) cur.plan2Count += 1;
+    if (isRowMatchedByStrictness(r, "sig_plan3", "standard")) cur.plan3Count += 1;
     indSummaryMap.set(r.industry, cur);
   }
 
-  const industryResonanceTop: IndustryResonanceSummary[] = Array.from(indSummaryMap.entries())
+  const allIndustrySummaries: IndustryResonanceSummary[] = Array.from(indSummaryMap.entries())
     .map(([industry, v]) => ({
       industry,
       newHigh10dCount: v.newHigh10dCount,
@@ -1791,22 +2860,76 @@ export async function runNewHighHeteroScan(options?: {
         return b.newHigh10dCount - a.newHigh10dCount;
       }
       return (b.industryRet10dPct ?? -999) - (a.industryRet10dPct ?? -999);
-    })
-    .slice(0, 15);
+    });
 
-  // 8. 对 T0 全部技术面命中的候选执行 P0-1 Fail-Closed 30日法定公告排雷（has_negative_event）
-  const t0SignalRows = t0Rows
-    .filter((r) => r.sigPlan2 || r.sigPlan3)
+  const resonantIndustryCount = allIndustrySummaries.filter((x) => x.passedResonanceGate).length;
+  const industryResonanceTop = allIndustrySummaries.slice(0, 15);
+
+  // 使用真实 10 日新高共振达标行业数完成动态熔断判定（含 Level 1.5 结构性分化）
+  const marketCircuit = evaluateMarketCircuitBreaker({
+    totalCatalog: baseMarketCircuit.totalCatalog,
+    totalActiveNonSt: baseMarketCircuit.totalActiveNonSt,
+    upCount: baseMarketCircuit.upCount,
+    downCount: baseMarketCircuit.downCount,
+    upRatioPct: baseMarketCircuit.upRatioPct,
+    medianReturnPct: baseMarketCircuit.medianReturnPct,
+    limitUpCount: baseMarketCircuit.limitUpCount,
+    limitDownCount: baseMarketCircuit.limitDownCount,
+    totalTurnoverBillion: baseMarketCircuit.totalTurnoverBillion,
+    resonantIndustryCount,
+  });
+
+  // 7. 汇集 T0 全部策略候选（覆盖严格/标准/宽松三档）+ 高共振行业核心标杆，统一执行 P0-1 Fail-Closed 排雷
+  const t0AllStrategyCandidates = t0Rows
+    .filter(
+      (r) =>
+        r.sigPlan2 ||
+        r.sigPlan3 ||
+        r.sigPlan2Standard ||
+        r.sigPlan3Standard ||
+        r.sigPlan2Loose ||
+        r.sigPlan3Loose
+    )
     .sort((a, b) => {
-      // 优先审核满足板块共振且超额收益最高的候选
       const aRes = a.industryNewHigh10dCount >= INDUSTRY_RESONANCE_MIN_COUNT ? 1 : 0;
       const bRes = b.industryNewHigh10dCount >= INDUSTRY_RESONANCE_MIN_COUNT ? 1 : 0;
       if (bRes !== aRes) return bRes - aRes;
+      const aScore = Math.max(a.plan2Score ?? 0, a.plan3Score ?? 0);
+      const bScore = Math.max(b.plan2Score ?? 0, b.plan3Score ?? 0);
+      if (bScore !== aScore) return bScore - aScore;
       return (b.excessRet10d ?? 0) - (a.excessRet10d ?? 0);
     })
-    .slice(0, 48);
+    .slice(0, 56);
 
-  const riskAuditCodes = t0SignalRows.map((r) => r.tsCode);
+  // 高共振行业核心标杆：每个达标行业最多取 2 只创 10 日新高且满足 baseValid 的核心领涨股（按成交额与超额排序）
+  const t0ResonanceLeaderRows: EnrichedSignalRow[] = [];
+  const leaderPerIndCount = new Map<string, number>();
+  const sortedT0Leaders = t0Rows
+    .filter(
+      (r) =>
+        r.baseValid &&
+        r.isNewHigh10d &&
+        r.industryNewHigh10dCount >= INDUSTRY_RESONANCE_MIN_COUNT
+    )
+    .sort((a, b) => {
+      if (b.industryNewHigh10dCount !== a.industryNewHigh10dCount) {
+        return b.industryNewHigh10dCount - a.industryNewHigh10dCount;
+      }
+      return b.amount - a.amount;
+    });
+  for (const r of sortedT0Leaders) {
+    if (t0ResonanceLeaderRows.length >= 16) break;
+    const cnt = leaderPerIndCount.get(r.industry) ?? 0;
+    if (cnt >= 2) continue;
+    leaderPerIndCount.set(r.industry, cnt + 1);
+    t0ResonanceLeaderRows.push(r);
+  }
+
+  const riskAuditCodeSet = new Set<string>();
+  for (const r of t0AllStrategyCandidates) riskAuditCodeSet.add(r.tsCode);
+  for (const r of t0ResonanceLeaderRows) riskAuditCodeSet.add(r.tsCode);
+  const riskAuditCodes = Array.from(riskAuditCodeSet).slice(0, 64);
+
   let riskMap = new Map<string, StockRiskAuditResult>();
   let riskCheckedAt = new Date().toISOString();
   let verifiedCleanCount = 0;
@@ -1826,18 +2949,46 @@ export async function runNewHighHeteroScan(options?: {
     sourceUnavailableCount = riskAudit.unavailableCount;
   }
 
-  const {
-    formalPlan2Signals,
-    formalPlan3Signals,
-    nearMissSingleStockSignals,
-    riskVetoedSignals,
-  } = classifyNewHighLiveSignals({
-    t0SignalRows,
-    riskMap,
-    riskCheckedAt,
-    indSummaryMap,
-    marketCircuit,
-  });
+  // 8. 一次性构建三档宽松度（strict / standard / loose）的回测审计、漏斗与实时标的池
+  const modes: StrategyStrictness[] = ["strict", "standard", "loose"];
+  const byStrictness = {} as Record<StrategyStrictness, StrictnessModeSnapshot>;
+  let strictShift1MatchCount = 0;
+  let strictShift1ResonanceCount = 0;
+
+  for (const mode of modes) {
+    const plan2Bundle = buildPlanAuditBundle(panelRows, "sig_plan2", DEFAULT_FRICTION_COST, mode);
+    const plan3Bundle = buildPlanAuditBundle(panelRows, "sig_plan3", DEFAULT_FRICTION_COST, mode);
+    const funnels = buildFunnelsForStrictness(panelRows, mode);
+    if (mode === "strict") {
+      strictShift1MatchCount = funnels.plan2AllSingleCnt;
+      strictShift1ResonanceCount = funnels.plan2ResonanceCnt;
+    }
+
+    const classified = classifyNewHighLiveSignals({
+      t0SignalRows: t0AllStrategyCandidates,
+      t0ResonanceLeaderRows,
+      strictness: mode,
+      riskMap,
+      riskCheckedAt,
+      indSummaryMap,
+      marketCircuit,
+    });
+
+    byStrictness[mode] = {
+      strictness: mode,
+      label: STRICTNESS_CONFIG[mode].label,
+      minScore: STRICTNESS_CONFIG[mode].minScore,
+      plan2: plan2Bundle,
+      plan3: plan3Bundle,
+      plan2Funnel: funnels.plan2Funnel,
+      plan3Funnel: funnels.plan3Funnel,
+      formalPlan2Signals: classified.formalPlan2Signals,
+      formalPlan3Signals: classified.formalPlan3Signals,
+      resonanceLeaderSignals: classified.resonanceLeaderSignals,
+      nearMissSingleStockSignals: classified.nearMissSingleStockSignals,
+      riskVetoedSignals: classified.riskVetoedSignals,
+    };
+  }
 
   const overallRiskStatus: "verified" | "partial_degraded" | "unavailable" =
     riskAuditCodes.length === 0
@@ -1848,22 +2999,36 @@ export async function runNewHighHeteroScan(options?: {
       ? "partial_degraded"
       : "unavailable";
 
+  const rollingHistoryMeta = await probeSupabaseRollingHistoryMeta({
+    actualTradingDays: sortedDates.length,
+    actualStockCoverage: stockInputs.length,
+    historySource: options?.historySource,
+  });
+
   const dataGaps: string[] = [
-    `在线面板覆盖：受 Serverless 单次 60 秒响应限制，历史 ${sortedDates.length} 日截面回测基于 ${stockInputs.length} 只高流动性活跃及同业标的（实时 T0 候选先过全市场 5,225 股零漏检初筛）；如需全市场 5,000 股 × 3~5 年含退市股的完全无幸存者偏差回测，建议结合本地离线全量日线库跑批。`,
-    "历史事件排雷边界：实时 T0 信号已强制通过 P0-1 近 30 日巨潮/东财双源法定公告 Fail-Closed 核验（含立案/警示函/减持/减值及不减持利好豁免）；但过去 105 个交易日的历史回测 K 线无法免费逐日回溯历史公告时点，历史回测未剔除历史当日突发利空。",
-    "执行口径差异警示：模板默认 `ret_t0c_to_t1c`（T日收盘买→T+1收盘卖）需在 14:55 盘尾发单，盘后无法按收盘价成交；且 `-6%` 截断为日线近似止损，无法覆盖 T+1 开盘跳空跌停。本模块已同步展示严格次日竞价 `ret_t1o_to_t2c`（剔除T+1一字涨停不可买）与不截断跳空口径对照。",
+    rollingHistoryMeta.note,
+    "历史事件排雷边界：实时 T0 信号与高共振核心标杆均已强制通过 P0-1 近 30 日巨潮/东财双源法定公告 Fail-Closed 核验；历史回测 K 线无法免费逐日回溯历史公告时点。",
+    "执行口径差异警示：模板默认 `ret_t0c_to_t1c`（T日收盘买→T+1收盘卖）需在 14:55 盘尾发单；本模块已同步展示严格次日竞价 `ret_t1o_to_t2c`（剔除 T+1 一字涨停不可买）与不截断跳空口径对照。",
+    "定性投研说明：标的卡片中的「炒作逻辑 / 预期差 / 存在的风险」默认由行业共振与真实行情特征模板生成，已预留 `researchThesis.source` 与前端手动编辑草稿接口，后续可无缝接入 AI 研报总结。",
   ];
 
-  if (marketCircuit.circuitBreakerLevel === 2) {
+  if (marketCircuit.circuitBreakerLevel === 1.5) {
     dataGaps.unshift(
-      `【全局熔断红线硬拦截】当前全市场触发 Level 2 熔断（${marketCircuit.breakerReason}），已强制清空方案二/方案三正式池（formal=0），所有合规候选仅降级至观察区供研究！`
+      `【Level 1.5 结构性分化】${marketCircuit.breakerReason}。已解耦风控与选股：保留标的池并挂接降级徽章，建议主线抱团试错总仓位 ≤ 20%。`
+    );
+  } else if (marketCircuit.circuitBreakerLevel === 2) {
+    dataGaps.unshift(
+      `【Level 2 系统性风控降级】${marketCircuit.breakerReason}。已解耦风控与选股：不再清空筛选列表，但在顶部与卡片挂接降级徽章（建议总仓位 0%，仅作复盘研究）。`
     );
   }
 
-  const report: NewHighAuditReport = {
+  const activeSnap = byStrictness[strictness];
+  const baseReport: NewHighAuditReport = {
     generatedAt: new Date().toISOString(),
     asOfDate,
     scanDurationMs: Date.now() - startedAt,
+    activeStrictness: strictness,
+    rollingHistoryMeta,
     universeStats: {
       totalCatalog: catalog.length,
       industryMapCoverage: industryMap.matchedCount,
@@ -1889,32 +3054,35 @@ export async function runNewHighHeteroScan(options?: {
       frictionCostBps: Math.round(DEFAULT_FRICTION_COST * 10_000),
       tStatHurdle: MULTIPLE_TESTING_T_HURDLE,
       minSamplesRequired: MIN_AUDIT_SAMPLE_SIZE,
-      plan2: plan2Audit,
-      plan3: plan3Audit,
-      plan2Funnel,
-      plan3Funnel,
-      plan2Shift1AtrMatchCount,
-      plan2Shift1AtrWithResonanceCount,
+      plan2: activeSnap.plan2,
+      plan3: activeSnap.plan3,
+      plan2Funnel: activeSnap.plan2Funnel,
+      plan3Funnel: activeSnap.plan3Funnel,
+      plan2Shift1AtrMatchCount: strictShift1MatchCount,
+      plan2Shift1AtrWithResonanceCount: strictShift1ResonanceCount,
     },
+    byStrictness,
     industryResonanceTop,
-    formalPlan2Signals,
-    formalPlan3Signals,
-    nearMissSingleStockSignals,
-    riskVetoedSignals,
+    formalPlan2Signals: activeSnap.formalPlan2Signals,
+    formalPlan3Signals: activeSnap.formalPlan3Signals,
+    resonanceLeaderSignals: activeSnap.resonanceLeaderSignals,
+    nearMissSingleStockSignals: activeSnap.nearMissSingleStockSignals,
+    riskVetoedSignals: activeSnap.riskVetoedSignals,
     dataSources: [
       "腾讯财经全市场 5,225 股实时快照（qt.gtimg.cn）",
       "腾讯财经前复权日线 + 换手率 + 成交额（proxy.finance.qq.com newfqkline qfq）",
       `东方财富官方 128 细分行业与 IPO 上市日期映射（5,225/5,225，更新于 ${industryMap.updatedAt.slice(0, 10)}）`,
       "P0-1 巨潮资讯 + 东方财富双源法定公告 30 日 Fail-Closed 风控守卫",
+      `Supabase 滚动历史快照预留接口（表 ${rollingHistoryMeta.tableName}，目标 ≥250 交易日 / 1 年全市场）`,
     ],
     dataGaps,
   };
 
   if (stockInputs.length > 0) {
     latestReportCache = {
-      report,
+      report: baseReport,
       expiresAtMs: Date.now() + REPORT_CACHE_TTL_MS,
     };
   }
-  return report;
+  return baseReport;
 }

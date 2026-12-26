@@ -1323,6 +1323,7 @@ test("Batch 3B: New-high Plan 2 strict shift(1) invariance & Level 2 breaker har
 
   const l2 = classifyNewHighLiveSignals({
     t0SignalRows: [cleanRow],
+    strictness: "strict",
     riskMap,
     riskCheckedAt: "2026-12-25T13:00:00.000Z",
     indSummaryMap,
@@ -1334,16 +1335,23 @@ test("Batch 3B: New-high Plan 2 strict shift(1) invariance & Level 2 breaker har
       upRatioPct: 14,
       medianReturnPct: -3.2,
       limitUpCount: 18,
-      limitDownCount: 45,
+      limitDownCount: 80,
+      limitDownRatioPct: 1.6,
+      resonantIndustryCount: 1,
       totalTurnoverBillion: 9000,
       circuitBreakerLevel: 2,
+      circuitStatusLabel: "Level 2 · 系统性风险降级",
+      positionCapPct: 0,
+      positionAdvice: "系统性恐慌降级（建议总仓位 0%）",
       breakerReason: "Level 2 极端弱势",
     },
   });
-  assert.equal(l2.formalPlan2Signals.length, 0);
-  assert.equal(l2.formalPlan3Signals.length, 0);
-  assert.equal(l2.nearMissSingleStockSignals.length, 1);
-  assert.ok(l2.nearMissSingleStockSignals[0].triggerReasons[0].includes("Level 2 熔断硬拦截"));
+  // V2.3 熔断与选股解耦：不清空筛选列表，改由卡片级风控降级徽章提示控仓 0%
+  assert.equal(l2.formalPlan2Signals.length, 1);
+  assert.equal(l2.formalPlan3Signals.length, 1);
+  assert.equal(l2.formalPlan2Signals[0].circuitRiskBadge.level, 2);
+  assert.equal(l2.formalPlan2Signals[0].circuitRiskBadge.degraded, true);
+  assert.equal(l2.formalPlan2Signals[0].circuitRiskBadge.positionCapPct, 0);
 });
 
 // =========================================================================

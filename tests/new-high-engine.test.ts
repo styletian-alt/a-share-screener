@@ -3,13 +3,18 @@ import assert from "node:assert/strict";
 import {
   auditBacktestMetrics,
   buildCrossSectionalSignalPanel,
+  buildNewHighCardTradePlan,
+  classifyNewHighLiveSignals,
+  classifySampleConfidence,
   computeAtrSeries,
+  evaluateMarketCircuitBreaker,
   generateSignalsForStockBars,
   studentTTwoSidedPValue,
   type DailyOhlcvBar,
   type EnrichedSignalRow,
   type StockSignalMeta,
 } from "@/lib/research/new-high-engine";
+import type { StockRiskAuditResult } from "@/lib/research/risk-guard";
 
 function makeDates(count: number): string[] {
   const out: string[] = [];
@@ -329,4 +334,379 @@ test("4. 截面板块共振(>=3)硬约束、样本不足(<30)拦截、T+1一字�
   assert.equal(strictAudit.excludedUntradableCount, 2);
   assert.equal(strictAudit.maxDrawdownSingle, -0.1225, "不截断口径必须完整暴露 -12% 跳空 + 0.25% 摩擦");
   assert.ok((strictAudit.netEvPerTrade ?? 0) < (clippedAudit.netEvPerTrade ?? 0));
+});
+
+test("5. 动态跌停占比熔断与新增 Level 1.5 结构性分化状态判定", () => {
+  // 5a) 仅 18 家跌停但占 5000 股比例 0.36% (<1.5%) 且上涨占比 48% -> Level 0 正常（旧绝对15家红线已移除）
+  const normal = evaluateMarketCircuitBreaker({
+    totalCatalog: 5225,
+    totalActiveNonSt: 5000,
+    upCount: 2400,
+    downCount: 2500,
+    upRatioPct: 48,
+    medianReturnPct: -0.2,
+    limitUpCount: 55,
+    limitDownCount: 18,
+    totalTurnoverBillion: 13500,
+    resonantIndustryCount: 4,
+  });
+  assert.equal(normal.circuitBreakerLevel, 0);
+  assert.equal(normal.limitDownRatioPct, 0.36);
+
+  // 5b) 全市场上涨占比 16% (<20%) 但存在 4 个行业 10 日新高家数达标 (>=3) 且未触及 1.5% 跌停恐慌 -> Level 1.5 结构性分化
+  const level15 = evaluateMarketCircuitBreaker({
+    totalCatalog: 5225,
+    totalActiveNonSt: 5000,
+    upCount: 800,
+    downCount: 4100,
+    upRatioPct: 16,
+    medianReturnPct: -1.8,
+    limitUpCount: 42,
+    limitDownCount: 30, // 0.60% < 1.5%
+    totalTurnoverBillion: 11200,
+    resonantIndustryCount: 4,
+  });
+  assert.equal(level15.circuitBreakerLevel, 1.5);
+  assert.equal(level15.positionCapPct, 20);
+  assert.ok(level15.positionAdvice.includes("主线抱团试错"));
+  assert.ok(level15.positionAdvice.includes("20%"));
+
+  // 5c) 动态跌停占比 >= 1.5%（80/5000=1.60%）且中位数 <= -3.0% -> Level 2 系统性风险降级
+  const level2Crash = evaluateMarketCircuitBreaker({
+    totalCatalog: 5225,
+    totalActiveNonSt: 5000,
+    upCount: 450,
+    downCount: 4500,
+    upRatioPct: 9,
+    medianReturnPct: -3.4,
+    limitUpCount: 12,
+    limitDownCount: 80,
+    totalTurnoverBillion: 9800,
+    resonantIndustryCount: 3,
+  });
+  assert.equal(level2Crash.circuitBreakerLevel, 2);
+  assert.equal(level2Crash.limitDownRatioPct, 1.6);
+  assert.equal(level2Crash.positionCapPct, 0);
+
+  // 5d) 上涨占比 < 20% 且达标行业 < 3 -> Level 2 普跌无主线
+  const level2NoMainline = evaluateMarketCircuitBreaker({
+    totalCatalog: 5225,
+    totalActiveNonSt: 5000,
+    upCount: 750,
+    downCount: 4200,
+    upRatioPct: 15,
+    medianReturnPct: -2.1,
+    limitUpCount: 15,
+    limitDownCount: 25,
+    totalTurnoverBillion: 8800,
+    resonantIndustryCount: 2,
+  });
+  assert.equal(level2NoMainline.circuitBreakerLevel, 2);
+  assert.equal(level2NoMainline.positionCapPct, 0);
+});
+
+test("6. 熔断与选股解耦：Level 1.5/2 不再清空合规列表，仅挂接卡片风控降级徽章（P0-1公告排雷仍严格拦截）", () => {
+  const cleanRow: EnrichedSignalRow = {
+    tsCode: "300888.SZ",
+    symbol: "300888",
+    name: "共振龙头",
+    board: "CYB",
+    industry: "通信设备",
+    tradeDate: "2026-12-25",
+    open: 21.5,
+    high: 22.4,
+    low: 21.4,
+    close: 22.3,
+    preClose: 21.4,
+    amount: 7.5e8,
+    turnoverRate: 11.5,
+    circMv: 120e8,
+    isSt: false,
+    listDays: 1000,
+    hasNegativeEvent: false,
+    pctChg: 0.042,
+    isOneWordLimit: false,
+    baseValid: true,
+    high3Prev: 21.6,
+    high7Prev: 21.7,
+    high10Prev: 21.8,
+    close10Prev: 21.4,
+    atr3: 0.5,
+    atr10: 1.2,
+    atrCompressionRatio: 0.42,
+    volMa5Prev: 4.0e8,
+    volumeRatio5d: 1.88,
+    overnightRet: 0.005,
+    intradayRet: 0.036,
+    overnight3dSum: 0.015,
+    stockRet10d: 0.09,
+    industryRet10d: 0.02,
+    excessRet10d: 0.07,
+    ma10: 20.9,
+    bodyRatio: 0.8,
+    wakeUpDay: false,
+    wakeInWindow: true,
+    healthyPullback: true,
+    isNewHigh3d: true,
+    isNewHigh7d: true,
+    isNewHigh10d: true,
+    sigPlan2: true,
+    sigPlan3: true,
+    plan2Score: 92,
+    plan3Score: 96,
+    sigPlan2Standard: true,
+    sigPlan3Standard: true,
+    sigPlan2Loose: true,
+    sigPlan3Loose: true,
+    industryNewHigh10dCount: 5,
+    retT0cToT1c: null,
+    retT1oToT2c: null,
+    t1IsOneWordLimitUp: false,
+  };
+
+  const vetoedRow: EnrichedSignalRow = {
+    ...cleanRow,
+    tsCode: "300999.SZ",
+    symbol: "300999",
+    name: "踩雷标的",
+  };
+
+  const riskMap = new Map<string, StockRiskAuditResult>([
+    [
+      "300888.SZ",
+      {
+        code: "300888.SZ",
+        status: "verified_clean",
+        riskCheckedAt: "2026-12-25T13:00:00.000Z",
+        riskEvents: [],
+      },
+    ],
+    [
+      "300999.SZ",
+      {
+        code: "300999.SZ",
+        status: "risk_vetoed",
+        riskCheckedAt: "2026-12-25T13:00:00.000Z",
+        riskEvents: [
+          {
+            title: "关于收到证监局警示函的公告",
+            category: "regulatory_enforcement",
+            categoryLabel: "监管立案/警示",
+            matchedKeyword: "警示函",
+            announcementDate: "2026-12-24",
+            pdfUrl: "https://static.cninfo.com.cn/test.pdf",
+          },
+        ],
+      },
+    ],
+  ]);
+
+  const l2Market = evaluateMarketCircuitBreaker({
+    totalCatalog: 5225,
+    totalActiveNonSt: 5000,
+    upCount: 450,
+    downCount: 4500,
+    upRatioPct: 9,
+    medianReturnPct: -3.5,
+    limitUpCount: 10,
+    limitDownCount: 85,
+    totalTurnoverBillion: 9200,
+    resonantIndustryCount: 1,
+  });
+  const res = classifyNewHighLiveSignals({
+    t0SignalRows: [cleanRow, vetoedRow],
+    strictness: "standard",
+    riskMap,
+    riskCheckedAt: "2026-12-25T13:00:00.000Z",
+    indSummaryMap: new Map([["通信设备", { samplePeerCount: 12 }]]),
+    marketCircuit: l2Market,
+  });
+
+  // 合规标的保留在正式优选池，不清空，并挂接 L2 降级徽章
+  assert.equal(res.formalPlan2Signals.length, 1);
+  assert.equal(res.formalPlan3Signals.length, 1);
+  assert.equal(res.formalPlan2Signals[0].circuitRiskBadge.level, 2);
+  assert.equal(res.formalPlan2Signals[0].circuitRiskBadge.degraded, true);
+  assert.equal(res.formalPlan2Signals[0].circuitRiskBadge.positionCapPct, 0);
+  // 公告踩雷标的仍严格被 P0-1 拦截至 riskVetoedSignals
+  assert.equal(res.riskVetoedSignals.length, 1);
+  assert.equal(res.riskVetoedSignals[0].code, "300999.SZ");
+});
+
+test("7. 三档宽松度与加权评分制：ATR/实体/换手转为加权项后标准模式 (>=70) 有效释放样本量", () => {
+  // 7a) 方案二：前 10 日温和波动、突破前 ATR3/ATR10 ≈ 0.85（>0.75，严格模式拦截但标准模式加权分>=70应放行！）
+  const bars = makePlan2BaseBars().map((b, i) =>
+    i === 10 || i === 11
+      ? { ...b, high: b.open + 1.15, low: b.open - 0.55 }
+      : b
+  );
+  const indRetMap = new Map<string, number>([[bars[12].tradeDate, 0.01]]);
+  const rows = generateSignalsForStockBars(bars, DEFAULT_META, indRetMap);
+  const r12 = rows[12];
+  assert.ok(
+    r12.atrCompressionRatio !== null && r12.atrCompressionRatio >= 0.75,
+    `Expected ATR ratio >= 0.75, got ${r12.atrCompressionRatio}`
+  );
+  assert.equal(r12.sigPlan2, false, "严格模式仍拦截 ATR3/ATR10 >= 0.75");
+  assert.ok((r12.plan2Score ?? 0) >= 70, `标准模式加权分应 >=70，实际 ${r12.plan2Score}`);
+  assert.equal(r12.sigPlan2Standard, true, "标准模式（加权评分>=70）应允许该优质新高入池");
+
+  // 7b) 方案三：实体占比 0.45 (<0.55) 且换手率 4.5% (<6%)，严格模式拦截，标准模式加权分>=70应放行
+  const dates = makeDates(16);
+  const specs: Array<[number, number, number, number, number, number]> = [
+    [18.0, 18.4, 17.7, 18.0, 3.5, 5.0],
+    [18.0, 18.3, 17.8, 18.1, 3.6, 5.2],
+    [18.1, 18.4, 17.9, 18.2, 3.4, 5.0],
+    [18.2, 18.5, 18.0, 18.3, 3.5, 5.1],
+    [18.3, 18.6, 18.1, 18.4, 3.6, 5.2],
+    [18.4, 18.6, 18.2, 18.5, 3.5, 5.1],
+    [18.5, 18.7, 18.3, 18.5, 3.6, 5.2],
+    [18.5, 18.8, 18.3, 18.6, 3.5, 5.0],
+    [18.6, 18.8, 18.4, 18.6, 3.6, 5.1],
+    [18.6, 18.9, 18.4, 18.7, 3.5, 5.0],
+    [18.8, 20.4, 18.75, 20.2, 8.0, 14.5],
+    [20.1, 20.3, 19.6, 19.9, 5.6, 10.0],
+    [19.8, 20.0, 19.4, 19.7, 4.2, 7.5],
+    // idx=13: bodyRatio = (20.6 - 20.15) / (20.9 - 19.9) = 0.45 (<0.55), turnover = 4.5% (<6%)
+    [20.15, 20.9, 19.9, 20.6, 6.8, 4.5],
+    [20.8, 21.5, 20.6, 21.3, 7.5, 8.5],
+    [21.4, 22.1, 21.1, 21.9, 7.2, 8.0],
+  ];
+  const p3Bars: DailyOhlcvBar[] = specs.map(([open, high, low, close, amtYi, tr], idx) => ({
+    tradeDate: dates[idx],
+    open,
+    high,
+    low,
+    close,
+    preClose: idx > 0 ? specs[idx - 1][3] : open,
+    amount: amtYi * 1e8,
+    turnoverRate: tr,
+    circMv: 90 * 1e8,
+    hasNegativeEvent: false,
+  }));
+  const p3Rows = generateSignalsForStockBars(p3Bars, DEFAULT_META);
+  assert.equal(p3Rows[13].sigPlan3, false, "严格模式拦截实体<55%及换手<6%");
+  assert.ok((p3Rows[13].plan3Score ?? 0) >= 70, `方案三加权分应>=70，实际 ${p3Rows[13].plan3Score}`);
+  assert.equal(p3Rows[13].sigPlan3Standard, true, "标准模式应放行该二阶新高标的");
+
+  // 7c) 样本置信度分层标签核验
+  assert.equal(classifySampleConfidence(65).level, "high");
+  assert.equal(classifySampleConfidence(35).level, "medium");
+  assert.equal(classifySampleConfidence(20).level, "low");
+  assert.equal(classifySampleConfidence(5).level, "insufficient");
+});
+
+test("8. 优选标的卡片 8 大字段（交易锚点与投研逻辑）完整生成且无 NaN", () => {
+  const sampleRow: EnrichedSignalRow = {
+    tsCode: "300888.SZ",
+    symbol: "300888",
+    name: "测试主升",
+    board: "CYB",
+    industry: "通信设备",
+    tradeDate: "2026-12-25",
+    open: 21.5,
+    high: 22.4,
+    low: 21.4,
+    close: 22.3,
+    preClose: 21.4,
+    amount: 7.5e8,
+    turnoverRate: 11.5,
+    circMv: 120e8,
+    isSt: false,
+    listDays: 1000,
+    hasNegativeEvent: false,
+    pctChg: 0.042,
+    isOneWordLimit: false,
+    baseValid: true,
+    high3Prev: 21.6,
+    high7Prev: 21.7,
+    high10Prev: 21.8,
+    close10Prev: 21.4,
+    atr3: 0.5,
+    atr10: 1.2,
+    atrCompressionRatio: 0.42,
+    volMa5Prev: 4.0e8,
+    volumeRatio5d: 1.88,
+    overnightRet: 0.005,
+    intradayRet: 0.036,
+    overnight3dSum: 0.015,
+    stockRet10d: 0.09,
+    industryRet10d: 0.02,
+    excessRet10d: 0.07,
+    ma10: 21.4,
+    bodyRatio: 0.8,
+    wakeUpDay: false,
+    wakeInWindow: true,
+    healthyPullback: true,
+    isNewHigh3d: true,
+    isNewHigh7d: true,
+    isNewHigh10d: true,
+    sigPlan2: true,
+    sigPlan3: false,
+    plan2Score: 90,
+    plan3Score: 60,
+    sigPlan2Standard: true,
+    sigPlan3Standard: false,
+    industryNewHigh10dCount: 4,
+    retT0cToT1c: null,
+    retT1oToT2c: null,
+    t1IsOneWordLimitUp: false,
+  };
+
+  const tp = buildNewHighCardTradePlan(sampleRow, "plan2");
+  assert.ok(tp.buyZoneLow <= sampleRow.close && sampleRow.close <= tp.buyZoneHigh);
+  assert.ok(tp.chaseAbortPrice > tp.buyZoneHigh);
+  assert.equal(tp.hardStopLossPrice, Math.round(sampleRow.close * 0.94 * 100) / 100);
+  assert.ok(tp.stopLossPrice >= tp.hardStopLossPrice && tp.stopLossPrice < sampleRow.close);
+  assert.ok(tp.takeProfitPartialPrice > sampleRow.close);
+  assert.ok(tp.takeProfitTargetPrice > tp.takeProfitPartialPrice);
+  assert.ok(Number.isFinite(tp.payoffRatio) && tp.payoffRatio > 1);
+  assert.ok(tp.holdingHorizon.length > 0);
+
+  // 极端损坏价格输入不产生 NaN
+  const weirdPlan = buildNewHighCardTradePlan(
+    { ...sampleRow, close: 0, atr3: Number.NaN, ma10: Number.NaN },
+    "plan3"
+  );
+  assert.ok(Number.isFinite(weirdPlan.payoffRatio));
+  assert.ok(Number.isFinite(weirdPlan.stopLossPrice));
+
+  // 通过 classifyNewHighLiveSignals 检查完整 8 字段投研逻辑与预留可编辑标记
+  const live = classifyNewHighLiveSignals({
+    t0SignalRows: [sampleRow],
+    strictness: "standard",
+    riskMap: new Map([
+      [
+        "300888.SZ",
+        {
+          code: "300888.SZ",
+          status: "verified_clean",
+          riskCheckedAt: "2026-12-25T13:00:00.000Z",
+          riskEvents: [],
+        },
+      ],
+    ]),
+    riskCheckedAt: "2026-12-25T13:00:00.000Z",
+    indSummaryMap: new Map([["通信设备", { samplePeerCount: 10 }]]),
+    marketCircuit: evaluateMarketCircuitBreaker({
+      totalCatalog: 5225,
+      totalActiveNonSt: 5000,
+      upCount: 3000,
+      downCount: 1900,
+      upRatioPct: 60,
+      medianReturnPct: 0.6,
+      limitUpCount: 65,
+      limitDownCount: 3,
+      totalTurnoverBillion: 14000,
+      resonantIndustryCount: 5,
+    }),
+  });
+  const card = live.formalPlan2Signals[0];
+  assert.ok(card);
+  assert.equal(card.researchThesis.source, "rule_template");
+  assert.equal(card.researchThesis.editable, true);
+  assert.ok(card.researchThesis.recommendReason.includes("综合评分"));
+  assert.ok(card.researchThesis.hypeLogic.includes("通信设备"));
+  assert.ok(card.researchThesis.expectationGap.length > 10);
+  assert.ok(card.researchThesis.riskFactors.includes("P0-1"));
 });
