@@ -61,8 +61,22 @@ export interface StockItem {
   turnoverRate: number | null;
   /** 股息率（%，官方公开快照未返回时为 null） */
   dividendYield: number | null;
-  /** 净资产收益率 ROE（%，批量快照未返回时为 null） */
+  /** 净资产收益率 ROE（%，优先财报加权 ROE，降级时可由 PB/PE(TTM) 回填） */
   roe: number | null;
+  /** ROE 数据来源标识 */
+  roeSource?: "ths" | "eastmoney" | "derived_pb_pe" | null;
+  /** ROE 财报期标签（如 2025年报 / 2026三季报 / TTM估算） */
+  roeReportPeriod?: string | null;
+  /** 隐含股息支付率（% = 股息率 TTM × PE(TTM)），辅助识别高派息不可持续陷阱 */
+  payoutRatioPct?: number | null;
+  /** 近 5 年实际现金分红年度数（0~5），反映分红连续稳定性 */
+  consecutiveDividendYears?: number | null;
+  /** 红利质量轻量标签（如 稳健红利 / 周期高息 / 派息偏高 / 偶发分红） */
+  dividendQualityTag?: string | null;
+  /** 红利质量状态色阶 */
+  dividendQualityTone?: "ok" | "caution" | "warn" | "neutral";
+  /** 红利质量详细说明（悬停提示） */
+  dividendQualityNote?: string | null;
   /** 近5日收盘走势（用于 Sparkline 迷你图，无历史数据时为空数组） */
   sparkline5d: number[];
   /** 是否 ST / *ST 风险警示股 */
@@ -141,6 +155,8 @@ export interface DataSourceMeta {
   thsEnvConfigured: boolean;
   /** 接口耗时（毫秒） */
   latencyMs?: number;
+  /** 是否命中服务端短周期/休市快照缓存 */
+  cached?: boolean;
 }
 
 export interface StockListResponse {

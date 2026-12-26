@@ -56,6 +56,14 @@ import {
 } from "@/lib/research/new-high-engine";
 import type { ResearchStockProfile } from "@/lib/research/universe";
 import {
+  classifyDividendSector,
+  computeImpliedPayoutRatioPct,
+  deriveTtmRoeFromPbPe,
+  enrichStockDividendQuality,
+  evaluateDividendQuality,
+} from "@/lib/data/dividend-quality";
+import { buildFreezeDraftFromHighDividend } from "@/lib/research/archive-store";
+import {
   computeArchiveLiveTrackingFromBars,
   type ArchiveTrackRequestItem,
 } from "@/lib/research/archive-tracker";
@@ -1468,4 +1476,117 @@ test("Archive expected-vs-actual tracker enforces T+1 buy rules, T+2 take-profit
   );
   assert.equal(corrupted.buyTriggered, false);
   assertNoNaN(corrupted);
+});
+
+test("High-dividend polish: sector classifier, ROE fallback, dividend trap detection & watch-pool freeze draft", () => {
+  // 1) 四大行业快捷分类覆盖蓝筹池与 128 官方行业
+  assert.equal(classifyDividendSector("银行"), "finance");
+  assert.equal(classifyDividendSector("保险Ⅱ"), "finance");
+  assert.equal(classifyDividendSector("煤炭开采"), "energy");
+  assert.equal(classifyDividendSector("石油石化"), "energy");
+  assert.equal(classifyDividendSector("白色家电"), "consumer");
+  assert.equal(classifyDividendSector("白酒饮料"), "consumer");
+  assert.equal(classifyDividendSector("公用事业"), "utility");
+  assert.equal(classifyDividendSector("铁路公路"), "utility");
+  assert.equal(classifyDividendSector("航运港口"), "utility");
+  assert.equal(classifyDividendSector("半导体"), "other");
+
+  // 2) PB/PE(TTM) ROE 恒等式回填与异常边界防护
+  assert.equal(deriveTtmRoeFromPbPe(6.2, 0.62), 10);
+  assert.equal(deriveTtmRoeFromPbPe(13.8, 2.02), 14.6);
+  assert.equal(deriveTtmRoeFromPbPe(-5, 1.2), null);
+  assert.equal(deriveTtmRoeFromPbPe(0, 1.2), null);
+  assert.equal(deriveTtmRoeFromPbPe(Number.NaN, 1.2), null);
+
+  // 3) 隐含支付率与红利质量标签（识别一次性高派息/周期陷阱 vs 稳健红利）
+  assert.equal(computeImpliedPayoutRatioPct(4.89, 6.2), 30);
+  const stableBank = evaluateDividendQuality({
+    industry: "银行",
+    dividendYield: 5.05,
+    peTtm: 6.7,
+    roe: 14.4,
+    consecutiveDividendYears: 5,
+  });
+  assert.equal(stableBank.tone, "ok");
+  assert.ok(stableBank.tag?.includes("稳健"));
+
+  const payoutTrap = evaluateDividendQuality({
+    industry: "银行",
+    dividendYield: 9.0,
+    peTtm: 12.0, // payout 108% > 95%
+    roe: 10.0,
+    consecutiveDividendYears: 4,
+  });
+  assert.equal(payoutTrap.tone, "warn");
+  assert.equal(payoutTrap.tag, "派息偏高");
+
+  const oneOffTrap = evaluateDividendQuality({
+    industry: "家电",
+    dividendYield: 5.2,
+    peTtm: 10.0,
+    roe: 12.0,
+    consecutiveDividendYears: 1,
+  });
+  assert.equal(oneOffTrap.tone, "warn");
+  assert.equal(oneOffTrap.tag, "偶发分红");
+
+  const cyclicalHighPayout = evaluateDividendQuality({
+    industry: "煤炭开采",
+    dividendYield: 6.5,
+    peTtm: 13.5, // payout 88% > 80%
+    roe: 14.0,
+    consecutiveDividendYears: 5,
+  });
+  assert.equal(cyclicalHighPayout.tone, "warn");
+  assert.equal(cyclicalHighPayout.tag, "周期高派息");
+
+  const cyclicalNormal = evaluateDividendQuality({
+    industry: "煤炭能源",
+    dividendYield: 5.4,
+    peTtm: 13.0, // payout 70%
+    roe: 14.6,
+    consecutiveDividendYears: 5,
+  });
+  assert.equal(cyclicalNormal.tone, "caution");
+  assert.equal(cyclicalNormal.tag, "周期红利");
+
+  // 4) enrichStockDividendQuality 自动回填缺失 ROE 并写入红利质量字段
+  const enriched = enrichStockDividendQuality({
+    code: "601398.SH",
+    symbol: "601398",
+    name: "工商银行",
+    pinyin: "gsyh",
+    board: "MAIN_SH",
+    industry: "银行",
+    latestPrice: 6.38,
+    changeAmount: 0.08,
+    changePct: 1.27,
+    amplitude: 1.43,
+    high52w: 6.62,
+    low52w: 4.86,
+    turnoverAmount: 24.5,
+    marketCap: 22738.7,
+    peTtm: 6.2,
+    pb: 0.62,
+    turnoverRate: 0.14,
+    dividendYield: 4.89,
+    roe: null,
+    sparkline5d: [6.22, 6.25, 6.28, 6.3, 6.38],
+    isSt: false,
+    isSuspended: false,
+  });
+  assert.equal(enriched.roe, 10);
+  assert.equal(enriched.roeSource, "derived_pb_pe");
+  assert.equal(enriched.payoutRatioPct, 30);
+  assert.equal(enriched.dividendQualityTone, "ok");
+
+  // 5) buildFreezeDraftFromHighDividend 准确生成「条件观察池」冻结草稿（含现价/股息率/52周锚点，无 NaN）
+  const draft = buildFreezeDraftFromHighDividend(enriched, { scanDate: "2026-12-26" });
+  assert.equal(draft.pool, "conditional");
+  assert.equal(draft.systemId, "value-reval");
+  assert.equal(draft.stockCode, "601398.SH");
+  assert.equal(draft.tradePlan.latestClose, 6.38);
+  assert.ok(draft.coreThesis.includes("4.89%"));
+  assert.ok(draft.coreThesis.includes("52周分位"));
+  assertNoNaN(draft);
 });

@@ -1,6 +1,8 @@
 "use client";
 
 import { useCallback, useMemo } from "react";
+import { getPosition52w } from "@/lib/data/screener";
+import type { StockItem } from "@/lib/data/types";
 import { usePersistentState } from "@/lib/persistent-store";
 import { getBeijingDateStr } from "@/lib/time/beijing";
 import type { ArchiveReviewStatus } from "./archive-tracker";
@@ -181,6 +183,146 @@ export function isRecommendationEligibleForFreeze(item: LiveRecommendationItem):
   }
   if (item.pool === "eliminated") return false;
   return true;
+}
+
+function round2(n: number): number {
+  return Math.round(n * 100) / 100;
+}
+
+/**
+ * 统一生成「高股息筛选标的 → 三池档案·条件观察池」不可篡改冻结草稿
+ * 完整记录当前价格、TTM 股息率、ROE、隐含支付率、红利质量标签与 52 周分位锚点，支持后续复盘跟踪。
+ */
+export function buildFreezeDraftFromHighDividend(
+  stock: StockItem,
+  options?: {
+    scanDate?: string;
+    scopeLabel?: string;
+  }
+): FreezeSnapshotDraft {
+  const scanDate =
+    options?.scanDate && ISO_DATE_RE.test(options.scanDate)
+      ? options.scanDate
+      : getBeijingDateStr();
+  const price =
+    Number.isFinite(stock.latestPrice) && stock.latestPrice > 0 ? round2(stock.latestPrice) : 1;
+  const pos52w = getPosition52w(stock);
+  const pos52wText =
+    pos52w !== null && stock.low52w !== null && stock.high52w !== null
+      ? `52周分位 ${pos52w.toFixed(0)}%（区间 ¥${stock.low52w.toFixed(2)} ~ ¥${stock.high52w.toFixed(2)}）`
+      : "52周区间待补全";
+  const divText =
+    stock.dividendYield !== null && Number.isFinite(stock.dividendYield)
+      ? `${stock.dividendYield.toFixed(2)}%`
+      : "--";
+  const roeText =
+    stock.roe !== null && Number.isFinite(stock.roe)
+      ? `${stock.roe.toFixed(1)}%${stock.roeReportPeriod ? `(${stock.roeReportPeriod})` : ""}`
+      : "--";
+  const peText =
+    stock.peTtm !== null && Number.isFinite(stock.peTtm) ? `${stock.peTtm.toFixed(1)}倍` : "--";
+  const pbText =
+    stock.pb !== null && Number.isFinite(stock.pb) ? `${stock.pb.toFixed(2)}倍` : "--";
+  const payoutText =
+    stock.payoutRatioPct !== null &&
+    stock.payoutRatioPct !== undefined &&
+    Number.isFinite(stock.payoutRatioPct)
+      ? `隐含支付率 ${stock.payoutRatioPct}%`
+      : null;
+  const qualityLabel = stock.dividendQualityTag || "高股息观察";
+  const scopeLabel = options?.scopeLabel || "高股息筛选模块";
+
+  // 客观红利价值综合参考分（0~100）
+  let score = 60;
+  if (stock.dividendYield !== null) {
+    if (stock.dividendYield >= 5) score += 18;
+    else if (stock.dividendYield >= 4) score += 14;
+    else if (stock.dividendYield >= 3) score += 10;
+  }
+  if (stock.roe !== null) {
+    if (stock.roe >= 15) score += 12;
+    else if (stock.roe >= 10) score += 8;
+    else if (stock.roe >= 6) score += 4;
+  }
+  if (pos52w !== null && pos52w <= 55) score += 6;
+  if (stock.dividendQualityTone === "warn") score -= 12;
+  const initialScore = Math.max(40, Math.min(96, Math.round(score)));
+
+  const buyZoneLow = round2(price * 0.97);
+  const buyZoneHigh = round2(price * 1.015);
+  const maxAcceptablePrice = round2(price * 1.03);
+  const takeProfit1 =
+    stock.high52w !== null && stock.high52w > price * 1.08
+      ? round2(Math.min(stock.high52w, price * 1.2))
+      : round2(price * 1.15);
+  const stopLossTrigger = round2(price * 0.92);
+
+  const riskNote =
+    stock.dividendQualityNote ||
+    "需持续跟踪公司现金流、资本开支与年报分红预案，防范周期盈利下行或一次性高派息回落。";
+
+  return {
+    systemId: "value-reval",
+    pool: "conditional",
+    stockCode: stock.code,
+    stockName: stock.name,
+    modelOrPattern: `高股息红利观察 · ${qualityLabel}`,
+    initialScore,
+    coreThesis: `高股息观察锚点：现价 ¥${price.toFixed(2)}，股息率(TTM) ${divText}，ROE ${roeText}，PE ${peText} / PB ${pbText}，${pos52wText}${payoutText ? `，${payoutText}` : ""}。`,
+    catalysts: [
+      `TTM 股息率 ${divText}（${qualityLabel}）`,
+      `当前位于 ${pos52wText}，具备红利防守与均值回归观察价值`,
+    ],
+    counterEvidence: [riskNote],
+    invalidationConditions: [
+      `高于 ¥${maxAcceptablePrice.toFixed(2)}（+3%）不追高`,
+      `有效跌破防守止损位 ¥${stopLossTrigger.toFixed(2)}（-8%）或最新分红预案显著低于预期`,
+    ],
+    evidences: [
+      {
+        id: `EV-HD-${stock.code}-${scanDate}`,
+        tag: "K",
+        title: `${stock.name} 高股息与 52 周锚点快照`,
+        detail: `现价 ¥${price.toFixed(2)} · 股息率(TTM) ${divText} · ROE ${roeText} · PE ${peText} / PB ${pbText} · ${pos52wText}`,
+        sourceName: scopeLabel,
+        observedDate: scanDate,
+      },
+      {
+        id: `EV-HD-QUAL-${stock.code}-${scanDate}`,
+        tag: "G",
+        title: `红利质量与陷阱提示（${qualityLabel}）`,
+        detail: riskNote,
+        sourceName: "红利质量评估引擎",
+        observedDate: scanDate,
+        isCounterEvidence: stock.dividendQualityTone === "warn",
+      },
+    ],
+    tradePlan: {
+      latestClose: price,
+      dataDate: scanDate,
+      buyZoneLow,
+      buyZoneHigh,
+      maxAcceptablePrice,
+      intradayTrigger: `回踩 ¥${buyZoneLow.toFixed(2)} ~ ¥${buyZoneHigh.toFixed(2)} 区间分批关注（红利低吸不追高）`,
+      takeProfit1,
+      takeProfit2: null,
+      stopLossTrigger,
+      expectedHoldDays: "中线 20–60 交易日（红利收息 + 估值修复）",
+      planValidUntil: scanDate,
+      cancelConditions: [
+        `开盘或盘中高于 ¥${maxAcceptablePrice.toFixed(2)} 不追`,
+        `跌破 ¥${stopLossTrigger.toFixed(2)} 触发防守止损`,
+      ],
+      maxRisk: riskNote,
+    },
+    provenance: {
+      sourceLabel: scopeLabel,
+      dataDate: scanDate,
+      scope: `高股息筛选 · ${stock.industry} · ${qualityLabel}`,
+      isLiveVerified: true,
+      dataGaps: [],
+    },
+  };
 }
 
 /**

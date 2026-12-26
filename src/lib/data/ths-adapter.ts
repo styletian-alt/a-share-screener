@@ -1,5 +1,7 @@
 import { getBeijingClockParts } from "@/lib/time/beijing";
+import { getAShareMarketSessionStatus } from "@/lib/research/full-market-guard";
 import { MOCK_SNAPSHOT_ISO, MOCK_SNAPSHOT_LABEL, MOCK_STOCKS } from "./mock-stocks";
+import { enrichStocksWithPublicFinancials } from "./public-financials";
 import {
   FUYAO_DEFAULT_BASE_URL,
   FUYAO_HISTORICAL_BATCH_PATH,
@@ -55,6 +57,22 @@ interface HistoryStatsCacheEntry {
 let cachedTokenEntry: TokenCacheEntry | null = null;
 const historyStatsCache = new Map<string, HistoryStatsCacheEntry>();
 const HISTORY_CACHE_TTL_MS = 6 * 60 * 60 * 1000;
+
+interface StocksSnapshotCacheEntry {
+  data: StockListResponse;
+  expiresAtMs: number;
+}
+
+const stocksSnapshotCache = new Map<string, StocksSnapshotCacheEntry>();
+const SNAPSHOT_CACHE_TRADING_TTL_MS = 45 * 1000; // 交易时段短周期缓存 45 秒
+const SNAPSHOT_CACHE_CLOSED_TTL_MS = 15 * 60 * 1000; // 休市时段复用缓存 15 分钟
+const THS_FAST_FAIL_COOLDOWN_MS = 3 * 60 * 1000; // 同花顺超时后 3 分钟内直接走公开行情，避免反复卡顿
+let thsFastFailUntilMs = 0;
+
+export function clearStocksSnapshotCacheForTest(): void {
+  stocksSnapshotCache.clear();
+  thsFastFailUntilMs = 0;
+}
 
 interface PublicQuoteSupplement {
   code: string;
@@ -174,7 +192,7 @@ async function fetchPublicLiveQuotes(
 /**
  * 公开前复权日 K 补齐 52 周高低点与近 5 日迷你走势（6 小时进程内缓存，不阻塞主行情）
  */
-async function fetchPublicHistoryStats(
+export async function fetchPublicHistoryStats(
   codes: string[],
   timeoutMs = 4500
 ): Promise<Map<string, HistoryStatsCacheEntry>> {
@@ -1154,7 +1172,7 @@ function buildAuthHeaders(
 
 export async function fetchFromThsApi(
   override?: ThsOverrideInput,
-  options?: { stockCodes?: string[] }
+  options?: { stockCodes?: string[]; timeoutMsOverride?: number }
 ): Promise<{
   items: StockItem[];
   sampleKeys: string[];
@@ -1164,11 +1182,15 @@ export async function fetchFromThsApi(
   partialNotice: string | null;
 }> {
   const baseCfg = readThsServerConfig();
-  const { config, enforceAllowlist } = buildEffectiveConfig(
+  const { config: rawConfig, enforceAllowlist } = buildEffectiveConfig(
     baseCfg,
     override,
     options?.stockCodes
   );
+  const config =
+    options?.timeoutMsOverride && options.timeoutMsOverride > 0
+      ? { ...rawConfig, timeoutMs: Math.min(rawConfig.timeoutMs, options.timeoutMsOverride) }
+      : rawConfig;
 
   // 1) 官方同花顺金融数据服务（fuyao.aicubes.cn）专属路径
   if (config.authMode === "fuyao") {
@@ -1280,6 +1302,7 @@ export async function getStocksSnapshot(options?: {
   override?: ThsOverrideInput;
   stockCodes?: string[];
   allowMockFallback?: boolean;
+  bypassCache?: boolean;
 }): Promise<StockListResponse> {
   const envCfg = readThsServerConfig();
   const thsEnvConfigured = isThsConfigReady(envCfg);
@@ -1303,6 +1326,7 @@ export async function getStocksSnapshot(options?: {
     };
   }
 
+  const hasOverride = Boolean(options?.override);
   const hasOverrideToken = Boolean(options?.override?.token?.trim());
   const explicitCodes = normalizeStockCodesInput(
     options?.stockCodes ?? options?.override?.stockCodes
@@ -1314,29 +1338,64 @@ export async function getStocksSnapshot(options?: {
       ? envCfg.stockCodes
       : DEFAULT_REAL_STOCK_CODES;
 
-  // 若尚未填入同花顺免费 Key，直接接入免 Key 公开实时 A 股行情 + 52 周日 K（保证数据真实可用，不再展示陈旧演示数据）
-  if (!thsEnvConfigured && !hasOverrideToken) {
-    try {
-      const live = await fetchPublicLiveSnapshot(codes, envCfg.timeoutMs);
-      const bj = getBeijingTimeParts();
+  const session = getAShareMarketSessionStatus();
+  const snapshotTtlMs = session.isClosed
+    ? SNAPSHOT_CACHE_CLOSED_TTL_MS
+    : SNAPSHOT_CACHE_TRADING_TTL_MS;
+  const cacheKey = `${requestedMode}::${allowMockFallback ? "1" : "0"}::${codes.join(",")}`;
+  const nowMs = Date.now();
+
+  if (!hasOverride && !options?.bypassCache) {
+    const cached = stocksSnapshotCache.get(cacheKey);
+    if (cached && cached.expiresAtMs > nowMs) {
       return {
-        items: live.items,
+        items: cached.data.items,
+        meta: {
+          ...cached.data.meta,
+          cached: true,
+        },
+      };
+    }
+  }
+
+  const cacheAndReturn = (res: StockListResponse): StockListResponse => {
+    if (!hasOverride && res.meta.source !== "mock") {
+      stocksSnapshotCache.set(cacheKey, {
+        data: res,
+        expiresAtMs: Date.now() + snapshotTtlMs,
+      });
+    }
+    return res;
+  };
+
+  // 若尚未填入同花顺免费 Key，或同花顺刚触发超时处于 3 分钟快速降级窗口内 -> 直接走公开实时行情（免反复超时等待）
+  const inThsFastFailWindow = !hasOverride && thsEnvConfigured && nowMs < thsFastFailUntilMs;
+  if ((!thsEnvConfigured && !hasOverrideToken) || inThsFastFailWindow) {
+    try {
+      const live = await fetchPublicLiveSnapshot(codes, Math.min(envCfg.timeoutMs, 4500));
+      const enrichedItems = await enrichStocksWithPublicFinancials(live.items, { timeoutMs: 2800 });
+      const bj = getBeijingTimeParts();
+      return cacheAndReturn({
+        items: enrichedItems,
         meta: {
           source: "public_live",
           requestedMode,
           asOf: new Date().toISOString(),
           asOfLabel: live.asOfLabel ?? bj.label,
           marketStatusLabel: `${bj.marketStatusLabel} · 公开实时行情`,
-          fallbackUsed: false,
-          fallbackReason: null,
+          fallbackUsed: inThsFastFailWindow,
+          fallbackReason: inThsFastFailWindow
+            ? "同花顺接口近期响应超时，已快速复用公开实时行情与财报 ROE（3分钟后自动重探）"
+            : null,
           requestId: null,
           partialNotice:
-            "当前为免 Key 公开实时行情（含实时价、涨跌、振幅、成交额、换手率、总市值、PE/PB、52周高低与5日走势）；在「接口设置」填入免费申请的同花顺 API Key 后可叠加同花顺官方估值与单股 ROE/毛利率。",
-          totalCount: live.items.length,
+            "当前为公开实时行情 + 公开财报 ROE 与红利质量补齐（含实时价、涨跌、振幅、成交额、换手率、总市值、PE/PB、TTM 股息率、ROE 与 52 周区间）。",
+          totalCount: enrichedItems.length,
           thsEnvConfigured,
           latencyMs: live.latencyMs,
+          cached: false,
         },
-      };
+      });
     } catch (pubErr) {
       const pubMsg = pubErr instanceof Error ? pubErr.message : String(pubErr);
       console.warn(`[ths-adapter] 公开实时行情获取失败: ${pubMsg}`);
@@ -1358,13 +1417,17 @@ export async function getStocksSnapshot(options?: {
   }
 
   try {
+    // 非手动测联场景采用 3.5 秒快速超时，防止慢接口阻塞首屏
+    const fastTimeoutMs = hasOverride ? envCfg.timeoutMs : Math.min(envCfg.timeoutMs, 3500);
     const result = await fetchFromThsApi(options?.override, {
       stockCodes: explicitCodes.length > 0 ? explicitCodes : undefined,
+      timeoutMsOverride: fastTimeoutMs,
     });
+    const enrichedItems = await enrichStocksWithPublicFinancials(result.items, { timeoutMs: 2800 });
     const asOfDate = result.asOfMs ? new Date(result.asOfMs) : new Date();
     const bj = getBeijingTimeParts(asOfDate);
-    return {
-      items: result.items,
+    return cacheAndReturn({
+      items: enrichedItems,
       meta: {
         source: "ths",
         requestedMode,
@@ -1375,25 +1438,30 @@ export async function getStocksSnapshot(options?: {
         fallbackReason: null,
         requestId: result.requestId,
         partialNotice: result.partialNotice,
-        totalCount: result.items.length,
+        totalCount: enrichedItems.length,
         thsEnvConfigured,
         latencyMs: result.latencyMs,
+        cached: false,
       },
-    };
+    });
   } catch (error) {
     const message = error instanceof Error ? error.message : "未知接口异常";
     const isTimeout =
       error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError");
+    if (!hasOverride) {
+      thsFastFailUntilMs = Date.now() + THS_FAST_FAIL_COOLDOWN_MS;
+    }
     const reason = isTimeout
-      ? "同花顺 API 请求超时，已自动切换公开实时行情"
-      : `${message}（已自动切换公开实时行情）`;
+      ? "同花顺 API 响应超时，已快速切换公开实时行情并自动回填 ROE"
+      : `${message}（已快速切换公开实时行情并自动回填 ROE）`;
     console.warn(`[ths-adapter] 同花顺接口异常，尝试切换公开行情: ${message}`);
 
     try {
-      const live = await fetchPublicLiveSnapshot(codes, envCfg.timeoutMs);
+      const live = await fetchPublicLiveSnapshot(codes, Math.min(envCfg.timeoutMs, 4500));
+      const enrichedItems = await enrichStocksWithPublicFinancials(live.items, { timeoutMs: 2800 });
       const bj = getBeijingTimeParts();
-      return {
-        items: live.items,
+      return cacheAndReturn({
+        items: enrichedItems,
         meta: {
           source: "public_live",
           requestedMode,
@@ -1404,11 +1472,12 @@ export async function getStocksSnapshot(options?: {
           fallbackReason: reason,
           requestId: null,
           partialNotice: null,
-          totalCount: live.items.length,
+          totalCount: enrichedItems.length,
           thsEnvConfigured,
           latencyMs: live.latencyMs,
+          cached: false,
         },
-      };
+      });
     } catch (pubErr) {
       const pubMsg = pubErr instanceof Error ? pubErr.message : String(pubErr);
       console.error(`[ths-adapter] 同花顺与公开实时行情双源失败: ${message} | ${pubMsg}`);
