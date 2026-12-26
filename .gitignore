@@ -43,6 +43,7 @@ credentials.json
 /data/research/market-discovery/
 /data/research/oos-snapshots/
 /data/research/new-high-snapshots/
+/.tmp/
 
 # Python pipeline virtualenv & caches
 scripts/pipeline/.venv/
