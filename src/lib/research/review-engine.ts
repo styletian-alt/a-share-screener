@@ -84,6 +84,7 @@ export interface PeriodReviewReport {
   dataGaps: string[];
   storageBackend?: PersistenceBackend;
   persistedToCloud?: boolean;
+  persistedToLocal?: boolean;
 }
 
 export interface SavedReviewSummary {
@@ -193,11 +194,15 @@ export async function generatePeriodReview(params: {
   let latestMarketDate = bj.dateStr;
 
   if (allCodes.size > 0) {
-    // Batch 1 P0：显式传入 stockCodes，彻底消除并发修改全局 process.env.THS_API_STOCK_CODES
+    // Batch 1+2 P0：显式传入 stockCodes 且禁止 MOCK_STOCKS 降级，避免网络异常用假行情结算复盘
     const snap = await getStocksSnapshot({
       mode: "auto",
       stockCodes: Array.from(allCodes).slice(0, 100),
+      allowMockFallback: false,
     });
+    if (snap.meta.source === "mock") {
+      throw new Error("周期复盘严禁使用 MOCK_STOCKS 演示行情结算，已按 Fail-Closed 中止");
+    }
     if (snap.meta.asOfLabel && /^\d{4}-\d{2}-\d{2}/.test(snap.meta.asOfLabel)) {
       latestMarketDate = snap.meta.asOfLabel.slice(0, 10);
     }
@@ -416,6 +421,7 @@ export async function generatePeriodReview(params: {
   };
 
   let persistedToCloud = false;
+  let persistedToLocal = false;
   if (params.persist !== false) {
     // 1. 优先写入 Supabase period_reviews 表
     if (isSupabaseServerPersistenceConfigured()) {
@@ -443,7 +449,7 @@ export async function generatePeriodReview(params: {
       );
     }
 
-    // 2. 同时尽力落盘本地 JSON（Vercel 只读文件系统静默降级）
+    // 2. 同时尽力落盘本地 JSON（追踪真实写盘结果，严禁只读盘写失败仍伪报 local_json 成功）
     try {
       await mkdir(REVIEWS_DIR, { recursive: true });
       await writeFile(
@@ -451,15 +457,26 @@ export async function generatePeriodReview(params: {
         JSON.stringify(report, null, 2),
         "utf-8"
       );
-    } catch {
-      // 只读文件系统忽略落盘
+      persistedToLocal = true;
+    } catch (err) {
+      if (!persistedToCloud) {
+        console.error(
+          `[review-engine] 复盘报告云端与本地双写均失败 (${id}):`,
+          err instanceof Error ? err.message : String(err)
+        );
+      }
     }
   }
 
   return {
     ...report,
-    storageBackend: persistedToCloud ? "supabase" : "local_json",
+    storageBackend: persistedToCloud
+      ? "supabase"
+      : persistedToLocal
+      ? "local_json"
+      : "none",
     persistedToCloud,
+    persistedToLocal,
   };
 }
 

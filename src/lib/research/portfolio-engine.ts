@@ -317,6 +317,25 @@ function evalPortfolioSeries(
   return { annVolPct: st.annVolPct, maxDdPct: st.maxDdPct, divRatio };
 }
 
+/**
+ * Batch 2 P0 严格风控过滤：凡已被淘汰、撤销预案、公告否决/降级拦截或仓位系数 <= 0 的标的，
+ * 严禁参与组合相关性篮子、凯利权重计算与实盘资金分配（彻底杜绝为已撤销黑天鹅股配资）。
+ */
+export function isPortfolioEligibleItem(item: LiveRecommendationItem): boolean {
+  if (item.pool === "eliminated") return false;
+  if (item.tradePlanRevoked === true) return false;
+  if (
+    item.riskSourceStatus === "risk_vetoed" ||
+    item.riskSourceStatus === "degraded_blocked"
+  ) {
+    return false;
+  }
+  if (typeof item.positionRiskFactor === "number" && item.positionRiskFactor <= 0) {
+    return false;
+  }
+  return true;
+}
+
 export async function generatePortfolioAllocation(params: {
   recommendations: MultiSystemRecommendationsResponse;
   fullMarket?: FullMarketDiscoveryReport | null;
@@ -334,11 +353,12 @@ export async function generatePortfolioAllocation(params: {
   const singleStockHardCapPct =
     riskProfile === "conservative" ? 10 : riskProfile === "aggressive" ? 18 : 15;
 
-  // 1. 收集四大体系入选标的并去重拉取近 60 交易日真实收盘序列
+  // 1. 收集四大体系合规入选标的（严格剔除已撤销/淘汰/风险系数<=0标的）并去重拉取近 60 交易日真实收盘序列
   const itemsBySys = new Map<SystemId, LiveRecommendationItem[]>();
   const uniqueCodes = new Set<string>();
   for (const sid of SYSTEM_ORDER) {
-    const list = params.recommendations.groups[sid]?.items ?? [];
+    const rawList = params.recommendations.groups[sid]?.items ?? [];
+    const list = rawList.filter(isPortfolioEligibleItem);
     itemsBySys.set(sid, list);
     for (const it of list) uniqueCodes.add(it.code.toUpperCase());
   }
@@ -585,13 +605,16 @@ export async function generatePortfolioAllocation(params: {
   for (let i = 0; i < SYSTEM_ORDER.length; i++) {
     const sid = SYSTEM_ORDER[i];
     const sysWeightPct = systemMetrics[i].halfKellyWeightPct;
-    const items = itemsBySys.get(sid) ?? [];
+    const items = (itemsBySys.get(sid) ?? []).filter(isPortfolioEligibleItem);
     if (sysWeightPct <= 0 || items.length === 0) continue;
 
-    const weights = items.map((it) => Math.max(10, it.score * (it.positionRiskFactor ?? 1)));
+    // 取消原 Math.max(10, ...) 托底，杜绝仓位系数归零标的被强行分配权重
+    const weights = items.map((it) => Math.max(0, it.score * (it.positionRiskFactor ?? 1)));
     const wSum = weights.reduce((a, b) => a + b, 0);
+    if (wSum <= 0) continue;
 
     items.forEach((it, idx) => {
+      if (weights[idx] <= 0) return;
       const piecePct = (sysWeightPct * weights[idx]) / wSum;
       const existing = stockMap.get(it.code);
       if (existing) {

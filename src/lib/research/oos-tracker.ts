@@ -120,6 +120,7 @@ export interface FreezeSignalsResult {
   lockedSkipped: boolean;
   storageBackend: PersistenceBackend;
   persistedToCloud: boolean;
+  persistedToLocal?: boolean;
 }
 
 export interface BackfillOosResult {
@@ -572,7 +573,8 @@ export async function freezeDailySignalSnapshots(params: {
     }
   }
 
-  // 本地 JSON 降级同步备份
+  // 本地 JSON 降级同步备份（严格追踪真实写盘结果，避免只读盘伪报 local_json）
+  let persistedToLocal = false;
   try {
     await mkdir(LOCAL_OOS_DIR, { recursive: true });
     await writeFile(
@@ -589,8 +591,14 @@ export async function freezeDailySignalSnapshots(params: {
       ),
       "utf-8"
     );
-  } catch {
-    // Vercel 只读文件系统忽略
+    persistedToLocal = true;
+  } catch (err) {
+    if (!persistedToCloud) {
+      console.error(
+        `[oos-tracker] OOS 冻结快照云端与本地双写均失败 (${scanDate}):`,
+        err instanceof Error ? err.message : String(err)
+      );
+    }
   }
 
   return {
@@ -602,8 +610,13 @@ export async function freezeDailySignalSnapshots(params: {
     passedCount,
     rejectedCount,
     lockedSkipped,
-    storageBackend: persistedToCloud ? "supabase" : "local_json",
+    storageBackend: persistedToCloud
+      ? "supabase"
+      : persistedToLocal
+      ? "local_json"
+      : "none",
     persistedToCloud,
+    persistedToLocal,
   };
 }
 

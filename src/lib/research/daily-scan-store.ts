@@ -8,7 +8,7 @@ import {
 import type { MultiSystemRecommendationsResponse } from "./recommendation-engine";
 
 export type ScanSlotId = "18:00" | "21:00" | "manual";
-export type PersistenceBackend = "supabase" | "local_json";
+export type PersistenceBackend = "supabase" | "local_json" | "none";
 
 export interface DailyScanSlotRecord {
   slot: ScanSlotId;
@@ -24,6 +24,7 @@ export interface DailyScanFile {
   slots: Partial<Record<ScanSlotId, DailyScanSlotRecord>>;
   storageBackend?: PersistenceBackend;
   persistedToCloud?: boolean;
+  persistedToLocal?: boolean;
 }
 
 export interface DailyScanDateSummary {
@@ -279,18 +280,30 @@ export async function saveDailyScanSnapshot(params: {
     );
   }
 
-  // 2. 同时尽力落盘本地 JSON（Vercel 只读文件系统下静默忽略，本地开发实时同步）
+  // 2. 同时尽力落盘本地 JSON（真实追踪 persistedToLocal，严禁云端+只读盘双失败时伪报 local_json）
+  let persistedToLocal = false;
   try {
     await mkdir(DAILY_SCANS_DIR, { recursive: true });
     await writeFile(getFilePathForDate(dateStr), JSON.stringify(next, null, 2), "utf-8");
-  } catch {
-    // 只读云端 Serverless 文件系统时静默忽略本地写盘，不阻断接口响应
+    persistedToLocal = true;
+  } catch (err) {
+    if (!persistedToCloud) {
+      console.error(
+        `[daily-scan-store] 每日扫描快照云端与本地双写均失败 (${dateStr}/${params.slot}):`,
+        err instanceof Error ? err.message : String(err)
+      );
+    }
   }
 
   return {
     ...next,
-    storageBackend: persistedToCloud ? "supabase" : "local_json",
+    storageBackend: persistedToCloud
+      ? "supabase"
+      : persistedToLocal
+      ? "local_json"
+      : "none",
     persistedToCloud,
+    persistedToLocal,
   };
 }
 

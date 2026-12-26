@@ -894,9 +894,9 @@ export async function generateMultiSystemRecommendations(options?: {
   const targetCodes = [...coreCodes, ...radarCodes];
 
   // P0-1：行情快照与「巨潮近30日逐股定向公告排雷（6并发+超时重试+Fail-Closed）」并行执行
-  // Batch 1 P0：通过显式入参 stockCodes 传值，彻底消除运行时篡改全局 process.env.THS_API_STOCK_CODES 的并发竞态
+  // Batch 1+2 P0：显式传入 stockCodes 且强制 allowMockFallback=false，严禁使用 MOCK 假行情产出推荐
   const [snapshot, cninfoAudit] = await Promise.all([
-    getStocksSnapshot({ mode: "auto", stockCodes: targetCodes }),
+    getStocksSnapshot({ mode: "auto", stockCodes: targetCodes, allowMockFallback: false }),
     auditStocksCninfoRisk(targetCodes, {
       lookbackDays: 30,
       concurrency: 6,
@@ -906,6 +906,9 @@ export async function generateMultiSystemRecommendations(options?: {
       bypassCache: options?.bypassRiskCache,
     }),
   ]);
+  if (snapshot.meta.source === "mock") {
+    throw new Error("投研扫描严禁使用 MOCK_STOCKS 演示行情，已按 Fail-Closed 中止");
+  }
 
   const riskCheckedAt = cninfoAudit.riskCheckedAt;
   const globalRiskSourceStatus: "verified_clean" | "partial_degraded" | "degraded_blocked" =

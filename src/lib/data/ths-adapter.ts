@@ -1264,18 +1264,27 @@ export async function fetchFromThsApi(
 }
 
 /**
- * 统一获取选股快照：支持 mock / auto，任何异常均优雅降级回 MOCK_STOCKS
+ * 统一获取选股快照：
+ * - allowMockFallback=true（默认，供主看板演示）：异常优雅降级回 MOCK_STOCKS；
+ * - allowMockFallback=false（投研/复盘/Cron 强制）：双源失败直接抛出异常，严禁用假数据兜底！
  */
 export async function getStocksSnapshot(options?: {
   mode?: DataMode;
   override?: ThsOverrideInput;
   stockCodes?: string[];
+  allowMockFallback?: boolean;
 }): Promise<StockListResponse> {
   const envCfg = readThsServerConfig();
   const thsEnvConfigured = isThsConfigReady(envCfg);
   const requestedMode = options?.mode ?? envCfg.defaultDataMode;
+  const allowMockFallback = options?.allowMockFallback ?? true;
 
   if (requestedMode === "mock") {
+    if (!allowMockFallback) {
+      throw new Error(
+        "当前投研/复盘/定时任务已按 Fail-Closed 策略禁用 MOCK_STOCKS 演示数据（请检查 THS_DATA_MODE 配置）"
+      );
+    }
     return {
       items: MOCK_STOCKS,
       meta: makeMockMeta({
@@ -1321,7 +1330,14 @@ export async function getStocksSnapshot(options?: {
           latencyMs: live.latencyMs,
         },
       };
-    } catch {
+    } catch (pubErr) {
+      const pubMsg = pubErr instanceof Error ? pubErr.message : String(pubErr);
+      console.warn(`[ths-adapter] 公开实时行情获取失败: ${pubMsg}`);
+      if (!allowMockFallback) {
+        throw new Error(
+          `公开实时行情接口不可用（${pubMsg}），按 Fail-Closed 策略禁止降级至 MOCK_STOCKS 演示快照`
+        );
+      }
       return {
         items: MOCK_STOCKS,
         meta: makeMockMeta({
@@ -1364,6 +1380,7 @@ export async function getStocksSnapshot(options?: {
     const reason = isTimeout
       ? "同花顺 API 请求超时，已自动切换公开实时行情"
       : `${message}（已自动切换公开实时行情）`;
+    console.warn(`[ths-adapter] 同花顺接口异常，尝试切换公开行情: ${message}`);
 
     try {
       const live = await fetchPublicLiveSnapshot(codes, envCfg.timeoutMs);
@@ -1385,7 +1402,14 @@ export async function getStocksSnapshot(options?: {
           latencyMs: live.latencyMs,
         },
       };
-    } catch {
+    } catch (pubErr) {
+      const pubMsg = pubErr instanceof Error ? pubErr.message : String(pubErr);
+      console.error(`[ths-adapter] 同花顺与公开实时行情双源失败: ${message} | ${pubMsg}`);
+      if (!allowMockFallback) {
+        throw new Error(
+          `同花顺（${message}）与公开实时行情（${pubMsg}）双源均不可用，按 Fail-Closed 禁止降级至 MOCK_STOCKS 演示快照`
+        );
+      }
       return {
         items: MOCK_STOCKS,
         meta: makeMockMeta({

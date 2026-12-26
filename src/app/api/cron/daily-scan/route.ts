@@ -56,19 +56,36 @@ export async function GET(request: Request) {
     rawSlot === "18:00" || rawSlot === "21:00" ? rawSlot : bj.suggestedSlot;
 
   try {
-    // 1. 先执行全市场 5,225 股宽度 + 巨潮公告发现扫描并落库（非阻塞兜底）
-    let fullMarket: FullMarketDiscoveryReport | null = null;
+    // 1. 先执行全市场 5,225 股宽度 + 巨潮公告发现扫描（内含 90% 覆盖率硬门控与逐股 Fail-Closed）
+    // Batch 2 P0：覆盖率不足 90% 或全市场扫描失败时严禁静默降级覆盖健康快照，立即返回 503 报错
+    let fullMarket: FullMarketDiscoveryReport;
     try {
       fullMarket = await runFullMarketDiscoveryScan({ lookbackDays: 7, persist: true });
-    } catch {
-      fullMarket = null;
+    } catch (fmErr) {
+      const fmMsg = fmErr instanceof Error ? fmErr.message : "全市场扫描失败";
+      console.error(`[cron/daily-scan] 全市场宽度扫描失败，中止本次定时任务: ${fmMsg}`);
+      return NextResponse.json(
+        {
+          ok: false,
+          error: `全市场 5,225 股宽度扫描失败或覆盖率未达 90% 红线，按 Fail-Closed 中止定时扫描（不覆写既有归档）：${fmMsg}`,
+        },
+        { status: 503, headers: { "Cache-Control": "no-store" } }
+      );
     }
 
-    // 2. 使用真实全市场宽度与池外雷达运行四大选股体系
+    // 2. 使用真实全市场宽度与池外雷达运行四大选股体系（内部已禁 MOCK_STOCKS 降级）
     const data = await generateMultiSystemRecommendations({
       fullMarket,
       includeRadarExternal: true,
     });
+    if (data.dataSource.source === "mock") {
+      console.error("[cron/daily-scan] 检测到 mock 演示数据源，按 Fail-Closed 拒绝入库");
+      return NextResponse.json(
+        { ok: false, error: "检测到 MOCK 演示数据源，定时任务严禁写入假数据" },
+        { status: 503, headers: { "Cache-Control": "no-store" } }
+      );
+    }
+
     const saved = await saveDailyScanSnapshot({
       dateStr: bj.dateStr,
       slot,
@@ -76,14 +93,49 @@ export async function GET(request: Request) {
       data,
     });
 
-    // 3. 冻结股票级 T0 信号快照 + 异步回填历史待结算样本外结果
+    // Batch 2 P0：严禁云端写失败 + Vercel 只读盘写失败时伪报 200 ok:true
+    const persisted =
+      process.env.VERCEL === "1"
+        ? Boolean(saved.persistedToCloud)
+        : Boolean(saved.persistedToCloud || saved.persistedToLocal);
+    if (!persisted) {
+      console.error(
+        `[cron/daily-scan] 每日扫描快照双写失败 (${bj.dateStr}/${slot}, backend=${saved.storageBackend})`
+      );
+      return NextResponse.json(
+        {
+          ok: false,
+          error:
+            "每日扫描快照未能持久化至 Supabase 云端或本地磁盘（禁止只读盘伪报成功），请检查 Supabase 密钥与连通性",
+          date: saved.date,
+          slot,
+          storageBackend: saved.storageBackend ?? "none",
+          persistedToCloud: Boolean(saved.persistedToCloud),
+          persistedToLocal: Boolean(saved.persistedToLocal),
+        },
+        { status: 500, headers: { "Cache-Control": "no-store" } }
+      );
+    }
+
+    // 3. 冻结股票级 T0 信号快照 + 异步回填历史待结算样本外结果（记录错误日志，不再静默吞错）
+    const oosErrors: string[] = [];
     const [freezeResult, backfillResult] = await Promise.all([
       freezeDailySignalSnapshots({
         scanDate: bj.dateStr,
         recommendations: data,
         fullMarket,
-      }).catch(() => null),
-      backfillOosOutcomes({ lookbackDays: 21, maxSnapshots: 400 }).catch(() => null),
+      }).catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.error(`[cron/daily-scan] freezeDailySignalSnapshots 失败: ${msg}`);
+        oosErrors.push(`freeze: ${msg}`);
+        return null;
+      }),
+      backfillOosOutcomes({ lookbackDays: 21, maxSnapshots: 400 }).catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.error(`[cron/daily-scan] backfillOosOutcomes 失败: ${msg}`);
+        oosErrors.push(`backfill: ${msg}`);
+        return null;
+      }),
     ]);
 
     return NextResponse.json(
@@ -94,6 +146,7 @@ export async function GET(request: Request) {
         savedAt: saved.updatedAt,
         storageBackend: saved.storageBackend ?? getDailyScanStorageBackend(),
         persistedToCloud: Boolean(saved.persistedToCloud),
+        persistedToLocal: Boolean(saved.persistedToLocal),
         universeTotal: data.universeTotal,
         dualPoolSummary: data.dualPoolSummary ?? null,
         counts: {
@@ -103,18 +156,19 @@ export async function GET(request: Request) {
           chiNext20cm: data.groups["chinext-20cm"].items.length,
         },
         resonanceCount: data.crossSystemResonances.length,
-        fullMarketDiscovery: fullMarket
-          ? {
-              totalActiveNonSt: fullMarket.breadth.totalActiveNonSt,
-              stage: fullMarket.breadth.stage,
-              circuitBreakerLevel: fullMarket.breadth.circuitBreakerLevel,
-              medianReturnPct: fullMarket.breadth.medianReturnPct,
-              announcementsCount: fullMarket.announcementsSummary.totalEventsCaptured,
-              persistedToCloud: Boolean(fullMarket.persistedToCloud),
-            }
-          : null,
+        fullMarketDiscovery: {
+          totalActiveNonSt: fullMarket.breadth.totalActiveNonSt,
+          stage: fullMarket.breadth.stage,
+          circuitBreakerLevel: fullMarket.breadth.circuitBreakerLevel,
+          medianReturnPct: fullMarket.breadth.medianReturnPct,
+          announcementsCount: fullMarket.announcementsSummary.totalEventsCaptured,
+          quoteCoverage: fullMarket.quoteCoverage ?? null,
+          cninfoRiskSourceStatus: fullMarket.cninfoRiskSourceStatus ?? "ok",
+          persistedToCloud: Boolean(fullMarket.persistedToCloud),
+        },
         oosFreeze: freezeResult,
         oosBackfill: backfillResult,
+        oosErrors: oosErrors.length > 0 ? oosErrors : undefined,
       },
       { headers: { "Cache-Control": "no-store" } }
     );

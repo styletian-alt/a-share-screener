@@ -31,6 +31,25 @@ export async function GET(request: Request) {
       persist: true,
     });
 
+    const persisted =
+      process.env.VERCEL === "1"
+        ? Boolean(report.persistedToCloud)
+        : Boolean(report.persistedToCloud || report.persistedToLocal);
+    if (!persisted) {
+      console.error(
+        `[cron/weekly-review] 周六复盘报告持久化失败 (${report.id}, backend=${report.storageBackend})`
+      );
+      return NextResponse.json(
+        {
+          ok: false,
+          error: "周六复盘报告未能持久化至云端 Supabase 或本地磁盘（禁止只读盘伪报成功）",
+          id: report.id,
+          storageBackend: report.storageBackend ?? "none",
+        },
+        { status: 500, headers: { "Cache-Control": "no-store" } }
+      );
+    }
+
     return NextResponse.json(
       {
         ok: true,
@@ -38,6 +57,7 @@ export async function GET(request: Request) {
         periodLabel: report.periodLabel,
         storageBackend: report.storageBackend ?? getDailyScanStorageBackend(),
         persistedToCloud: Boolean(report.persistedToCloud),
+        persistedToLocal: Boolean(report.persistedToLocal),
         scannedDaysCount: report.scannedDaysCount,
         totalPicks: report.totalPicks,
         verifiedT1Count: report.verifiedT1Count,

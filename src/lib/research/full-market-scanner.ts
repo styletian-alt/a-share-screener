@@ -8,7 +8,7 @@ import {
   supabaseRestUpsert,
 } from "@/lib/supabase/server";
 import { getBeijingNowInfo, type PersistenceBackend } from "./daily-scan-store";
-import { classifyAnnouncementRisk } from "./risk-guard";
+import { auditStocksCninfoRisk, classifyAnnouncementRisk, type FetchLike } from "./risk-guard";
 import { RESEARCH_PROFILE_BY_CODE } from "./universe";
 import type { SentimentStage } from "./types";
 
@@ -164,8 +164,22 @@ export interface FullMarketDiscoveryReport {
   static72RiskOverlap: StatutoryAnnouncementEvent[];
   storageBackend?: PersistenceBackend;
   persistedToCloud?: boolean;
+  persistedToLocal?: boolean;
+  quoteCoverage?: {
+    quotedCount: number;
+    catalogCount: number;
+    coverageRatio: number;
+    cybQuotedCount: number;
+    cybCatalogCount: number;
+    cybCoverageRatio: number;
+    failedBatchCount: number;
+    totalBatches: number;
+  };
   dataGaps: string[];
 }
+
+export const FULL_MARKET_MIN_COVERAGE_RATIO = 0.9;
+export const CHINEXT_MIN_COVERAGE_RATIO = 0.85;
 
 interface CompactCodeRecord {
   c: string;
@@ -220,10 +234,40 @@ async function loadAShareCatalog(): Promise<CompactCodeRecord[]> {
   return cachedCodes;
 }
 
+export interface FullMarketQuotesFetchResult {
+  byCode: Map<string, RawMarketQuote>;
+  catalogCount: number;
+  quotedCount: number;
+  coverageRatio: number;
+  cybCatalogCount: number;
+  cybQuotedCount: number;
+  cybCoverageRatio: number;
+  failedBatchCount: number;
+  totalBatches: number;
+}
+
 /**
- * 并发批量拉取全市场 5,225 只沪深 A 股实时/收盘快照（腾讯 qt.gtimg.cn，80 只/批，12 并发，约 3–5 秒）
+ * 并发批量拉取全市场 5,225 只沪深 A 股实时/收盘快照（腾讯 qt.gtimg.cn）：
+ * Batch 2 P0 加固：
+ * - 并发由 12 降至 6，单批支持 2 次指数退避重试（250ms / 600ms），杜绝静默丢批；
+ * - 完整统计全市场与创业板覆盖率及失败批数，供上游 90% / 85% 硬门控 Fail-Closed 判定。
  */
-async function fetchFullMarketQuotes(catalog: CompactCodeRecord[]): Promise<Map<string, RawMarketQuote>> {
+export async function fetchFullMarketQuotesWithCoverage(
+  catalog: CompactCodeRecord[],
+  options?: {
+    fetchImpl?: FetchLike;
+    concurrency?: number;
+    retries?: number;
+    timeoutMs?: number;
+    retryDelayBaseMs?: number;
+  }
+): Promise<FullMarketQuotesFetchResult> {
+  const fetchImpl: FetchLike = options?.fetchImpl ?? fetch;
+  const concurrency = Math.max(1, Math.min(8, options?.concurrency ?? 6));
+  const retries = Math.max(0, Math.min(3, options?.retries ?? 2));
+  const timeoutMs = options?.timeoutMs ?? 8000;
+  const retryDelayBaseMs = options?.retryDelayBaseMs ?? 250;
+
   const byCode = new Map<string, RawMarketQuote>();
   const metaByQuery = new Map<string, CompactCodeRecord>();
   const queryCodes: string[] = [];
@@ -242,85 +286,144 @@ async function fetchFullMarketQuotes(catalog: CompactCodeRecord[]): Promise<Map<
   }
 
   const gbkDecoder = new TextDecoder("gbk");
-  const concurrency = 12;
   let cursor = 0;
+  let failedBatchCount = 0;
 
   async function worker() {
     while (cursor < batches.length) {
       const idx = cursor++;
       const batch = batches[idx];
-      try {
-        const res = await fetch(`https://qt.gtimg.cn/q=${batch.join(",")}`, {
-          headers: { "User-Agent": "Mozilla/5.0" },
-          cache: "no-store",
-          signal: AbortSignal.timeout(8000),
-        });
-        if (!res.ok) continue;
-        const buf = await res.arrayBuffer();
-        const text = gbkDecoder.decode(buf);
+      let succeeded = false;
+      let lastErrMsg = "unknown";
 
-        for (const line of text.split("\n")) {
-          const eqIdx = line.indexOf("=");
-          if (eqIdx < 0) continue;
-          const varName = line.slice(0, eqIdx).trim(); // v_sh600519
-          const qKey = varName.replace(/^v_/, "");
-          const meta = metaByQuery.get(qKey);
-          if (!meta) continue;
-
-          const firstQuote = line.indexOf('"');
-          const lastQuote = line.lastIndexOf('"');
-          if (firstQuote < 0 || lastQuote <= firstQuote) continue;
-          const fields = line.slice(firstQuote + 1, lastQuote).split("~");
-          if (fields.length < 48) continue;
-
-          const name = (fields[1] || meta.n).trim();
-          const latestPrice = parseFinite(fields[3]) ?? 0;
-          const prevClose = parseFinite(fields[4]) ?? 0;
-          const openPrice = parseFinite(fields[5]) ?? 0;
-          const highPrice = parseFinite(fields[33]) ?? 0;
-          const lowPrice = parseFinite(fields[34]) ?? 0;
-          const changePct = parseFinite(fields[32]) ?? 0;
-          const amtWan = parseFinite(fields[37]) ?? 0;
-          const turnoverRatePct = parseFinite(fields[38]);
-          const peTtm = parseFinite(fields[39]);
-          const amplitude = parseFinite(fields[43]) ?? 0;
-          const floatCapBillion = parseFinite(fields[44]);
-          const totalCapBillion = parseFinite(fields[45]);
-          const pb = parseFinite(fields[46]);
-
-          const isSt = /ST|退/i.test(name);
-          const isSuspended = latestPrice <= 0 || amtWan <= 0;
-
-          byCode.set(meta.c, {
-            code: meta.c,
-            symbol: meta.s,
-            name,
-            board: meta.b,
-            latestPrice,
-            prevClose,
-            openPrice,
-            highPrice,
-            lowPrice,
-            changePct,
-            amplitude,
-            turnoverAmountBillion: round2(amtWan / 10000),
-            turnoverRatePct,
-            peTtm,
-            pb,
-            floatCapBillion,
-            totalCapBillion,
-            isSt,
-            isSuspended,
+      for (let attempt = 0; attempt <= retries; attempt++) {
+        try {
+          const res = await fetchImpl(`https://qt.gtimg.cn/q=${batch.join(",")}`, {
+            headers: { "User-Agent": "Mozilla/5.0" },
+            cache: "no-store",
+            signal: AbortSignal.timeout(timeoutMs),
           });
+          if (!res.ok) {
+            lastErrMsg = `HTTP ${res.status}`;
+            if (attempt < retries) {
+              await new Promise((r) =>
+                setTimeout(r, retryDelayBaseMs * Math.pow(2.4, attempt))
+              );
+              continue;
+            }
+            break;
+          }
+          const buf = await res.arrayBuffer();
+          const text = gbkDecoder.decode(buf);
+          let parsedInBatch = 0;
+
+          for (const line of text.split("\n")) {
+            const eqIdx = line.indexOf("=");
+            if (eqIdx < 0) continue;
+            const varName = line.slice(0, eqIdx).trim(); // v_sh600519
+            const qKey = varName.replace(/^v_/, "");
+            const meta = metaByQuery.get(qKey);
+            if (!meta) continue;
+
+            const firstQuote = line.indexOf('"');
+            const lastQuote = line.lastIndexOf('"');
+            if (firstQuote < 0 || lastQuote <= firstQuote) continue;
+            const fields = line.slice(firstQuote + 1, lastQuote).split("~");
+            if (fields.length < 48) continue;
+
+            const name = (fields[1] || meta.n).trim();
+            const latestPrice = parseFinite(fields[3]) ?? 0;
+            const prevClose = parseFinite(fields[4]) ?? 0;
+            const openPrice = parseFinite(fields[5]) ?? 0;
+            const highPrice = parseFinite(fields[33]) ?? 0;
+            const lowPrice = parseFinite(fields[34]) ?? 0;
+            const changePct = parseFinite(fields[32]) ?? 0;
+            const amtWan = parseFinite(fields[37]) ?? 0;
+            const turnoverRatePct = parseFinite(fields[38]);
+            const peTtm = parseFinite(fields[39]);
+            const amplitude = parseFinite(fields[43]) ?? 0;
+            const floatCapBillion = parseFinite(fields[44]);
+            const totalCapBillion = parseFinite(fields[45]);
+            const pb = parseFinite(fields[46]);
+
+            const isSt = /ST|退/i.test(name);
+            const isSuspended = latestPrice <= 0 || amtWan <= 0;
+
+            byCode.set(meta.c, {
+              code: meta.c,
+              symbol: meta.s,
+              name,
+              board: meta.b,
+              latestPrice,
+              prevClose,
+              openPrice,
+              highPrice,
+              lowPrice,
+              changePct,
+              amplitude,
+              turnoverAmountBillion: round2(amtWan / 10000),
+              turnoverRatePct,
+              peTtm,
+              pb,
+              floatCapBillion,
+              totalCapBillion,
+              isSt,
+              isSuspended,
+            });
+            parsedInBatch += 1;
+          }
+
+          if (parsedInBatch === 0 && batch.length > 0) {
+            lastErrMsg = "empty parsed batch";
+            if (attempt < retries) {
+              await new Promise((r) =>
+                setTimeout(r, retryDelayBaseMs * Math.pow(2.4, attempt))
+              );
+              continue;
+            }
+            break;
+          }
+
+          succeeded = true;
+          break;
+        } catch (err) {
+          lastErrMsg = err instanceof Error ? err.message : String(err);
+          if (attempt < retries) {
+            await new Promise((r) =>
+              setTimeout(r, retryDelayBaseMs * Math.pow(2.4, attempt))
+            );
+          }
         }
-      } catch {
-        // 单批失败不中断全局扫描
+      }
+
+      if (!succeeded) {
+        failedBatchCount += 1;
+        console.warn(
+          `[full-market-scanner] 腾讯行情批次 ${idx + 1}/${batches.length} 重试 ${retries} 次后仍失败: ${lastErrMsg}`
+        );
       }
     }
   }
 
-  await Promise.all(Array.from({ length: concurrency }, () => worker()));
-  return byCode;
+  await Promise.all(Array.from({ length: Math.min(concurrency, batches.length) }, () => worker()));
+
+  const cybCatalogCount = catalog.filter((c) => c.b === "CYB").length;
+  let cybQuotedCount = 0;
+  for (const q of byCode.values()) {
+    if (q.board === "CYB") cybQuotedCount += 1;
+  }
+
+  return {
+    byCode,
+    catalogCount: catalog.length,
+    quotedCount: byCode.size,
+    coverageRatio: catalog.length > 0 ? byCode.size / catalog.length : 0,
+    cybCatalogCount,
+    cybQuotedCount,
+    cybCoverageRatio: cybCatalogCount > 0 ? cybQuotedCount / cybCatalogCount : 1,
+    failedBatchCount,
+    totalBatches: batches.length,
+  };
 }
 
 interface CninfoRawItem {
@@ -372,7 +475,7 @@ const CNINFO_QUERY_SPECS: CninfoQuerySpec[] = [
     searchkey: "重大资产重组",
     mappedSystems: ["未定价价值重估"],
     includeRe: /重大资产重组|控制权变更|发行股份购买资产|筹划.*收购/,
-    excludeRe: /终止|法律意见|核查意见|评估报告|审计报告|独立董事/,
+    excludeRe: /终止|法律意见|核查意见|评估报告|审计报告|独立董事|是否构成重大资产重组|不构成重大资产重组/,
   },
   {
     category: "ma_control",
@@ -388,23 +491,25 @@ const CNINFO_QUERY_SPECS: CninfoQuerySpec[] = [
     searchkey: "增持计划",
     mappedSystems: ["未定价价值重估"],
     includeRe: /增持.*计划|回购.*方案|首次回购/,
-    excludeRe: /届满|完成|核查意见|法律意见|减持/,
+    excludeRe: /届满|完成|实施完毕|实施结果|核查意见|法律意见|减持/,
   },
+  // Batch 2 P0：所有 risk_mine 类别均在解析阶段统一交由 risk-guard.ts classifyAnnouncementRisk 判定，
+  // 彻底移除误杀 *ST 复牌与监管警示公告的裸词 excludeRe（复牌 / 撤销）。
   {
     category: "risk_mine",
     categoryLabel: "减持/立案/风险排雷 [K]",
-    searchkey: "减持计划",
+    searchkey: "减持",
     mappedSystems: ["全体系排雷黑名单"],
-    includeRe: /减持.*计划|减持股份预披露|拟减持|集中竞价减持|大宗交易减持|大额减持/,
-    excludeRe: /承诺不减持|不减持|终止减持|取消减持|减持计划届满且未减持|未减持|放弃减持/,
+    includeRe: /减持|询价转让/,
+    excludeRe: /$^/,
   },
   {
     category: "risk_mine",
     categoryLabel: "监管立案/警示函/造假/风险警示 [K]",
     searchkey: "立案",
     mappedSystems: ["全体系排雷黑名单"],
-    includeRe: /立案调查|立案告知书|收到.*立案|被证监会立案|实施.*风险警示|退市风险警示|\*ST|停牌核查|留置|资金占用|财务造假/,
-    excludeRe: /不予立案|撤回立案|撤销.*风险警示|解除留置|恢复交易/,
+    includeRe: /立案|风险警示|\*ST|ST|停牌核查|留置|资金占用|财务造假|退市/,
+    excludeRe: /$^/,
   },
   {
     category: "risk_mine",
@@ -412,7 +517,7 @@ const CNINFO_QUERY_SPECS: CninfoQuerySpec[] = [
     searchkey: "行政监管措施",
     mappedSystems: ["全体系排雷黑名单"],
     includeRe: /行政监管措施|警示函|监管函|问询函|关注函|责令改正|通报批评|公开谴责|行政处罚/,
-    excludeRe: /不予行政处罚|撤销/,
+    excludeRe: /$^/,
   },
   {
     category: "risk_mine",
@@ -420,23 +525,23 @@ const CNINFO_QUERY_SPECS: CninfoQuerySpec[] = [
     searchkey: "警示函",
     mappedSystems: ["全体系排雷黑名单"],
     includeRe: /警示函|监管函|问询函|关注函|行政监管措施|责令改正|留置|资金占用|财务造假/,
-    excludeRe: /不予行政处罚|撤销/,
+    excludeRe: /$^/,
   },
   {
     category: "risk_mine",
     categoryLabel: "重大减值/业绩雷/违规担保 [K]",
     searchkey: "资产减值",
     mappedSystems: ["全体系排雷黑名单"],
-    includeRe: /存货减值|存货跌价|资产减值|商誉减值|大额计提|计提.*减值|业绩预亏|违规担保|资金占用/,
-    excludeRe: /未发生.*减值|不存在资金占用|无违规担保/,
+    includeRe: /存货减值|存货跌价|资产减值|商誉减值|大额计提|减值|业绩预亏|业绩首亏|业绩续亏|违规担保|资金占用/,
+    excludeRe: /$^/,
   },
   {
     category: "risk_mine",
     categoryLabel: "停牌核查/退市风险 [K]",
     searchkey: "停牌核查",
     mappedSystems: ["全体系排雷黑名单"],
-    includeRe: /停牌核查|退市风险警示|\*ST|留置|财务造假/,
-    excludeRe: /复牌|撤销.*风险警示|解除留置/,
+    includeRe: /停牌核查|退市风险警示|其他风险警示|\*ST|留置|财务造假|终止上市/,
+    excludeRe: /$^/,
   },
 ];
 
@@ -511,7 +616,14 @@ async function fetchCninfoStatutoryEvents(
           if (!/^(00|30|60|68)\d{4}$/.test(sym)) continue;
           const title = String(a.announcementTitle ?? "").replace(/<[^>]+>/g, "").trim();
           if (!title) continue;
-          if (!spec.includeRe.test(title) || spec.excludeRe.test(title)) continue;
+          let resolvedCategoryLabel = spec.categoryLabel;
+          if (spec.category === "risk_mine") {
+            const cls = classifyAnnouncementRisk(title);
+            if (!cls.isRisk || !cls.categoryLabel) continue;
+            resolvedCategoryLabel = `${cls.categoryLabel} [K]`;
+          } else {
+            if (!spec.includeRe.test(title) || spec.excludeRe.test(title)) continue;
+          }
 
           const suffix = sym.startsWith("6") ? "SH" : "SZ";
           const code = `${sym}.${suffix}`;
@@ -542,7 +654,7 @@ async function fetchCninfoStatutoryEvents(
             name: quote?.name || String(a.secName ?? sym).trim(),
             boardLabel: BOARD_FULL_LABELS[board],
             category: spec.category,
-            categoryLabel: spec.categoryLabel,
+            categoryLabel: resolvedCategoryLabel,
             title,
             announcementDate: annDate,
             pdfUrl,
@@ -667,12 +779,16 @@ async function fetchCninfoStatutoryEvents(
     }
   }
 
+  // Batch 2 P0：东财备份仅覆盖核心 72 股，绝不能把全市场 5,225 股的 riskSourceStatus 伪标为 "ok"！
+  if (riskSpecsFailed > 0 && eastMoneyBackupOk) {
+    riskSourceErrors.push("巨潮全市场排雷异常，东财镜像仅完成核心 72 股补齐；最终候选将强制走逐股 30 日双源 Fail-Closed 核验");
+  }
   const riskSourceStatus: "ok" | "partial_degraded" | "unavailable" =
-    riskSpecsFailed === 0 || eastMoneyBackupOk
+    riskSpecsFailed === 0
       ? "ok"
-      : riskSpecsFailed >= riskSpecsTotal
-      ? "unavailable"
-      : "partial_degraded";
+      : eastMoneyBackupOk || riskSpecsFailed < riskSpecsTotal
+      ? "partial_degraded"
+      : "unavailable";
 
   return {
     events: Array.from(dedup.values()).sort((a, b) =>
@@ -920,13 +1036,38 @@ function computeChiNextRealBreadth(
 export async function runFullMarketDiscoveryScan(options?: {
   lookbackDays?: number;
   persist?: boolean;
+  quoteFetchImpl?: FetchLike;
+  riskFetchImpl?: FetchLike;
 }): Promise<FullMarketDiscoveryReport> {
   const t0 = Date.now();
   const lookbackDays = options?.lookbackDays ?? 7;
   const bj = getBeijingNowInfo();
 
   const catalog = await loadAShareCatalog();
-  const quotesByCode = await fetchFullMarketQuotes(catalog);
+  const quoteRes = await fetchFullMarketQuotesWithCoverage(catalog, {
+    fetchImpl: options?.quoteFetchImpl,
+    concurrency: 6,
+    retries: 2,
+    timeoutMs: 8000,
+  });
+
+  // Batch 2 P0：全市场覆盖率 90%（创业板 85%）硬门控——覆盖不足立即 Fail-Closed 报错，绝不用残缺数据接管熔断或覆盖云端快照！
+  if (
+    quoteRes.coverageRatio < FULL_MARKET_MIN_COVERAGE_RATIO ||
+    quoteRes.cybCoverageRatio < CHINEXT_MIN_COVERAGE_RATIO
+  ) {
+    const errMsg = `全市场行情覆盖率不足（全市场 ${quoteRes.quotedCount}/${quoteRes.catalogCount} = ${(
+      quoteRes.coverageRatio * 100
+    ).toFixed(1)}% < ${FULL_MARKET_MIN_COVERAGE_RATIO * 100}%，创业板 ${quoteRes.cybQuotedCount}/${
+      quoteRes.cybCatalogCount
+    } = ${(quoteRes.cybCoverageRatio * 100).toFixed(1)}% < ${
+      CHINEXT_MIN_COVERAGE_RATIO * 100
+    }%，失败批次 ${quoteRes.failedBatchCount}/${quoteRes.totalBatches}），按 Fail-Closed 中止扫描并拒绝覆盖快照`;
+    console.error(`[full-market-scanner] ${errMsg}`);
+    throw new Error(errMsg);
+  }
+
+  const quotesByCode = quoteRes.byCode;
   const allQuotes = Array.from(quotesByCode.values());
   const breadth = computeFullMarketBreadth(catalog.length, allQuotes);
   const chiNextBreadth = computeChiNextRealBreadth(allQuotes, breadth.circuitBreakerLevel);
@@ -942,25 +1083,24 @@ export async function runFullMarketDiscoveryScan(options?: {
   };
   for (const e of events) byCategory[e.category] += 1;
 
-  const riskMineBlacklist = events.filter((e) => e.category === "risk_mine");
+  const riskMineBlacklist = [...events.filter((e) => e.category === "risk_mine")];
   const riskCodes = new Set(riskMineBlacklist.map((e) => e.code));
-  const static72RiskOverlap = riskMineBlacklist.filter((e) => e.inStatic72Pool);
 
-  // 1. 全市场公告催化黑马 TOP15（打破 72 股静态池限制！）
+  // 1. 全市场公告催化黑马预筛（排除 ST/停牌/面值退市风险低价股 <1.5元/流动性枯竭/一字板）
   const positiveEvents = events.filter((e) => e.category !== "risk_mine" && !riskCodes.has(e.code));
   const seenCat = new Set<string>();
-  const catalystDarkHorses: FullMarketCandidate[] = [];
+  const rawCatalystDarkHorses: FullMarketCandidate[] = [];
   for (const ev of positiveEvents) {
     if (seenCat.has(ev.code)) continue;
     const q = quotesByCode.get(ev.code);
     if (!q || q.isSt || q.isSuspended) continue;
-    // 排除一字无量涨停与流动性枯竭(<0.3亿)
+    if (q.latestPrice < 1.5) continue;
     if (q.turnoverAmountBillion < 0.3) continue;
     const is20cm = q.board === "CYB" || q.board === "KCB";
     if ((is20cm ? q.changePct >= 19.5 : q.changePct >= 9.8) && q.amplitude <= 0.5) continue;
 
     seenCat.add(ev.code);
-    catalystDarkHorses.push({
+    rawCatalystDarkHorses.push({
       code: q.code,
       symbol: q.symbol,
       name: q.name,
@@ -979,15 +1119,14 @@ export async function runFullMarketDiscoveryScan(options?: {
         q.totalCapBillion !== null ? `${q.totalCapBillion.toFixed(0)}亿` : "--"
       }、成交额 ${q.turnoverAmountBillion.toFixed(2)}亿、当日 ${
         q.changePct >= 0 ? "+" : ""
-      }${q.changePct.toFixed(2)}%。`,
+      }${q.changePct.toFixed(2)}%（已过近30日双源法定公告排雷）。`,
       eventTitle: ev.title,
       eventDate: ev.announcementDate,
       eventUrl: ev.pdfUrl,
       targetSystem: ev.mappedSystems.join(" / "),
     });
   }
-  catalystDarkHorses.sort((a, b) => {
-    // 优先 72 股池外中小市值 + 高活跃催化
+  rawCatalystDarkHorses.sort((a, b) => {
     const capScoreA = a.totalCapBillion !== null && a.totalCapBillion <= 200 ? 20 : 8;
     const capScoreB = b.totalCapBillion !== null && b.totalCapBillion <= 200 ? 20 : 8;
     return (
@@ -996,8 +1135,8 @@ export async function runFullMarketDiscoveryScan(options?: {
     );
   });
 
-  // 2. 全市场资金活跃突破先锋 TOP12（非ST、非排雷、非一字涨停、成交额>=5亿、涨幅>=5%）
-  const shortTermBreakouts: FullMarketCandidate[] = allQuotes
+  // 2. 全市场资金活跃突破先锋预筛
+  const rawShortTermBreakouts: FullMarketCandidate[] = allQuotes
     .filter((q) => {
       if (q.isSt || q.isSuspended || riskCodes.has(q.code)) return false;
       const is20cm = q.board === "CYB" || q.board === "KCB";
@@ -1016,7 +1155,7 @@ export async function runFullMarketDiscoveryScan(options?: {
         Math.min(18, b.turnoverAmountBillion) -
         (a.changePct * 1.5 + Math.min(18, a.turnoverAmountBillion))
     )
-    .slice(0, 12)
+    .slice(0, 18)
     .map((q) => {
       const is20cm = q.board === "CYB" || q.board === "KCB";
       return {
@@ -1038,13 +1177,13 @@ export async function runFullMarketDiscoveryScan(options?: {
           2
         )}%、振幅 ${q.amplitude.toFixed(1)}%、成交额 ${q.turnoverAmountBillion.toFixed(
           1
-        )}亿、换手 ${q.turnoverRatePct !== null ? `${q.turnoverRatePct.toFixed(1)}%` : "--"}（非一字不可成交，已过巨潮排雷）。`,
+        )}亿、换手 ${q.turnoverRatePct !== null ? `${q.turnoverRatePct.toFixed(1)}%` : "--"}（非一字不可成交，已过近30日双源法定公告排雷）。`,
         targetSystem: is20cm ? "创业板20CM / 最强交易机会" : "最强交易机会 V1.1",
       };
     });
 
-  // 3. 全市场中小盘低估值右侧企稳初筛 TOP12（30–180亿、0<PE<=25、0<PB<=3.5、成交>=2亿、当日+0.5%~+7%）
-  const valueInflectionScreen: FullMarketCandidate[] = allQuotes
+  // 3. 全市场中小盘低估值右侧企稳预筛
+  const rawValueInflectionScreen: FullMarketCandidate[] = allQuotes
     .filter((q) => {
       if (q.isSt || q.isSuspended || riskCodes.has(q.code)) return false;
       return (
@@ -1067,7 +1206,7 @@ export async function runFullMarketDiscoveryScan(options?: {
       const scoreB = (25 - (b.peTtm ?? 25)) * 2 + Math.min(15, b.turnoverAmountBillion * 2) + b.changePct;
       return scoreB - scoreA;
     })
-    .slice(0, 12)
+    .slice(0, 18)
     .map((q) => ({
       code: q.code,
       symbol: q.symbol,
@@ -1087,9 +1226,93 @@ export async function runFullMarketDiscoveryScan(options?: {
         1
       )}、PB ${q.pb?.toFixed(2)}、成交额 ${q.turnoverAmountBillion.toFixed(
         1
-      )}亿、当日 +${q.changePct.toFixed(2)}%（已过近 7 日巨潮减持/立案排雷，建议进一步核查同花顺 ROE 与现金流）。`,
+      )}亿、当日 +${q.changePct.toFixed(2)}%（已过近30日双源法定公告排雷，建议进一步核查同花顺 ROE 与现金流）。`,
       targetSystem: "未定价价值重估 V1.1",
     }));
+
+  // Batch 2 P0：统一 Fail-Closed——对全部进入展示池的候选标的执行逐股近 30 日双源法定公告排雷；
+  // 凡命中风险（risk_vetoed）或风控源不可用（source_unavailable）一律拦截移出候选，绝不放行未核验池外股！
+  const candidatePoolCodes = Array.from(
+    new Set([
+      ...rawCatalystDarkHorses.slice(0, 20).map((c) => c.code),
+      ...rawShortTermBreakouts.map((c) => c.code),
+      ...rawValueInflectionScreen.map((c) => c.code),
+    ])
+  );
+  const candidateAudit =
+    candidatePoolCodes.length > 0
+      ? await auditStocksCninfoRisk(candidatePoolCodes, {
+          lookbackDays: 30,
+          concurrency: 6,
+          timeoutMs: 5500,
+          retries: 1,
+          fetchImpl: options?.riskFetchImpl,
+        })
+      : {
+          results: new Map(),
+          riskCheckedAt: new Date().toISOString(),
+          verifiedCount: 0,
+          vetoedCount: 0,
+          unavailableCount: 0,
+        };
+
+  const riskSourceErrors = [...cninfoRes.riskSourceErrors];
+  for (const [code, audit] of candidateAudit.results.entries()) {
+    if (audit.status === "risk_vetoed" && !riskCodes.has(code)) {
+      riskCodes.add(code);
+      const q = quotesByCode.get(code);
+      const ev = audit.riskEvents[0];
+      if (ev) {
+        riskMineBlacklist.unshift({
+          id: `AUDIT-${code}-${ev.announcementDate}`,
+          code,
+          symbol: code.split(".")[0],
+          name: q?.name ?? code,
+          boardLabel: q ? BOARD_FULL_LABELS[q.board] : "",
+          category: "risk_mine",
+          categoryLabel: `${ev.categoryLabel} [K·逐股30日排雷]`,
+          title: ev.title,
+          announcementDate: ev.announcementDate,
+          pdfUrl: ev.pdfUrl,
+          inStatic72Pool: RESEARCH_PROFILE_BY_CODE.has(code),
+          latestPrice: q && !q.isSuspended ? q.latestPrice : null,
+          changePct: q && !q.isSuspended ? q.changePct : null,
+          totalCapBillion: q?.totalCapBillion ?? null,
+          peTtm: q?.peTtm ?? null,
+          pb: q?.pb ?? null,
+          turnoverAmountBillion: q && !q.isSuspended ? q.turnoverAmountBillion : null,
+          mappedSystems: ["全体系排雷黑名单"],
+        });
+      }
+    }
+  }
+  if (candidateAudit.unavailableCount > 0) {
+    riskSourceErrors.push(
+      `逐股 30 日双源排雷有 ${candidateAudit.unavailableCount}/${candidatePoolCodes.length} 只候选因公告源不可用被 Fail-Closed 拦截`
+    );
+  }
+
+  const isCandidateVerifiedClean = (c: FullMarketCandidate) =>
+    candidateAudit.results.get(c.code.toUpperCase())?.status === "verified_clean";
+
+  const catalystDarkHorses = rawCatalystDarkHorses
+    .slice(0, 20)
+    .filter(isCandidateVerifiedClean)
+    .slice(0, 15);
+  const shortTermBreakouts = rawShortTermBreakouts
+    .filter(isCandidateVerifiedClean)
+    .slice(0, 12);
+  const valueInflectionScreen = rawValueInflectionScreen
+    .filter(isCandidateVerifiedClean)
+    .slice(0, 12);
+  const static72RiskOverlap = riskMineBlacklist.filter((e) => e.inStatic72Pool);
+
+  let finalRiskSourceStatus: "ok" | "partial_degraded" | "unavailable" = cninfoRes.riskSourceStatus;
+  if (candidatePoolCodes.length > 0 && candidateAudit.unavailableCount === candidatePoolCodes.length) {
+    finalRiskSourceStatus = "unavailable";
+  } else if (candidateAudit.unavailableCount > 0 && finalRiskSourceStatus === "ok") {
+    finalRiskSourceStatus = "partial_degraded";
+  }
 
   const report: FullMarketDiscoveryReport = {
     scanDate: bj.dateStr,
@@ -1102,25 +1325,40 @@ export async function runFullMarketDiscoveryScan(options?: {
     ],
     breadth,
     chiNextBreadth,
-    cninfoRiskSourceStatus: cninfoRes.riskSourceStatus,
-    cninfoRiskSourceErrors: cninfoRes.riskSourceErrors,
+    cninfoRiskSourceStatus: finalRiskSourceStatus,
+    cninfoRiskSourceErrors: riskSourceErrors,
+    quoteCoverage: {
+      quotedCount: quoteRes.quotedCount,
+      catalogCount: quoteRes.catalogCount,
+      coverageRatio: round4(quoteRes.coverageRatio),
+      cybQuotedCount: quoteRes.cybQuotedCount,
+      cybCatalogCount: quoteRes.cybCatalogCount,
+      cybCoverageRatio: round4(quoteRes.cybCoverageRatio),
+      failedBatchCount: quoteRes.failedBatchCount,
+      totalBatches: quoteRes.totalBatches,
+    },
     announcementsSummary: {
       lookbackDays,
       totalEventsCaptured: events.length,
       byCategory,
     },
-    catalystDarkHorses: catalystDarkHorses.slice(0, 15),
+    catalystDarkHorses,
     shortTermBreakouts,
     valueInflectionScreen,
-    riskMineBlacklist: riskMineBlacklist.slice(0, 25),
+    riskMineBlacklist: riskMineBlacklist.slice(0, 30),
     static72RiskOverlap,
     dataGaps: [
-      "[K] 5,225 只沪深 A 股实时/收盘价格、涨停/跌停/炸板率与全市场成交额均为真实全量扫描；北交所 30CM 暂未纳入目录。",
-      "[G] 巨潮法定公告为近 7 日标题关键词高精度提取（附官方 PDF 链接供人工终审），尚未解析 PDF 正文金额/占营收比。",
+      `[K] 本次实采 ${quoteRes.quotedCount}/${quoteRes.catalogCount}（${(
+        quoteRes.coverageRatio * 100
+      ).toFixed(1)}%），创业板 ${quoteRes.cybQuotedCount}/${quoteRes.cybCatalogCount}（${(
+        quoteRes.cybCoverageRatio * 100
+      ).toFixed(1)}%）；北交所 30CM 暂未纳入目录。`,
+      "[K/G] 全部最终展示候选均已通过近 30 日巨潮/东财双源逐股 Fail-Closed 法定公告排雷（风控源异常标的已直接移出，绝不静默放行）；尚未解析 PDF 正文金额/占营收比。",
     ],
   };
 
   let persistedToCloud = false;
+  let persistedToLocal = false;
   if (options?.persist !== false) {
     if (isSupabaseServerPersistenceConfigured()) {
       const [okSnap] = await Promise.all([
@@ -1180,15 +1418,26 @@ export async function runFullMarketDiscoveryScan(options?: {
         JSON.stringify(report, null, 2),
         "utf-8"
       );
-    } catch {
-      // Vercel 只读文件系统静默降级
+      persistedToLocal = true;
+    } catch (err) {
+      if (!persistedToCloud) {
+        console.error(
+          `[full-market-scanner] 全市场快照云端与本地双写均失败 (${report.scanDate}):`,
+          err instanceof Error ? err.message : String(err)
+        );
+      }
     }
   }
 
   return {
     ...report,
-    storageBackend: persistedToCloud ? "supabase" : "local_json",
+    storageBackend: persistedToCloud
+      ? "supabase"
+      : persistedToLocal
+      ? "local_json"
+      : "none",
     persistedToCloud,
+    persistedToLocal,
   };
 }
 

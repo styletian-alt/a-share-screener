@@ -15,6 +15,7 @@ import { generateMultiSystemRecommendations } from "@/lib/research/recommendatio
 import {
   applyIncrementalRiskRecheckToRecommendations,
   auditStocksCninfoRisk,
+  collectRecommendationCodes,
   isRiskCheckStale,
 } from "@/lib/research/risk-guard";
 
@@ -82,13 +83,7 @@ export async function GET(request: Request) {
             staleCheck.stale &&
             isEligibleForIncrementalRecheck(existingFile.date, latestArchiveDate, bj.dateStr)
           ) {
-            const allItems = [
-              ...finalData.groups["short-term"].items,
-              ...finalData.groups["value-reval"].items,
-              ...finalData.groups["ai-industry"].items,
-              ...finalData.groups["chinext-20cm"].items,
-            ];
-            const uniqueCodes = Array.from(new Set(allItems.map((it) => it.code.toUpperCase())));
+            const uniqueCodes = collectRecommendationCodes(finalData);
             if (uniqueCodes.length > 0) {
               const audit = await auditStocksCninfoRisk(uniqueCodes, {
                 lookbackDays: 30,

@@ -10,6 +10,7 @@ import {
 import {
   applyIncrementalRiskRecheckToRecommendations,
   auditStocksCninfoRisk,
+  collectRecommendationCodes,
 } from "@/lib/research/risk-guard";
 
 export const runtime = "nodejs";
@@ -74,13 +75,7 @@ export async function GET(request: Request) {
       );
     }
 
-    const allItems = [
-      ...picked.record.data.groups["short-term"].items,
-      ...picked.record.data.groups["value-reval"].items,
-      ...picked.record.data.groups["ai-industry"].items,
-      ...picked.record.data.groups["chinext-20cm"].items,
-    ];
-    const uniqueCodes = Array.from(new Set(allItems.map((it) => it.code.toUpperCase())));
+    const uniqueCodes = collectRecommendationCodes(picked.record.data);
 
     const audit = await auditStocksCninfoRisk(uniqueCodes, {
       lookbackDays: 30,
@@ -103,6 +98,26 @@ export async function GET(request: Request) {
       data: applied.updated,
     });
 
+    const persisted =
+      process.env.VERCEL === "1"
+        ? Boolean(saved.persistedToCloud)
+        : Boolean(saved.persistedToCloud || saved.persistedToLocal);
+    if (!persisted) {
+      console.error(
+        `[cron/risk-recheck] 风控复检结果持久化失败 (${targetFile.date}/${picked.slot}, backend=${saved.storageBackend})`
+      );
+      return NextResponse.json(
+        {
+          ok: false,
+          error: "增量风控复检结果未能持久化至云端 Supabase 或本地磁盘（禁止只读盘伪报成功）",
+          targetDate: targetFile.date,
+          targetScanSlot: picked.slot,
+          storageBackend: saved.storageBackend ?? "none",
+        },
+        { status: 500, headers: { "Cache-Control": "no-store" } }
+      );
+    }
+
     return NextResponse.json(
       {
         ok: true,
@@ -117,7 +132,9 @@ export async function GET(request: Request) {
         revokedCardsCount: applied.revokedCount,
         degradedCardsCount: applied.degradedCount,
         revokedItems: applied.revokedItems,
+        storageBackend: saved.storageBackend ?? "none",
         persistedToCloud: Boolean(saved.persistedToCloud),
+        persistedToLocal: Boolean(saved.persistedToLocal),
       },
       { headers: { "Cache-Control": "no-store" } }
     );

@@ -4,7 +4,10 @@ import {
   readThsServerConfig,
   validateSafeExternalUrl,
 } from "@/lib/data/ths-config";
-import type { MultiSystemRecommendationsResponse } from "./recommendation-engine";
+import type {
+  LiveRecommendationItem,
+  MultiSystemRecommendationsResponse,
+} from "./recommendation-engine";
 import type { SystemId } from "./types";
 
 /**
@@ -85,22 +88,22 @@ export type FetchLike = (
 // ============================================================================
 
 const REDUCTION_POSITIVE_EXEMPT_RE =
-  /承诺不减持|自愿承诺.{0,8}不减持|不减持|终止减持|取消减持|提前终止减持|减持计划届满且未减持|未减持|放弃减持|延长锁定期/;
+  /(?:自愿)?承诺.{0,12}不减持(?:公司)?(?:股份)?|(?:提前)?终止.{0,4}减持(?:股份)?(?:计划)?|取消.{0,4}减持(?:股份)?(?:计划)?|放弃.{0,4}减持(?:股份)?(?:计划)?|减持(?:股份)?计划(?:期限)?届满(?:且|暨)?未(?:实施)?减持(?!完毕|完成|完)|未实施减持|未减持(?!完毕|完成|完)|不减持/g;
 
 const REGULATORY_EXEMPT_RE =
-  /不予立案|撤回立案|撤销.{0,6}风险警示|解除留置|恢复上市|恢复交易|不予行政处罚/;
+  /不予立案|撤回立案|撤销.{0,6}风险警示|解除留置|恢复上市|恢复交易|不予行政处罚|(?:不存在|无)(?:非经营性)?资金占用|不涉及财务造假/g;
 
 const IMPAIRMENT_EXEMPT_RE =
-  /不存在资金占用|无资金占用|不存在违规担保|无违规担保|未发生.{0,6}减值|不涉及财务造假/;
+  /(?:不存在|无)(?:非经营性)?(?:资金占用|违规担保)(?:[及、和与](?:非经营性)?(?:资金占用|违规担保))*|未发生.{0,6}减值|不涉及财务造假/g;
 
 const REGULATORY_RISK_RE =
-  /(立案调查|立案告知书|收到.{0,6}立案|被证监会立案|退市风险警示|\*ST|实施.{0,6}风险警示|停牌核查|留置|资金占用|财务造假|行政监管措施|警示函|监管函|问询函|关注函|责令改正|通报批评|公开谴责|行政处罚)/i;
+  /(立案调查|立案告知书|收到.{0,6}立案|被证监会立案|退市风险警示|其他风险警示|实施ST|\*ST|实施.{0,6}风险警示|终止上市|退市整理|停牌核查|留置|刑事强制措施|涉嫌违法违规|破产重整|预重整|债券违约|银行账户被冻结|资金占用|财务造假|会计差错更正|行政监管措施|警示函|监管函|问询函|关注函|责令改正|通报批评|公开谴责|行政处罚|市场禁入)/i;
 
 const IMPAIRMENT_RISK_RE =
-  /(存货减值|存货跌价|资产减值|商誉减值|大额计提|计提.{0,10}减值|业绩预告修正.{0,8}(?:亏|降|减)|业绩预亏|违规担保|非标审计|无法表示意见|保留意见)/;
+  /(存货减值|存货跌价|资产减值|商誉减值|大额计提|计提.{0,10}减值|业绩预告修正.{0,8}(?:亏|降|减)|业绩预亏|业绩预减|业绩首亏|业绩续亏|由盈转亏|违规担保|非标审计|无法表示意见|保留意见|否定意见|持续经营能力存在重大不确定性)/;
 
 const REDUCTION_RISK_RE =
-  /(减持.{0,6}计划|减持股份预披露|拟减持|集中竞价减持|大宗交易减持|大额减持|清仓式减持|减持超过)/;
+  /(减持.{0,6}计划|减持股份.{0,4}预披露|拟减持|集中竞价减持|大宗交易减持|大额减持|清仓式减持|减持.{0,6}(?:超过|达到|比例|进展|结果|过半)|询价转让|协议转让.{0,6}减持)/;
 
 export function classifyAnnouncementRisk(rawTitle: string): AnnouncementRiskClassification {
   const title = rawTitle.replace(/<[^>]+>/g, "").trim();
@@ -108,53 +111,53 @@ export function classifyAnnouncementRisk(rawTitle: string): AnnouncementRiskClas
     return { isRisk: false, category: null, categoryLabel: null, matchedKeyword: null };
   }
 
-  // ① 监管立案 / 行政监管措施 / 警示函 / 留置 / 资金占用 / 财务造假 / 停牌核查 / *ST
-  const regMatch = title.match(REGULATORY_RISK_RE);
+  // ① 监管立案 / 行政监管措施 / 警示函 / 留置 / 资金占用 / 财务造假 / 停牌核查 / ST / *ST / 退市
+  // 剔除明确豁免片段后再检测剩余文本，彻底杜绝混合公告（如“行政处罚决定书及不予行政处罚决定书”）被误豁免
+  const regSanitized = title.replace(REGULATORY_EXEMPT_RE, "");
+  const regMatch = regSanitized.match(REGULATORY_RISK_RE);
   if (regMatch) {
-    const exempt = title.match(REGULATORY_EXEMPT_RE);
-    if (!exempt) {
-      return {
-        isRisk: true,
-        category: "regulatory_enforcement",
-        categoryLabel: "监管警示/立案/造假/风险警示",
-        matchedKeyword: regMatch[1] ?? regMatch[0],
-      };
-    }
-  }
-
-  // ② 重大存货/资产/商誉减值 / 业绩预亏修正 / 违规担保
-  const impMatch = title.match(IMPAIRMENT_RISK_RE);
-  if (impMatch) {
-    const exempt = title.match(IMPAIRMENT_EXEMPT_RE);
-    if (!exempt) {
-      return {
-        isRisk: true,
-        category: "financial_impairment_mine",
-        categoryLabel: "重大减值/业绩雷/违规担保",
-        matchedKeyword: impMatch[1] ?? impMatch[0],
-      };
-    }
-  }
-
-  // ③ 重要股东减持（先判利好豁免白名单，绝不误杀“承诺不减持/终止减持/未减持”）
-  const redExempt = title.match(REDUCTION_POSITIVE_EXEMPT_RE);
-  if (redExempt) {
     return {
-      isRisk: false,
-      category: null,
-      categoryLabel: null,
-      matchedKeyword: null,
-      exemptedBy: redExempt[0],
+      isRisk: true,
+      category: "regulatory_enforcement",
+      categoryLabel: "监管警示/立案/造假/风险警示",
+      matchedKeyword: regMatch[1] ?? regMatch[0],
     };
   }
 
-  const redMatch = title.match(REDUCTION_RISK_RE);
+  // ② 重大存货/资产/商誉减值 / 业绩预亏修正 / 违规担保 / 否定意见
+  // 同样采用剥离豁免短语后再判，防止“计提存货减值暨不存在违规担保”因后半句被误豁免
+  const impSanitized = title.replace(IMPAIRMENT_EXEMPT_RE, "");
+  const impMatch = impSanitized.match(IMPAIRMENT_RISK_RE);
+  if (impMatch) {
+    return {
+      isRisk: true,
+      category: "financial_impairment_mine",
+      categoryLabel: "重大减值/业绩雷/违规担保",
+      matchedKeyword: impMatch[1] ?? impMatch[0],
+    };
+  }
+
+  // ③ 重要股东减持：剥离完整豁免短语后再复检剩余文本，既绝不误杀“承诺不减持/提前终止减持计划/届满未实施减持”，
+  // 又杜绝混合公告（如“部分股东承诺不减持及部分股东拟减持”“未减持完毕”）绕过拦截
+  const redExemptMatches = title.match(REDUCTION_POSITIVE_EXEMPT_RE);
+  const redSanitized = title.replace(REDUCTION_POSITIVE_EXEMPT_RE, "");
+  const redMatch = redSanitized.match(REDUCTION_RISK_RE);
   if (redMatch) {
     return {
       isRisk: true,
       category: "shareholder_reduction",
       categoryLabel: "重要股东大额减持",
       matchedKeyword: redMatch[1] ?? redMatch[0],
+    };
+  }
+
+  if (redExemptMatches && redExemptMatches.length > 0) {
+    return {
+      isRisk: false,
+      category: null,
+      categoryLabel: null,
+      matchedKeyword: null,
+      exemptedBy: redExemptMatches[0],
     };
   }
 
@@ -394,14 +397,36 @@ async function auditBatchViaEastMoney(
     };
 
     const p1 = await fetchPage(1);
-    if (!p1 || typeof p1 !== "object" || !p1.data || !Array.isArray(p1.data.list)) {
+    // 严格校验 success === 1 与 list 数组：防止东财限流返回 { success: 0, data: { list: [] } } 被误判 verified_clean
+    if (
+      !p1 ||
+      typeof p1 !== "object" ||
+      p1.success !== 1 ||
+      !p1.data ||
+      !Array.isArray(p1.data.list)
+    ) {
       return null;
     }
     const allItems: EastMoneyNoticeRaw[] = [...p1.data.list];
     const totalHits = Number(p1.data.total_hits ?? allItems.length);
-    if (totalHits > 100) {
-      const p2 = await fetchPage(2).catch(() => null);
-      if (p2?.data?.list) allItems.push(...p2.data.list);
+    const totalPages = Math.ceil(totalHits / 100);
+    // 若单批 6 股总公告超 1000 条（超 10 页），直接回退逐股查询防止静默截断
+    if (totalPages > 10) {
+      return null;
+    }
+    // 严格完整翻页：任意一页失败或 success !== 1 即整体返回 null，触发切源或 Fail-Closed，绝不吞错放行！
+    for (let page = 2; page <= totalPages; page++) {
+      const px = await fetchPage(page);
+      if (
+        !px ||
+        typeof px !== "object" ||
+        px.success !== 1 ||
+        !px.data ||
+        !Array.isArray(px.data.list)
+      ) {
+        return null;
+      }
+      allItems.push(...px.data.list);
     }
 
     const hitsByFullCode = new Map<string, RiskAnnouncementHit[]>();
@@ -558,6 +583,18 @@ export async function auditStocksCninfoRisk(
         while (cursor < targetList.length) {
           const code = targetList[cursor++];
           const [code6, market] = code.split(".");
+          if (market === "BJ") {
+            // 北交所不在 szse_stock.json 中，交由东财镜像处理或 Fail-Closed
+            failedCodes.push(code);
+            results.set(code, {
+              code,
+              status: "source_unavailable",
+              riskCheckedAt,
+              riskEvents: [],
+              failClosedReason: `公告风控源不可用，未通过合规核验（北交所 ${code} 需由东财公告镜像核验）`,
+            });
+            continue;
+          }
           const orgId = orgMap!.get(code6);
           if (!orgId) {
             failedCodes.push(code);
@@ -573,48 +610,82 @@ export async function auditStocksCninfoRisk(
 
           try {
             const col = market === "SH" ? "sse" : "szse";
-            const body = new URLSearchParams({
-              pageNum: "1",
-              pageSize: "30",
-              column: col,
-              tabName: "fulltext",
-              plate: "",
-              stock: `${code6},${orgId}`,
-              searchkey: "",
-              secid: "",
-              category: "",
-              trade: "",
-              seDate,
-              sortName: "",
-              sortType: "",
-              isHLtitle: "false",
-            });
+            const fetchCninfoPage = async (pageNum: number) => {
+              const body = new URLSearchParams({
+                pageNum: String(pageNum),
+                pageSize: "30",
+                column: col,
+                tabName: "fulltext",
+                plate: "",
+                stock: `${code6},${orgId}`,
+                searchkey: "",
+                secid: "",
+                category: "",
+                trade: "",
+                seDate,
+                sortName: "",
+                sortType: "",
+                isHLtitle: "false",
+              });
 
-            const res = await fetchWithRetry(
-              "http://www.cninfo.com.cn/new/hisAnnouncement/query",
-              {
-                method: "POST",
-                headers: {
-                  "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
-                  "User-Agent": "Mozilla/5.0",
-                  Referer:
-                    "http://www.cninfo.com.cn/new/commonUrl/pageOfSearch?url=disclosure/list/search",
+              const res = await fetchWithRetry(
+                "http://www.cninfo.com.cn/new/hisAnnouncement/query",
+                {
+                  method: "POST",
+                  headers: {
+                    "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
+                    "User-Agent": "Mozilla/5.0",
+                    Referer:
+                      "http://www.cninfo.com.cn/new/commonUrl/pageOfSearch?url=disclosure/list/search",
+                  },
+                  body: body.toString(),
                 },
-                body: body.toString(),
-              },
-              { timeoutMs, retries, fetchImpl }
-            );
+                { timeoutMs, retries, fetchImpl }
+              );
 
-            const json = (await res.json()) as {
-              announcements?: CninfoAnnouncementRaw[] | null;
+              return (await res.json()) as {
+                announcements?: CninfoAnnouncementRaw[] | null;
+                totalAnnouncement?: number;
+                hasMore?: boolean;
+              };
             };
-            if (!json || typeof json !== "object" || !Array.isArray(json.announcements)) {
+
+            const p1 = await fetchCninfoPage(1);
+            if (!p1 || typeof p1 !== "object") {
+              throw new Error("CNINFO response invalid JSON object");
+            }
+            let allAnnouncements: CninfoAnnouncementRaw[];
+            if (Array.isArray(p1.announcements)) {
+              allAnnouncements = [...p1.announcements];
+            } else if (p1.announcements === null && p1.totalAnnouncement === 0) {
+              // 巨潮 0 公告时合法返回 { announcements: null, totalAnnouncement: 0 }
+              allAnnouncements = [];
+            } else {
               throw new Error("CNINFO response missing announcements array");
+            }
+
+            const totalAnn =
+              typeof p1.totalAnnouncement === "number" && Number.isFinite(p1.totalAnnouncement)
+                ? p1.totalAnnouncement
+                : allAnnouncements.length;
+            const totalPages = Math.max(1, Math.ceil(totalAnn / 30));
+            const maxCninfoPages = 5; // 最多 150 条单股 30 日公告；若仍超限则 Fail-Closed 切源
+            if (totalPages > maxCninfoPages) {
+              throw new Error(`CNINFO totalAnnouncement=${totalAnn} exceeds single-stock pagination cap`);
+            }
+            let needMore = totalPages > 1 || p1.hasMore === true;
+            for (let page = 2; needMore && page <= Math.max(totalPages, maxCninfoPages); page++) {
+              const px = await fetchCninfoPage(page);
+              if (!px || typeof px !== "object" || !Array.isArray(px.announcements)) {
+                throw new Error(`CNINFO page ${page} invalid announcements`);
+              }
+              allAnnouncements.push(...px.announcements);
+              needMore = page < totalPages || (px.hasMore === true && px.announcements.length > 0);
             }
 
             const riskEvents: RiskAnnouncementHit[] = [];
             const seenTitles = new Set<string>();
-            for (const raw of json.announcements) {
+            for (const raw of allAnnouncements) {
               const title = String(raw.announcementTitle ?? "").replace(/<[^>]+>/g, "").trim();
               if (!title || seenTitles.has(title)) continue;
               const cls = classifyAnnouncementRisk(title);
@@ -973,6 +1044,115 @@ const ALL_SYSTEMS: SystemId[] = [
   "chinext-20cm",
 ];
 
+/**
+ * 收集四大主列表 + 体系三独立三榜与共振子榜的全部去重股票代码，确保增量复检不遗漏 AI 子榜卡片。
+ */
+export function collectRecommendationCodes(
+  data: MultiSystemRecommendationsResponse
+): string[] {
+  const codes = new Set<string>();
+  for (const sid of ALL_SYSTEMS) {
+    for (const it of data.groups[sid]?.items ?? []) {
+      codes.add(it.code.toUpperCase());
+    }
+  }
+  const ai = data.aiIndustryRankings;
+  if (ai) {
+    for (const list of [
+      ai.certaintyTop,
+      ai.highOddsTop,
+      ai.tradingTop,
+      ai.resonanceItems,
+    ]) {
+      for (const it of list ?? []) {
+        codes.add(it.code.toUpperCase());
+      }
+    }
+  }
+  return Array.from(codes);
+}
+
+function applyRiskAuditToCardItem(
+  item: LiveRecommendationItem,
+  audit: StockRiskAuditResult | undefined,
+  riskCheckedAt: string
+): {
+  nextItem: LiveRecommendationItem;
+  outcome: "unchanged" | "vetoed" | "degraded" | "clean";
+  reason?: string;
+} {
+  if (!audit) return { nextItem: item, outcome: "unchanged" };
+
+  if (audit.status === "risk_vetoed") {
+    const firstEv = audit.riskEvents[0];
+    const reason = `【增量复检一票否决】巨潮法定公告（${firstEv?.announcementDate ?? ""}）命中「${firstEv?.matchedKeyword ?? "重大风险"}」：《${firstEv?.title ?? "风险公告"}》`;
+    return {
+      outcome: "vetoed",
+      reason,
+      nextItem: {
+        ...item,
+        pool: "eliminated" as const,
+        positionRiskFactor: 0,
+        positionRiskNotes: [reason, ...(item.positionRiskNotes ?? [])],
+        riskCheckedAt,
+        riskSourceStatus: "risk_vetoed" as const,
+        riskAuditSummary: reason,
+        tradePlanRevoked: true,
+        radarEventUrl: firstEv?.pdfUrl ?? item.radarEventUrl,
+        recommendReason: `${reason}；原交易预案已自动撤销，仓位系数强制归零（×0）。`,
+        riskWarning: `${reason}；${item.riskWarning}`,
+        triggerCondition: "【预案已撤销】增量风控复检命中重大负面公告，禁止开仓买入！",
+        intradayScenarios: item.intradayScenarios
+          ? {
+              beatExpectation: "【预案已撤销】命中监管/减值/减持重大利空，严禁任何形式追高或介入。",
+              meetExpectation: "【预案已撤销】命中重大负面公告，原买入区间作废。",
+              missExpectation: "【预案已撤销】直接放弃买入，已持仓者按风控纪律评估减仓止损。",
+              invalidationSignals: [reason],
+            }
+          : undefined,
+      },
+    };
+  }
+
+  if (audit.status === "source_unavailable") {
+    const reason = audit.failClosedReason ?? "公告风控源不可用，未通过合规核验";
+    return {
+      outcome: "degraded",
+      reason,
+      nextItem: {
+        ...item,
+        pool: "eliminated" as const,
+        positionRiskFactor: 0,
+        positionRiskNotes: [reason, ...(item.positionRiskNotes ?? [])],
+        riskCheckedAt,
+        riskSourceStatus: "degraded_blocked" as const,
+        riskAuditSummary: reason,
+        tradePlanRevoked: true,
+        recommendReason: `${reason}；Fail-Closed 保护已禁止进入正式池并将仓位归零（×0）。`,
+        triggerCondition: "【风控源不可用】公告核验失败，严格执行 Fail-Closed 暂停开仓。",
+        intradayScenarios: item.intradayScenarios
+          ? {
+              beatExpectation: "【风控降级拦截】公告风控源不可用，未通过合规核验，禁止开仓。",
+              meetExpectation: "【风控降级拦截】待公告核验恢复后再评估，禁止盲买。",
+              missExpectation: "【风控降级拦截】放弃买入。",
+              invalidationSignals: [reason],
+            }
+          : undefined,
+      },
+    };
+  }
+
+  return {
+    outcome: "clean",
+    nextItem: {
+      ...item,
+      riskCheckedAt,
+      riskSourceStatus: "verified_clean" as const,
+      riskAuditSummary: `巨潮近30日逐股公告核验无致命利空（${getBeijingTimeParts(new Date(riskCheckedAt)).dateStr}）`,
+    },
+  };
+}
+
 export function applyIncrementalRiskRecheckToRecommendations(
   data: MultiSystemRecommendationsResponse,
   auditMap: Map<string, StockRiskAuditResult>,
@@ -987,79 +1167,38 @@ export function applyIncrementalRiskRecheckToRecommendations(
   let degradedCount = 0;
   const revokedItems: Array<{ systemId: SystemId; code: string; name: string; reason: string }> =
     [];
+  const blockedCodes = new Set<string>();
+  const degradedCodes = new Set<string>();
 
   const nextGroups = { ...data.groups };
-  let overallStatus: "verified_clean" | "partial_degraded" | "degraded_blocked" = "verified_clean";
 
   for (const sid of ALL_SYSTEMS) {
     const grp = data.groups[sid];
     if (!grp) continue;
     const nextItems = grp.items.map((item) => {
-      const audit = auditMap.get(item.code.toUpperCase());
-      if (!audit) return item;
-
-      if (audit.status === "risk_vetoed") {
+      const codeKey = item.code.toUpperCase();
+      const res = applyRiskAuditToCardItem(item, auditMap.get(codeKey), riskCheckedAt);
+      if (res.outcome === "vetoed") {
         revokedCount += 1;
-        const firstEv = audit.riskEvents[0];
-        const reason = `【增量复检一票否决】巨潮法定公告（${firstEv?.announcementDate ?? ""}）命中「${firstEv?.matchedKeyword ?? "重大风险"}」：《${firstEv?.title ?? "风险公告"}》`;
-        revokedItems.push({ systemId: sid, code: item.code, name: item.name, reason });
-        return {
-          ...item,
-          pool: "eliminated" as const,
-          positionRiskFactor: 0,
-          positionRiskNotes: [reason, ...(item.positionRiskNotes ?? [])],
-          riskCheckedAt,
-          riskSourceStatus: "risk_vetoed" as const,
-          riskAuditSummary: reason,
-          tradePlanRevoked: true,
-          radarEventUrl: firstEv?.pdfUrl ?? item.radarEventUrl,
-          recommendReason: `${reason}；原交易预案已自动撤销，仓位系数强制归零（×0）。`,
-          riskWarning: `${reason}；${item.riskWarning}`,
-          triggerCondition: "【预案已撤销】增量风控复检命中重大负面公告，禁止开仓买入！",
-          intradayScenarios: item.intradayScenarios
-            ? {
-                beatExpectation: "【预案已撤销】命中监管/减值/减持重大利空，严禁任何形式追高或介入。",
-                meetExpectation: "【预案已撤销】命中重大负面公告，原买入区间作废。",
-                missExpectation: "【预案已撤销】直接放弃买入，已持仓者按风控纪律评估减仓止损。",
-                invalidationSignals: [reason],
-              }
-            : undefined,
-        };
-      }
-
-      if (audit.status === "source_unavailable") {
+        blockedCodes.add(codeKey);
+        revokedItems.push({
+          systemId: sid,
+          code: item.code,
+          name: item.name,
+          reason: res.reason ?? "命中重大负面公告",
+        });
+      } else if (res.outcome === "degraded") {
         degradedCount += 1;
-        overallStatus = "partial_degraded";
-        const reason = audit.failClosedReason ?? "公告风控源不可用，未通过合规核验";
-        revokedItems.push({ systemId: sid, code: item.code, name: item.name, reason });
-        return {
-          ...item,
-          pool: "eliminated" as const,
-          positionRiskFactor: 0,
-          positionRiskNotes: [reason, ...(item.positionRiskNotes ?? [])],
-          riskCheckedAt,
-          riskSourceStatus: "degraded_blocked" as const,
-          riskAuditSummary: reason,
-          tradePlanRevoked: true,
-          recommendReason: `${reason}；Fail-Closed 保护已禁止进入正式池并将仓位归零（×0）。`,
-          triggerCondition: "【风控源不可用】公告核验失败，严格执行 Fail-Closed 暂停开仓。",
-          intradayScenarios: item.intradayScenarios
-            ? {
-                beatExpectation: "【风控降级拦截】公告风控源不可用，未通过合规核验，禁止开仓。",
-                meetExpectation: "【风控降级拦截】待公告核验恢复后再评估，禁止盲买。",
-                missExpectation: "【风控降级拦截】放弃买入。",
-                invalidationSignals: [reason],
-              }
-            : undefined,
-        };
+        blockedCodes.add(codeKey);
+        degradedCodes.add(codeKey);
+        revokedItems.push({
+          systemId: sid,
+          code: item.code,
+          name: item.name,
+          reason: res.reason ?? "公告风控源不可用",
+        });
       }
-
-      return {
-        ...item,
-        riskCheckedAt,
-        riskSourceStatus: "verified_clean" as const,
-        riskAuditSummary: `巨潮近30日逐股公告核验无致命利空（${getBeijingTimeParts(new Date(riskCheckedAt)).dateStr}）`,
-      };
+      return res.nextItem;
     });
 
     nextGroups[sid] = {
@@ -1068,14 +1207,49 @@ export function applyIncrementalRiskRecheckToRecommendations(
     };
   }
 
-  if (degradedCount > 0 && degradedCount === auditMap.size) {
-    overallStatus = "degraded_blocked";
-  }
+  // 同步撤销体系三独立三榜与共振子榜中的已拦截/降级标的，杜绝子榜展示未撤销旧副本
+  const syncAiList = (items: LiveRecommendationItem[]) =>
+    items.map((item) => {
+      const codeKey = item.code.toUpperCase();
+      const res = applyRiskAuditToCardItem(item, auditMap.get(codeKey), riskCheckedAt);
+      if (res.outcome === "vetoed") {
+        blockedCodes.add(codeKey);
+      } else if (res.outcome === "degraded") {
+        blockedCodes.add(codeKey);
+        degradedCodes.add(codeKey);
+      }
+      return res.nextItem;
+    });
+
+  const nextAiRankings = data.aiIndustryRankings
+    ? {
+        ...data.aiIndustryRankings,
+        certaintyTop: syncAiList(data.aiIndustryRankings.certaintyTop),
+        highOddsTop: syncAiList(data.aiIndustryRankings.highOddsTop),
+        tradingTop: syncAiList(data.aiIndustryRankings.tradingTop),
+        resonanceItems: syncAiList(data.aiIndustryRankings.resonanceItems),
+      }
+    : undefined;
+
+  // 同步从跨体系共振条剔除所有已被撤销或风控降级拦截的标的
+  const nextResonances = (data.crossSystemResonances ?? []).filter(
+    (r) => !blockedCodes.has(r.code.toUpperCase())
+  );
+
+  // 按去重股票数（而非跨体系卡片累计数）准确判定全局风控降级状态
+  const overallStatus: "verified_clean" | "partial_degraded" | "degraded_blocked" =
+    degradedCodes.size === 0
+      ? "verified_clean"
+      : auditMap.size > 0 && degradedCodes.size >= auditMap.size
+      ? "degraded_blocked"
+      : "partial_degraded";
 
   return {
     updated: {
       ...data,
       groups: nextGroups,
+      ...(nextAiRankings ? { aiIndustryRankings: nextAiRankings } : {}),
+      crossSystemResonances: nextResonances,
       riskCheckedAt,
       riskSourceStatus: overallStatus,
     },
