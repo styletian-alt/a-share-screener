@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { verifyCronAuthorization } from "@/lib/security/api-guard";
 import {
   getBeijingNowInfo,
   getDailyScanStorageBackend,
@@ -9,20 +10,17 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
 
-function isAuthorizedCron(request: Request): boolean {
-  const secret = (process.env.CRON_SECRET ?? "").trim();
-  if (!secret) return true;
-  const auth = request.headers.get("authorization") ?? "";
-  return auth === `Bearer ${secret}`;
-}
-
 /**
  * GET /api/cron/weekly-review
  * 每个周六（北京时间 10:00 / UTC 02:00）自动对本周周一至周五的扫描数据进行复盘并落盘复盘结论与建议。
  */
 export async function GET(request: Request) {
-  if (!isAuthorizedCron(request)) {
-    return NextResponse.json({ ok: false, error: "Unauthorized" }, { status: 401 });
+  const authCheck = verifyCronAuthorization(request);
+  if (!authCheck.ok) {
+    return NextResponse.json(
+      { ok: false, error: authCheck.error },
+      { status: authCheck.status, headers: { "Cache-Control": "no-store" } }
+    );
   }
 
   const bj = getBeijingNowInfo();

@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { verifyCronAuthorization } from "@/lib/security/api-guard";
 import {
   getBeijingNowInfo,
   getPrimaryDataFromDailyFile,
@@ -15,13 +16,6 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
 
-function isAuthorizedCron(request: Request): boolean {
-  const secret = (process.env.CRON_SECRET ?? "").trim();
-  if (!secret) return true;
-  const auth = request.headers.get("authorization") ?? "";
-  return auth === `Bearer ${secret}`;
-}
-
 /**
  * GET /api/cron/risk-recheck?slot=08:45|21:30
  * P0-2 双节点二次风控复检定时任务：
@@ -31,8 +25,12 @@ function isAuthorizedCron(request: Request): boolean {
  * 仓位系数强制归零（×0）并撤销原交易预案。
  */
 export async function GET(request: Request) {
-  if (!isAuthorizedCron(request)) {
-    return NextResponse.json({ ok: false, error: "Unauthorized" }, { status: 401 });
+  const authCheck = verifyCronAuthorization(request);
+  if (!authCheck.ok) {
+    return NextResponse.json(
+      { ok: false, error: authCheck.error },
+      { status: authCheck.status, headers: { "Cache-Control": "no-store" } }
+    );
   }
 
   const { searchParams } = new URL(request.url);

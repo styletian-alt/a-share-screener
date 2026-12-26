@@ -892,31 +892,20 @@ export async function generateMultiSystemRecommendations(options?: {
   const coreCodes = RESEARCH_UNIVERSE.map((u) => u.code.toUpperCase());
   const radarCodes = radarSeeds.map((r) => r.code.toUpperCase());
   const targetCodes = [...coreCodes, ...radarCodes];
-  const origEnvCodes = process.env.THS_API_STOCK_CODES;
 
   // P0-1：行情快照与「巨潮近30日逐股定向公告排雷（6并发+超时重试+Fail-Closed）」并行执行
-  let snapshot;
-  let cninfoAudit;
-  try {
-    process.env.THS_API_STOCK_CODES = targetCodes.join(",");
-    [snapshot, cninfoAudit] = await Promise.all([
-      getStocksSnapshot({ mode: "auto" }),
-      auditStocksCninfoRisk(targetCodes, {
-        lookbackDays: 30,
-        concurrency: 6,
-        timeoutMs: 5500,
-        retries: 1,
-        fetchImpl: options?.cninfoFetchImpl,
-        bypassCache: options?.bypassRiskCache,
-      }),
-    ]);
-  } finally {
-    if (origEnvCodes === undefined) {
-      delete process.env.THS_API_STOCK_CODES;
-    } else {
-      process.env.THS_API_STOCK_CODES = origEnvCodes;
-    }
-  }
+  // Batch 1 P0：通过显式入参 stockCodes 传值，彻底消除运行时篡改全局 process.env.THS_API_STOCK_CODES 的并发竞态
+  const [snapshot, cninfoAudit] = await Promise.all([
+    getStocksSnapshot({ mode: "auto", stockCodes: targetCodes }),
+    auditStocksCninfoRisk(targetCodes, {
+      lookbackDays: 30,
+      concurrency: 6,
+      timeoutMs: 5500,
+      retries: 1,
+      fetchImpl: options?.cninfoFetchImpl,
+      bypassCache: options?.bypassRiskCache,
+    }),
+  ]);
 
   const riskCheckedAt = cninfoAudit.riskCheckedAt;
   const globalRiskSourceStatus: "verified_clean" | "partial_degraded" | "degraded_blocked" =

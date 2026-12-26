@@ -193,19 +193,16 @@ export async function generatePeriodReview(params: {
   let latestMarketDate = bj.dateStr;
 
   if (allCodes.size > 0) {
-    const origCodes = process.env.THS_API_STOCK_CODES;
-    try {
-      process.env.THS_API_STOCK_CODES = Array.from(allCodes).slice(0, 100).join(",");
-      const snap = await getStocksSnapshot({ mode: "auto" });
-      if (snap.meta.asOfLabel && /^\d{4}-\d{2}-\d{2}/.test(snap.meta.asOfLabel)) {
-        latestMarketDate = snap.meta.asOfLabel.slice(0, 10);
-      }
-      for (const s of snap.items) {
-        latestPriceByCode.set(s.code.toUpperCase(), s.latestPrice);
-      }
-    } finally {
-      if (origCodes === undefined) delete process.env.THS_API_STOCK_CODES;
-      else process.env.THS_API_STOCK_CODES = origCodes;
+    // Batch 1 P0：显式传入 stockCodes，彻底消除并发修改全局 process.env.THS_API_STOCK_CODES
+    const snap = await getStocksSnapshot({
+      mode: "auto",
+      stockCodes: Array.from(allCodes).slice(0, 100),
+    });
+    if (snap.meta.asOfLabel && /^\d{4}-\d{2}-\d{2}/.test(snap.meta.asOfLabel)) {
+      latestMarketDate = snap.meta.asOfLabel.slice(0, 10);
+    }
+    for (const s of snap.items) {
+      latestPriceByCode.set(s.code.toUpperCase(), s.latestPrice);
     }
   }
 

@@ -1,4 +1,8 @@
 import { NextResponse } from "next/server";
+import {
+  guardSensitiveOperation,
+  isAdminBearerAuthorized,
+} from "@/lib/security/api-guard";
 import { runNewHighHeteroScan } from "@/lib/research/new-high-engine";
 
 export const runtime = "nodejs";
@@ -14,10 +18,29 @@ export async function GET(request: Request) {
   try {
     const { searchParams } = new URL(request.url);
     const force = searchParams.get("force") === "true";
+    let isAdmin = isAdminBearerAuthorized(request);
+
+    if (force) {
+      const guard = guardSensitiveOperation(request, {
+        routeKey: "research:new-high:force",
+        cooldownMs: 5 * 60_000,
+      });
+      if (!guard.ok) {
+        const headers: Record<string, string> = { "Cache-Control": "no-store" };
+        if (guard.retryAfterSec) headers["Retry-After"] = String(guard.retryAfterSec);
+        return NextResponse.json(
+          { error: guard.error },
+          { status: guard.status, headers }
+        );
+      }
+      isAdmin = guard.isAdmin;
+    }
+
     const maxStocksRaw = Number(searchParams.get("maxStocks"));
+    const maxCap = isAdmin ? 360 : 280;
     const maxKlineStocks =
       Number.isFinite(maxStocksRaw) && maxStocksRaw >= 120
-        ? Math.min(360, Math.round(maxStocksRaw))
+        ? Math.min(maxCap, Math.round(maxStocksRaw))
         : 280;
 
     const report = await runNewHighHeteroScan({

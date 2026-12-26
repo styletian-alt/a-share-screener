@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { guardSensitiveOperation } from "@/lib/security/api-guard";
 import {
   getSupabaseServerStatus,
   testSupabasePersistenceTables,
@@ -15,6 +16,21 @@ export const dynamic = "force-dynamic";
 export async function GET(request: Request) {
   const { searchParams } = new URL(request.url);
   const shouldVerify = searchParams.get("verify") === "true";
+  if (shouldVerify) {
+    const guard = guardSensitiveOperation(request, {
+      routeKey: "research:archive:verify",
+      cooldownMs: 30_000,
+      requireAdminInProd: true,
+    });
+    if (!guard.ok) {
+      const headers: Record<string, string> = { "Cache-Control": "no-store" };
+      if (guard.retryAfterSec) headers["Retry-After"] = String(guard.retryAfterSec);
+      return NextResponse.json(
+        { error: guard.error },
+        { status: guard.status, headers }
+      );
+    }
+  }
   const supabase = getSupabaseServerStatus();
   const persistenceCheck = shouldVerify ? await testSupabasePersistenceTables() : undefined;
 
@@ -43,6 +59,19 @@ export async function GET(request: Request) {
  * 服务端校验预测快照必填要素（统一规范第 6、9 条）并生成防篡改指纹。
  */
 export async function POST(request: Request) {
+  const guard = guardSensitiveOperation(request, {
+    routeKey: "research:archive:post",
+    cooldownMs: 5_000,
+  });
+  if (!guard.ok) {
+    const headers: Record<string, string> = { "Cache-Control": "no-store" };
+    if (guard.retryAfterSec) headers["Retry-After"] = String(guard.retryAfterSec);
+    return NextResponse.json(
+      { ok: false, error: guard.error },
+      { status: guard.status, headers }
+    );
+  }
+
   try {
     const body = (await request.json()) as Record<string, unknown>;
     const stockCode = String(body.stockCode ?? "").trim().toUpperCase();

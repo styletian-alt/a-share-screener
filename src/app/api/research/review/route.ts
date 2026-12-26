@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { guardSensitiveOperation } from "@/lib/security/api-guard";
 import { getDailyScanStorageBackend } from "@/lib/research/daily-scan-store";
 import {
   generatePeriodReview,
@@ -46,6 +47,19 @@ export async function GET(request: Request) {
  * 立即执行「周六周度复盘」或「自然月复盘」，返回完整统计、结论与操作建议并持久化保存（Supabase 优先 + 本地 JSON 降级）。
  */
 export async function POST(request: Request) {
+  const guard = guardSensitiveOperation(request, {
+    routeKey: "research:review:post",
+    cooldownMs: 30_000,
+  });
+  if (!guard.ok) {
+    const headers: Record<string, string> = { "Cache-Control": "no-store" };
+    if (guard.retryAfterSec) headers["Retry-After"] = String(guard.retryAfterSec);
+    return NextResponse.json(
+      { error: guard.error },
+      { status: guard.status, headers }
+    );
+  }
+
   try {
     const body = (await request.json().catch(() => ({}))) as {
       periodKind?: ReviewPeriodKind;
@@ -55,11 +69,12 @@ export async function POST(request: Request) {
     const periodKind: ReviewPeriodKind =
       body.periodKind === "weekly" ? "weekly" : "monthly";
 
+    // 仅管理员鉴权请求允许写覆 Supabase period_reviews；普通页面点击只计算返回、不篡改云端归档
     const report = await generatePeriodReview({
       periodKind,
       month: body.month,
       referenceDate: body.referenceDate,
-      persist: true,
+      persist: guard.isAdmin,
     });
 
     return NextResponse.json(report, { headers: { "Cache-Control": "no-store" } });

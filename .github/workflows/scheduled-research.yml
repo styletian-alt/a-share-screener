@@ -1,13 +1,9 @@
-name: 晴盘定时扫描与周六自动复盘
+name: 晴盘手动应急触发（云端定时已统一交由 Vercel Cron）
 
+# Batch 1 P0 修复：停用与 vercel.json 完全重复的 on.schedule，
+# 防止 GitHub Actions 整点排队延迟（15-45 分钟）在 21:30 risk-recheck 之后重跑 21:00 扫描并覆写风控撤销结果。
+# 仅保留 workflow_dispatch 作为人工应急触发入口。
 on:
-  schedule:
-    # 交易日（周一至周五）北京时间 18:00 = UTC 10:00
-    - cron: "0 10 * * 1-5"
-    # 交易日（周一至周五）北京时间 21:00 = UTC 13:00
-    - cron: "0 13 * * 1-5"
-    # 每周六北京时间 10:00 = UTC 02:00 自动执行周度复盘
-    - cron: "0 2 * * 6"
   workflow_dispatch:
     inputs:
       job_type:
@@ -18,33 +14,52 @@ on:
         options:
           - daily-18
           - daily-21
+          - risk-recheck-0845
+          - risk-recheck-2130
           - weekly-review
 
 jobs:
   trigger-research-cron:
     runs-on: ubuntu-latest
     steps:
-      - name: 触发线上部署定时端点（需在仓库 Secrets 配置 APP_BASE_URL 与可选 CRON_SECRET）
+      - name: 手动触发线上部署定时端点（需在仓库 Secrets 配置 APP_BASE_URL 与 CRON_SECRET）
         env:
           APP_BASE_URL: ${{ secrets.APP_BASE_URL }}
           CRON_SECRET: ${{ secrets.CRON_SECRET }}
         run: |
           if [ -z "$APP_BASE_URL" ]; then
             echo "未配置 APP_BASE_URL Secret，跳过云端 HTTP 触发。"
-            exit 0
+            exit 1
+          fi
+          if [ -z "$CRON_SECRET" ]; then
+            echo "未配置 CRON_SECRET Secret，按 Fail-Closed 策略拒绝无鉴权触发。"
+            exit 1
           fi
 
-          ENDPOINT="/api/cron/daily-scan?slot=18:00"
-          if [ "${{ github.event.schedule }}" = "0 13 * * 1-5" ] || [ "${{ inputs.job_type }}" = "daily-21" ]; then
-            ENDPOINT="/api/cron/daily-scan?slot=21:00"
-          elif [ "${{ github.event.schedule }}" = "0 2 * * 6" ] || [ "${{ inputs.job_type }}" = "weekly-review" ]; then
-            ENDPOINT="/api/cron/weekly-review"
-          fi
+          BASE_URL="${APP_BASE_URL%/}"
+          case "${{ inputs.job_type }}" in
+            daily-18)
+              ENDPOINT="/api/cron/daily-scan?slot=18:00"
+              ;;
+            daily-21)
+              ENDPOINT="/api/cron/daily-scan?slot=21:00"
+              ;;
+            risk-recheck-0845)
+              ENDPOINT="/api/cron/risk-recheck?slot=08:45"
+              ;;
+            risk-recheck-2130)
+              ENDPOINT="/api/cron/risk-recheck?slot=21:30"
+              ;;
+            weekly-review)
+              ENDPOINT="/api/cron/weekly-review"
+              ;;
+            *)
+              echo "未知任务类型: ${{ inputs.job_type }}"
+              exit 1
+              ;;
+          esac
 
-          CURL_ARGS=(--fail --silent --show-error)
-          if [ -n "$CRON_SECRET" ]; then
-            CURL_ARGS+=(-H "Authorization: Bearer ${CRON_SECRET}")
-          fi
-
-          echo "Calling ${APP_BASE_URL}${ENDPOINT}"
-          curl "${CURL_ARGS[@]}" "${APP_BASE_URL}${ENDPOINT}"
+          echo "Calling ${BASE_URL}${ENDPOINT}"
+          curl --fail --silent --show-error --max-time 180 \
+            -H "Authorization: Bearer ${CRON_SECRET}" \
+            "${BASE_URL}${ENDPOINT}"

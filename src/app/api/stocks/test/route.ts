@@ -1,6 +1,13 @@
 import { NextRequest, NextResponse } from "next/server";
 import { fetchFromThsApi, getStocksSnapshot } from "@/lib/data/ths-adapter";
-import { parseAuthMode, parseDataMode, readThsServerConfig, isThsConfigReady } from "@/lib/data/ths-config";
+import {
+  isThsConfigReady,
+  parseAuthMode,
+  parseDataMode,
+  readThsServerConfig,
+  validateSafeExternalUrl,
+} from "@/lib/data/ths-config";
+import { guardSensitiveOperation } from "@/lib/security/api-guard";
 import type { TestConnectionResponse, ThsAuthMode } from "@/lib/data/types";
 
 interface RawTestBody {
@@ -56,8 +63,32 @@ export async function POST(request: NextRequest) {
   const envCfg = readThsServerConfig();
   const thsEnvConfigured = isThsConfigReady(envCfg);
 
-  // 若用户在设置面板填入了自定义 URL 或 Token，走临时 override 校验链路
-  const hasOverride = Boolean(baseUrl || token || quotesPath || tokenPath || authMode);
+  // 若用户在设置面板填入了自定义 URL、路径、请求头或 Token，走临时 override 校验链路
+  const hasOverride = Boolean(
+    baseUrl || token || quotesPath || tokenPath || authMode || authHeaderName
+  );
+  // 若尝试访问白名单之外的自定义域名（即便服务端开了 THS_ALLOW_CUSTOM_HOST=true），强制要求管理员鉴权
+  const targetsNonAllowlistedHost = Boolean(
+    baseUrl &&
+      !validateSafeExternalUrl(baseUrl, {
+        allowedPatterns: envCfg.allowedHostPatterns,
+        enforceAllowlist: true,
+      }).ok
+  );
+
+  const guard = guardSensitiveOperation(request, {
+    routeKey: "stocks:test",
+    cooldownMs: 15_000,
+    requireAdminInProd: targetsNonAllowlistedHost,
+  });
+  if (!guard.ok) {
+    const headers: Record<string, string> = { "Cache-Control": "no-store" };
+    if (guard.retryAfterSec) headers["Retry-After"] = String(guard.retryAfterSec);
+    return NextResponse.json(
+      { ok: false, error: guard.error },
+      { status: guard.status, headers }
+    );
+  }
 
   try {
     const live = await fetchFromThsApi(

@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { verifyCronAuthorization } from "@/lib/security/api-guard";
 import {
   getBeijingNowInfo,
   getDailyScanStorageBackend,
@@ -19,13 +20,6 @@ export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 export const maxDuration = 60;
 
-function isAuthorizedCron(request: Request): boolean {
-  const secret = (process.env.CRON_SECRET ?? "").trim();
-  if (!secret) return true;
-  const auth = request.headers.get("authorization") ?? "";
-  return auth === `Bearer ${secret}`;
-}
-
 /**
  * GET /api/cron/daily-scan?slot=18:00|21:00
  * Milestone 3 全链路定时闭环：
@@ -34,8 +28,12 @@ function isAuthorizedCron(request: Request): boolean {
  * 3. 保存整日场次归档 daily_scan_snapshots + 冻结股票级信号 daily_signal_snapshots + 异步回填历史 T+1/T+2/T+5 OOS 实盘结果。
  */
 export async function GET(request: Request) {
-  if (!isAuthorizedCron(request)) {
-    return NextResponse.json({ ok: false, error: "Unauthorized" }, { status: 401 });
+  const authCheck = verifyCronAuthorization(request);
+  if (!authCheck.ok) {
+    return NextResponse.json(
+      { ok: false, error: authCheck.error },
+      { status: authCheck.status, headers: { "Cache-Control": "no-store" } }
+    );
   }
 
   const { searchParams } = new URL(request.url);

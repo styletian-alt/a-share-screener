@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { guardSensitiveOperation } from "@/lib/security/api-guard";
 import {
   readLatestFullMarketDiscovery,
   runFullMarketDiscoveryScan,
@@ -29,7 +30,24 @@ export async function GET(request: Request) {
       }
     }
 
-    const fresh = await runFullMarketDiscoveryScan({ lookbackDays: 7, persist: true });
+    const guard = guardSensitiveOperation(request, {
+      routeKey: "research:full-market:get-scan",
+      cooldownMs: 5 * 60_000,
+    });
+    if (!guard.ok) {
+      const headers: Record<string, string> = { "Cache-Control": "no-store" };
+      if (guard.retryAfterSec) headers["Retry-After"] = String(guard.retryAfterSec);
+      return NextResponse.json(
+        { error: guard.error },
+        { status: guard.status, headers }
+      );
+    }
+
+    // 仅管理员鉴权请求允许写覆 Supabase 云端快照；非管理员仅计算返回、不污染云端表
+    const fresh = await runFullMarketDiscoveryScan({
+      lookbackDays: 7,
+      persist: guard.isAdmin,
+    });
     return NextResponse.json(
       { ...fresh, fromCache: false },
       { headers: { "Cache-Control": "no-store" } }
@@ -44,6 +62,20 @@ export async function GET(request: Request) {
 }
 
 export async function POST(request: Request) {
+  const guard = guardSensitiveOperation(request, {
+    routeKey: "research:full-market:post",
+    cooldownMs: 5 * 60_000,
+    requireAdminInProd: true,
+  });
+  if (!guard.ok) {
+    const headers: Record<string, string> = { "Cache-Control": "no-store" };
+    if (guard.retryAfterSec) headers["Retry-After"] = String(guard.retryAfterSec);
+    return NextResponse.json(
+      { error: guard.error },
+      { status: guard.status, headers }
+    );
+  }
+
   try {
     const body = (await request.json().catch(() => ({}))) as { lookbackDays?: number };
     const lookbackDays = Math.min(30, Math.max(1, Number(body.lookbackDays ?? 7) || 7));

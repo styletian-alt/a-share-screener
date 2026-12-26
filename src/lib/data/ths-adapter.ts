@@ -8,7 +8,7 @@ import {
   normalizeRelativePath,
   readThsServerConfig,
   sanitizeHeaderName,
-  validateSafeExternalUrl,
+  validateSafeExternalUrlWithDns,
   type ResolvedThsServerConfig,
 } from "./ths-config";
 import type {
@@ -312,6 +312,7 @@ export interface ThsOverrideInput {
   authHeaderName?: string;
   token?: string;
   enforceAllowlist?: boolean;
+  stockCodes?: string[];
 }
 
 interface FuyaoEnvelope<T> {
@@ -562,7 +563,7 @@ async function fetchFuyaoHistoryStats(
   if (missing.length === 0) return result;
 
   const baseRaw = `${cfg.baseUrl}${FUYAO_HISTORICAL_BATCH_PATH}`;
-  const check = validateSafeExternalUrl(baseRaw, {
+  const check = await validateSafeExternalUrlWithDns(baseRaw, {
     allowedPatterns: cfg.allowedHostPatterns,
     enforceAllowlist,
   });
@@ -624,7 +625,8 @@ async function fetchFuyaoHistoryStats(
 
 async function fetchFromFuyaoOfficial(
   cfg: ResolvedThsServerConfig,
-  enforceAllowlist: boolean
+  enforceAllowlist: boolean,
+  explicitStockCodes?: string[]
 ): Promise<{
   items: StockItem[];
   sampleKeys: string[];
@@ -635,18 +637,21 @@ async function fetchFromFuyaoOfficial(
 }> {
   if (!cfg.apiToken) {
     throw new Error(
-      "未配置同花顺金融数据 API Key（请在 Vercel 配置 HITHINK_FINANCE_API_KEY 或 THS_API_TOKEN）"
+      "未配置同花顺金融数据 API Key（自定义接口地址/路径/鉴权方式时须显式提供密钥，或在 Vercel 配置 HITHINK_FINANCE_API_KEY / THS_API_TOKEN）"
     );
   }
 
   const baseUrl = cfg.baseUrl || FUYAO_DEFAULT_BASE_URL;
-  const priceCheck = validateSafeExternalUrl(`${baseUrl}${FUYAO_PRICES_SNAPSHOT_PATH}`, {
-    allowedPatterns: cfg.allowedHostPatterns,
-    enforceAllowlist,
-  });
+  const priceCheck = await validateSafeExternalUrlWithDns(
+    `${baseUrl}${FUYAO_PRICES_SNAPSHOT_PATH}`,
+    {
+      allowedPatterns: cfg.allowedHostPatterns,
+      enforceAllowlist,
+    }
+  );
   if (!priceCheck.ok) throw new Error(priceCheck.reason);
 
-  const valuationCheck = validateSafeExternalUrl(
+  const valuationCheck = await validateSafeExternalUrlWithDns(
     `${baseUrl}${FUYAO_VALUATIONS_SNAPSHOT_PATH}`,
     {
       allowedPatterns: cfg.allowedHostPatterns,
@@ -655,7 +660,13 @@ async function fetchFromFuyaoOfficial(
   );
   if (!valuationCheck.ok) throw new Error(valuationCheck.reason);
 
-  const codes = cfg.stockCodes.length > 0 ? cfg.stockCodes : DEFAULT_REAL_STOCK_CODES;
+  const normalizedExplicit = normalizeStockCodesInput(explicitStockCodes);
+  const codes =
+    normalizedExplicit.length > 0
+      ? normalizedExplicit
+      : cfg.stockCodes.length > 0
+      ? cfg.stockCodes
+      : DEFAULT_REAL_STOCK_CODES;
   const startedAt = Date.now();
 
   // prices/snapshot 支持逗号批量，valuations/snapshot 单次上限 100 个，统一按 100 分片并发
@@ -979,34 +990,77 @@ function makeMockMeta(params: {
   };
 }
 
+function normalizeStockCodesInput(raw?: string[]): string[] {
+  if (!Array.isArray(raw) || raw.length === 0) return [];
+  return Array.from(
+    new Set(raw.map((c) => c.trim().toUpperCase()).filter(Boolean))
+  );
+}
+
 function buildEffectiveConfig(
   base: ResolvedThsServerConfig,
-  override?: ThsOverrideInput
+  override?: ThsOverrideInput,
+  explicitStockCodes?: string[]
 ): {
   config: ResolvedThsServerConfig;
   enforceAllowlist: boolean;
 } {
+  const mergedCodes = normalizeStockCodesInput(explicitStockCodes ?? override?.stockCodes);
+  const stockCodes = mergedCodes.length > 0 ? mergedCodes : base.stockCodes;
+
   if (!override) {
-    return { config: base, enforceAllowlist: false };
+    return {
+      config: stockCodes === base.stockCodes ? base : { ...base, stockCodes },
+      enforceAllowlist: false,
+    };
   }
 
   const nextAuthMode = override.authMode ?? base.authMode;
-  const rawBaseUrl = override.baseUrl?.trim().replace(/\/+$/, "");
+  const rawBaseUrl = override.baseUrl?.trim().replace(/\/+$/, "") ?? "";
   const nextBaseUrl =
     rawBaseUrl || (nextAuthMode === "fuyao" ? FUYAO_DEFAULT_BASE_URL : base.baseUrl);
+  const nextQuotesPath = normalizeRelativePath(override.quotesPath, base.quotesPath);
+  const nextTokenPath = normalizeRelativePath(override.tokenPath, base.tokenPath);
+  const nextAuthHeaderName = sanitizeHeaderName(override.authHeaderName || base.authHeaderName);
   const nextToken = override.token?.trim() ?? "";
+
+  // Batch 1 P0 防服务端私钥外泄：
+  // 只要调用方修改了目标地址、路径、鉴权模式或请求头名（与服务端环境变量不同），
+  // 严格禁止回退复用服务端 base.apiToken / base.refreshToken，必须由调用方自行提供密钥。
+  const hasCustomRoutingOrAuth =
+    Boolean(rawBaseUrl && rawBaseUrl.toLowerCase() !== base.baseUrl.toLowerCase()) ||
+    nextQuotesPath !== base.quotesPath ||
+    nextTokenPath !== base.tokenPath ||
+    nextAuthMode !== base.authMode ||
+    nextAuthHeaderName.toLowerCase() !== base.authHeaderName.toLowerCase();
+
+  const effectiveApiToken = hasCustomRoutingOrAuth
+    ? nextAuthMode === "refresh_token"
+      ? ""
+      : nextToken
+    : nextAuthMode === "refresh_token"
+    ? base.apiToken
+    : nextToken || base.apiToken;
+
+  const effectiveRefreshToken = hasCustomRoutingOrAuth
+    ? nextAuthMode === "refresh_token"
+      ? nextToken
+      : ""
+    : nextAuthMode === "refresh_token"
+    ? nextToken || base.refreshToken
+    : base.refreshToken;
 
   return {
     config: {
       ...base,
       baseUrl: nextBaseUrl,
-      quotesPath: normalizeRelativePath(override.quotesPath, base.quotesPath),
-      tokenPath: normalizeRelativePath(override.tokenPath, base.tokenPath),
+      quotesPath: nextQuotesPath,
+      tokenPath: nextTokenPath,
       authMode: nextAuthMode,
-      authHeaderName: sanitizeHeaderName(override.authHeaderName || base.authHeaderName),
-      apiToken: nextAuthMode === "refresh_token" ? base.apiToken : nextToken || base.apiToken,
-      refreshToken:
-        nextAuthMode === "refresh_token" ? nextToken || base.refreshToken : base.refreshToken,
+      authHeaderName: nextAuthHeaderName,
+      apiToken: effectiveApiToken,
+      refreshToken: effectiveRefreshToken,
+      stockCodes,
     },
     enforceAllowlist: override.enforceAllowlist ?? !base.allowCustomHost,
   };
@@ -1032,7 +1086,7 @@ async function exchangeAccessToken(
     return cachedTokenEntry.token;
   }
 
-  const check = validateSafeExternalUrl(`${cfg.baseUrl}${cfg.tokenPath}`, {
+  const check = await validateSafeExternalUrlWithDns(`${cfg.baseUrl}${cfg.tokenPath}`, {
     allowedPatterns: cfg.allowedHostPatterns,
     enforceAllowlist,
   });
@@ -1092,7 +1146,8 @@ function buildAuthHeaders(
 }
 
 export async function fetchFromThsApi(
-  override?: ThsOverrideInput
+  override?: ThsOverrideInput,
+  options?: { stockCodes?: string[] }
 ): Promise<{
   items: StockItem[];
   sampleKeys: string[];
@@ -1102,11 +1157,15 @@ export async function fetchFromThsApi(
   partialNotice: string | null;
 }> {
   const baseCfg = readThsServerConfig();
-  const { config, enforceAllowlist } = buildEffectiveConfig(baseCfg, override);
+  const { config, enforceAllowlist } = buildEffectiveConfig(
+    baseCfg,
+    override,
+    options?.stockCodes
+  );
 
   // 1) 官方同花顺金融数据服务（fuyao.aicubes.cn）专属路径
   if (config.authMode === "fuyao") {
-    return fetchFromFuyaoOfficial(config, enforceAllowlist);
+    return fetchFromFuyaoOfficial(config, enforceAllowlist, options?.stockCodes);
   }
 
   // 2) 兼容自定义网关 / 传统 iFinD HTTP API
@@ -1114,10 +1173,13 @@ export async function fetchFromThsApi(
     throw new Error("未配置同花顺 API 地址（THS_API_BASE_URL）");
   }
 
-  const urlCheck = validateSafeExternalUrl(`${config.baseUrl}${config.quotesPath}`, {
-    allowedPatterns: config.allowedHostPatterns,
-    enforceAllowlist,
-  });
+  const urlCheck = await validateSafeExternalUrlWithDns(
+    `${config.baseUrl}${config.quotesPath}`,
+    {
+      allowedPatterns: config.allowedHostPatterns,
+      enforceAllowlist,
+    }
+  );
   if (!urlCheck.ok) throw new Error(urlCheck.reason);
 
   const startedAt = Date.now();
@@ -1207,6 +1269,7 @@ export async function fetchFromThsApi(
 export async function getStocksSnapshot(options?: {
   mode?: DataMode;
   override?: ThsOverrideInput;
+  stockCodes?: string[];
 }): Promise<StockListResponse> {
   const envCfg = readThsServerConfig();
   const thsEnvConfigured = isThsConfigReady(envCfg);
@@ -1225,7 +1288,15 @@ export async function getStocksSnapshot(options?: {
   }
 
   const hasOverrideToken = Boolean(options?.override?.token?.trim());
-  const codes = envCfg.stockCodes.length > 0 ? envCfg.stockCodes : DEFAULT_REAL_STOCK_CODES;
+  const explicitCodes = normalizeStockCodesInput(
+    options?.stockCodes ?? options?.override?.stockCodes
+  );
+  const codes =
+    explicitCodes.length > 0
+      ? explicitCodes
+      : envCfg.stockCodes.length > 0
+      ? envCfg.stockCodes
+      : DEFAULT_REAL_STOCK_CODES;
 
   // 若尚未填入同花顺免费 Key，直接接入免 Key 公开实时 A 股行情 + 52 周日 K（保证数据真实可用，不再展示陈旧演示数据）
   if (!thsEnvConfigured && !hasOverrideToken) {
@@ -1264,7 +1335,9 @@ export async function getStocksSnapshot(options?: {
   }
 
   try {
-    const result = await fetchFromThsApi(options?.override);
+    const result = await fetchFromThsApi(options?.override, {
+      stockCodes: explicitCodes.length > 0 ? explicitCodes : undefined,
+    });
     const asOfDate = result.asOfMs ? new Date(result.asOfMs) : new Date();
     const bj = getBeijingTimeParts(asOfDate);
     return {

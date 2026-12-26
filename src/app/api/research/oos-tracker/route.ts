@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { guardSensitiveOperation } from "@/lib/security/api-guard";
 import { getBeijingNowInfo } from "@/lib/research/daily-scan-store";
 import {
   readLatestFullMarketDiscovery,
@@ -46,6 +47,20 @@ export async function GET(request: Request) {
  * - action=both（默认）：先冻结当日信号，再回填历史待核算 OOS 结果
  */
 export async function POST(request: Request) {
+  const guard = guardSensitiveOperation(request, {
+    routeKey: "research:oos-tracker:post",
+    cooldownMs: 3 * 60_000,
+    requireAdminInProd: true,
+  });
+  if (!guard.ok) {
+    const headers: Record<string, string> = { "Cache-Control": "no-store" };
+    if (guard.retryAfterSec) headers["Retry-After"] = String(guard.retryAfterSec);
+    return NextResponse.json(
+      { ok: false, error: guard.error },
+      { status: guard.status, headers }
+    );
+  }
+
   try {
     const { searchParams } = new URL(request.url);
     const action = searchParams.get("action") ?? "both";
