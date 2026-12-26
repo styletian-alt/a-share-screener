@@ -80,7 +80,6 @@ export interface RangeFilter {
 
 export interface FilterState {
   search: string;
-  preset: string;
   boards: BoardType[];
   industry: string;
   excludeSt: boolean;
@@ -115,14 +114,6 @@ export type SortDir = "asc" | "desc";
 export interface SortState {
   field: SortField;
   dir: SortDir;
-}
-
-export interface SavedStrategy {
-  id: string;
-  name: string;
-  createdAt: string;
-  filters: FilterState;
-  sort: SortState;
 }
 
 export interface DataSourceMeta {

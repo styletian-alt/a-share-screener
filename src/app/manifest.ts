@@ -2,10 +2,10 @@ import type { MetadataRoute } from "next";
 
 export default function manifest(): MetadataRoute.Manifest {
   return {
-    name: "晴盘 · A股选股看板",
-    short_name: "晴盘选股",
-    description: "纯云端、手机端优先的 A股筛选与左右滑动 PK 对比看板",
-    start_url: "/",
+    name: "晴盘 · A股投研平台",
+    short_name: "晴盘投研",
+    description: "A股四大投研、三池档案、高股息筛选、全市场雷达与新高审计",
+    start_url: "/research",
     display: "standalone",
     orientation: "portrait",
     background_color: "#f3f5f8",

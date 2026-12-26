@@ -1,7 +1,7 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
-import { Bookmark, Check, Columns2, Loader2, X } from "lucide-react";
+import { Loader2, X } from "lucide-react";
 import {
   BOARD_FULL_LABELS,
   formatAmount,
@@ -31,16 +31,7 @@ interface LazyFinancialsState {
 }
 
 export function StockDetailSheet() {
-  const {
-    selectedStock,
-    closeStockDetail,
-    watchlistIds,
-    compareIds,
-    maxCompare,
-    toggleWatchlist,
-    toggleCompare,
-    meta,
-  } = useAppState();
+  const { selectedStock, closeStockDetail, meta } = useAppState();
 
   const [lazyFin, setLazyFin] = useState<LazyFinancialsState | null>(null);
 
@@ -116,9 +107,6 @@ export function StockDetailSheet() {
 
   const activeLazyFin = lazyFin && lazyFin.code === selectedStock.code ? lazyFin : null;
   const resolvedRoe = selectedStock.roe ?? activeLazyFin?.weightedAvgRoe ?? null;
-
-  const isWatched = watchlistIds.includes(selectedStock.code);
-  const isCompared = compareIds.includes(selectedStock.code);
 
   const metrics: Array<{ label: string; value: string; tone?: string }> = [
     { label: "振幅", value: formatPct(selectedStock.amplitude, false) },
@@ -316,34 +304,14 @@ export function StockDetailSheet() {
           </p>
         </div>
 
-        {/* 底部操作栏 */}
-        <div className="grid grid-cols-2 gap-2.5 border-t border-[var(--border-subtle)] bg-white px-4 py-3 pb-safe">
+        {/* 底部关闭栏 */}
+        <div className="border-t border-[var(--border-subtle)] bg-white px-4 py-3 pb-safe">
           <button
             type="button"
-            onClick={() => toggleWatchlist(selectedStock.code)}
-            className={cn(
-              "inline-flex h-10 items-center justify-center gap-1.5 rounded-xl border text-sm font-semibold transition active:scale-[0.98]",
-              isWatched
-                ? "border-amber-300 bg-amber-50 text-amber-800"
-                : "border-[var(--border-strong)] bg-white text-slate-800 hover:bg-slate-50"
-            )}
+            onClick={closeStockDetail}
+            className="inline-flex h-10 w-full items-center justify-center rounded-xl bg-slate-900 text-sm font-semibold text-white transition hover:bg-slate-800 active:scale-[0.98]"
           >
-            <Bookmark className={cn("h-4 w-4", isWatched ? "fill-amber-500 text-amber-500" : "")} />
-            {isWatched ? "已加自选" : "加入自选"}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => toggleCompare(selectedStock.code)}
-            className={cn(
-              "inline-flex h-10 items-center justify-center gap-1.5 rounded-xl text-sm font-semibold transition active:scale-[0.98]",
-              isCompared
-                ? "bg-blue-50 text-[var(--brand)] border border-blue-200"
-                : "bg-[var(--brand)] text-white hover:bg-[var(--brand-hover)]"
-            )}
-          >
-            {isCompared ? <Check className="h-4 w-4" /> : <Columns2 className="h-4 w-4" />}
-            {isCompared ? `已在对比 (${compareIds.length}/${maxCompare})` : "加入对比"}
+            关闭详情
           </button>
         </div>
       </div>

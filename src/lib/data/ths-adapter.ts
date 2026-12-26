@@ -70,6 +70,7 @@ interface PublicQuoteSupplement {
   pb: number | null;
   marketCap: number | null;
   floatMarketCap: number | null;
+  dividendYield: number | null;
   asOfLabel: string | null;
   isSuspended: boolean;
 }
@@ -142,6 +143,8 @@ async function fetchPublicLiveQuotes(
         const pbRaw = toFiniteNumber(parts[46]);
         const floatCapRaw = toFiniteNumber(parts[44]);
         const capRaw = toFiniteNumber(parts[45]);
+        // 腾讯实时快照 parts[64] 为 TTM 股息率（%），合理范围 0~40%
+        const divRaw = parts.length > 64 ? toFiniteNumber(parts[64]) : null;
 
         map.set(code, {
           code,
@@ -157,6 +160,7 @@ async function fetchPublicLiveQuotes(
           pb: pbRaw !== null && pbRaw !== 0 ? pbRaw : null,
           marketCap: capRaw !== null && capRaw > 0 ? capRaw : null,
           floatMarketCap: floatCapRaw !== null && floatCapRaw > 0 ? floatCapRaw : null,
+          dividendYield: divRaw !== null && divRaw >= 0 && divRaw <= 40 ? divRaw : null,
           asOfLabel: latestTimeLabel,
           isSuspended: volume === 0 && (turnoverAmount === 0 || turnoverAmount === null),
         });
@@ -282,7 +286,7 @@ async function fetchPublicLiveSnapshot(
       peTtm: q.peTtm,
       pb: q.pb,
       turnoverRate: q.turnoverRate,
-      dividendYield: null,
+      dividendYield: q.dividendYield,
       roe: null,
       sparkline5d: hist?.sparkline5d ?? [],
       isSt: q.name.toUpperCase().includes("ST"),
@@ -759,7 +763,7 @@ async function fetchFromFuyaoOfficial(
       psTtm: toFiniteNumber(val?.ps_ttm),
       pcfTtm: toFiniteNumber(val?.pcf_ttm),
       turnoverRate: supp?.turnoverRate ?? null,
-      dividendYield: null,
+      dividendYield: supp?.dividendYield ?? null,
       roe: null,
       sparkline5d: hist?.sparkline5d ?? [],
       isSt: name.toUpperCase().includes("ST"),
@@ -772,7 +776,7 @@ async function fetchFromFuyaoOfficial(
   }
 
   const partialNotice =
-    "已接入同花顺官方免费 API（行情与估值）+ 公开行情交叉补全总市值、换手率与 52 周区间；点开个股可懒加载同花顺官方 ROE 与毛利率。";
+    "已接入同花顺官方免费 API（行情与估值）+ 公开行情交叉补全总市值、换手率、股息率与 52 周区间；点开个股可懒加载同花顺官方 ROE 与毛利率。";
 
   return {
     items,

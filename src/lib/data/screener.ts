@@ -30,7 +30,6 @@ export const EMPTY_RANGE: RangeFilter = { min: null, max: null };
 
 export const DEFAULT_FILTERS: FilterState = {
   search: "",
-  preset: "all",
   boards: [],
   industry: "",
   excludeSt: true,
@@ -47,85 +46,17 @@ export const DEFAULT_FILTERS: FilterState = {
   pos52w: { min: null, max: null },
 };
 
-export const DEFAULT_SORT: SortState = {
-  field: "changePct",
-  dir: "desc",
+/** 独立「高股息」模块默认筛选口径：股息率 ≥ 3%，PE(TTM) 0~25 倍，剔除 ST/北交所/停牌 */
+export const DEFAULT_HIGH_DIVIDEND_FILTERS: FilterState = {
+  ...DEFAULT_FILTERS,
+  dividendYield: { min: 3, max: null },
+  peTtm: { min: 0, max: 25 },
 };
 
-export interface PresetStrategy {
-  id: string;
-  label: string;
-  description: string;
-  patch: Partial<FilterState>;
-  sort?: SortState;
-}
-
-export const PRESET_STRATEGIES: PresetStrategy[] = [
-  {
-    id: "all",
-    label: "全部",
-    description: "按当前开关查看全部A股",
-    patch: {},
-    sort: { field: "changePct", dir: "desc" },
-  },
-  {
-    id: "high-dividend",
-    label: "高股息",
-    description: "股息率 ≥ 3%，低估值稳健分红",
-    patch: {
-      dividendYield: { min: 3, max: null },
-      peTtm: { min: 0, max: 25 },
-    },
-    sort: { field: "dividendYield", dir: "desc" },
-  },
-  {
-    id: "low-valuation",
-    label: "低估值蓝筹",
-    description: "市值 ≥ 1000亿，PE ≤ 18",
-    patch: {
-      marketCap: { min: 1000, max: null },
-      peTtm: { min: 0, max: 18 },
-    },
-    sort: { field: "peTtm", dir: "asc" },
-  },
-  {
-    id: "growth-tech",
-    label: "成长科技",
-    description: "创业板/科创板活跃标的",
-    patch: {
-      boards: ["CYB", "KCB"],
-    },
-    sort: { field: "changePct", dir: "desc" },
-  },
-  {
-    id: "near-52w-high",
-    label: "近52周新高",
-    description: "当前价位于52周区间 ≥ 75% 高位",
-    patch: {
-      pos52w: { min: 75, max: null },
-    },
-    sort: { field: "position52w", dir: "desc" },
-  },
-  {
-    id: "low-amplitude",
-    label: "低振幅稳健",
-    description: "振幅 ≤ 2.5%，ROE ≥ 12%",
-    patch: {
-      amplitude: { min: null, max: 2.5 },
-      roe: { min: 12, max: null },
-    },
-    sort: { field: "amplitude", dir: "asc" },
-  },
-  {
-    id: "active-turnover",
-    label: "高换手活跃",
-    description: "换手率 ≥ 2.5%，成交活跃",
-    patch: {
-      turnoverRate: { min: 2.5, max: null },
-    },
-    sort: { field: "turnoverRate", dir: "desc" },
-  },
-];
+export const DEFAULT_SORT: SortState = {
+  field: "dividendYield",
+  dir: "desc",
+};
 
 export const SORT_FIELD_LABELS: Record<SortField, string> = {
   changePct: "涨跌幅",
@@ -300,23 +231,4 @@ export function getBoardBadgeClass(board: BoardType): string {
     default:
       return "bg-slate-100 text-slate-600 border-slate-200/80";
   }
-}
-
-export function buildPresetFilters(presetId: string, current: FilterState): {
-  filters: FilterState;
-  sort?: SortState;
-} {
-  const preset = PRESET_STRATEGIES.find((p) => p.id === presetId) ?? PRESET_STRATEGIES[0];
-  return {
-    filters: {
-      ...DEFAULT_FILTERS,
-      search: current.search,
-      excludeSt: current.excludeSt,
-      excludeBse: current.excludeBse,
-      excludeSuspended: current.excludeSuspended,
-      ...preset.patch,
-      preset: preset.id,
-    },
-    sort: preset.sort,
-  };
 }

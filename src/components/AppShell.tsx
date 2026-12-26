@@ -5,8 +5,7 @@ import Link from "next/link";
 import { usePathname } from "next/navigation";
 import {
   BarChart3,
-  Bookmark,
-  Columns2,
+  Coins,
   Compass,
   Lock,
   Radar,
@@ -19,56 +18,74 @@ import { StockDetailSheet } from "./StockDetailSheet";
 import { DataSettingsSheet } from "./DataSettingsSheet";
 import { cn } from "@/lib/utils";
 
-const TOP_QUICK_LINKS = [
+type NavAccent = "brand" | "emerald" | "violet";
+
+const NAV_ITEMS: ReadonlyArray<{
+  href: string;
+  label: string;
+  shortLabel: string;
+  icon: React.ComponentType<{ className?: string; strokeWidth?: number }>;
+  accent: NavAccent;
+}> = [
+  { href: "/research", label: "四大投研", shortLabel: "投研", icon: Compass, accent: "brand" },
+  { href: "/archive", label: "三池档案", shortLabel: "档案", icon: Lock, accent: "brand" },
+  { href: "/high-dividend", label: "高股息", shortLabel: "高股息", icon: Coins, accent: "brand" },
   {
     href: "/research/discovery",
-    label: "全市场5200股雷达 & 组合凯利",
+    label: "全市场雷达",
+    shortLabel: "雷达",
     icon: Radar,
-    toneClass: "bg-emerald-700 hover:bg-emerald-800",
-    activeRingClass: "ring-2 ring-emerald-400/80 ring-offset-1 ring-offset-slate-50",
+    accent: "emerald",
   },
   {
     href: "/research/new-high",
-    label: "3/7/10日新高异构审计",
+    label: "新高审计",
+    shortLabel: "新高",
     icon: TrendingUp,
-    toneClass: "bg-violet-700 hover:bg-violet-800",
-    activeRingClass: "ring-2 ring-violet-400/80 ring-offset-1 ring-offset-slate-50",
+    accent: "violet",
   },
-] as const;
+];
 
-const NAV_ITEMS = [
-  { href: "/", label: "行情看板", shortLabel: "看板", icon: BarChart3 },
-  { href: "/research", label: "四大投研", shortLabel: "投研", icon: Compass },
-  { href: "/archive", label: "三池档案", shortLabel: "档案", icon: Lock },
-  { href: "/compare", label: "滑动对比", shortLabel: "对比", icon: Columns2 },
-  { href: "/watchlist", label: "自选策略", shortLabel: "自选", icon: Bookmark },
-] as const;
+const SUB_RESEARCH_DEDICATED_ROUTES = ["/research/discovery", "/research/new-high"] as const;
 
 export function AppShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
-  const {
-    meta,
-    compareIds,
-    isRefreshing,
-    openSettings,
-    refreshStocks,
-    toastMessage,
-  } = useAppState();
+  const { meta, isRefreshing, openSettings, refreshStocks, toastMessage } = useAppState();
 
   const isLive = meta.source === "ths" || meta.source === "public_live";
-  const isTopQuickRoute = TOP_QUICK_LINKS.some(
-    (item) => pathname === item.href || pathname.startsWith(`${item.href}/`)
+  const isDedicatedResearchRoute = SUB_RESEARCH_DEDICATED_ROUTES.some(
+    (route) => pathname === route || pathname.startsWith(`${route}/`)
   );
+
   const isNavItemActive = (href: string) => {
-    if (href === "/") return pathname === "/";
-    if (href === "/research" && isTopQuickRoute) return false;
+    if (href === "/research" && isDedicatedResearchRoute) return false;
     return pathname === href || pathname.startsWith(`${href}/`);
   };
 
+  const getDesktopNavStyle = (accent: NavAccent, active: boolean) => {
+    if (accent === "emerald") {
+      return active
+        ? "bg-emerald-50 text-emerald-700"
+        : "text-slate-600 hover:bg-emerald-50/60 hover:text-emerald-800";
+    }
+    if (accent === "violet") {
+      return active
+        ? "bg-violet-50 text-violet-700"
+        : "text-slate-600 hover:bg-violet-50/60 hover:text-violet-800";
+    }
+    return active
+      ? "bg-[var(--brand-soft)] text-[var(--brand)]"
+      : "text-slate-600 hover:bg-slate-100 hover:text-slate-900";
+  };
+
+  const getMobileNavActiveColor = (accent: NavAccent) => {
+    if (accent === "emerald") return "text-emerald-700";
+    if (accent === "violet") return "text-violet-700";
+    return "text-[var(--brand)]";
+  };
+
   const statusTone =
-    meta.source === "ths"
-      ? "bg-emerald-50 text-emerald-700 border-emerald-200"
-      : meta.source === "public_live"
+    meta.source === "ths" || meta.source === "public_live"
       ? "bg-emerald-50 text-emerald-700 border-emerald-200"
       : meta.fallbackUsed
       ? "bg-amber-50 text-amber-800 border-amber-200"
@@ -85,46 +102,20 @@ export function AppShell({ children }: { children: React.ReactNode }) {
 
   return (
     <div className="min-h-dvh flex flex-col bg-[var(--bg-canvas)]">
-      {/* 顶部吸顶栏（上方独立快捷入口顶栏 + 下方主导航栏） */}
+      {/* 单行吸顶主导航栏 */}
       <header className="sticky top-0 z-30 border-b border-[var(--border-subtle)] bg-white/95 backdrop-blur-md">
-        {/* 顶部独立快捷入口栏（位于主导航栏正上方） */}
-        <div className="border-b border-slate-200/80 bg-slate-50/95">
-          <nav
-            aria-label="特色投研快捷入口"
-            className="mx-auto flex max-w-7xl flex-nowrap items-center justify-start gap-1.5 overflow-x-auto no-scrollbar px-2.5 py-1.5 sm:justify-center sm:gap-2 sm:px-6"
-          >
-            {TOP_QUICK_LINKS.map((item) => {
-              const Icon = item.icon;
-              const active =
-                pathname === item.href || pathname.startsWith(`${item.href}/`);
-              return (
-                <Link
-                  key={item.href}
-                  href={item.href}
-                  aria-current={active ? "page" : undefined}
-                  className={cn(
-                    "inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1.5 text-[11px] font-semibold leading-none text-white shadow-xs transition active:scale-[0.98] sm:gap-1.5 sm:px-3 sm:text-[13px]",
-                    item.toneClass,
-                    active ? item.activeRingClass : ""
-                  )}
-                >
-                  <Icon className="h-3 w-3 shrink-0 sm:h-3.5 sm:w-3.5" />
-                  <span>{item.label}</span>
-                </Link>
-              );
-            })}
-          </nav>
-        </div>
-
-        {/* 主导航栏 */}
-        <div className="mx-auto flex h-14 max-w-7xl items-center justify-between gap-3 px-4 md:h-16 md:px-6">
-          <div className="flex items-center gap-3 min-w-0">
-            <Link href="/" className="flex items-center gap-2 shrink-0">
+        <div className="mx-auto flex h-14 max-w-7xl items-center justify-between gap-2 px-4 md:h-16 md:px-6">
+          {/* 左侧品牌 + 实时源状态 */}
+          <div className="flex min-w-0 items-center gap-2.5 shrink-0">
+            <Link href="/research" className="flex shrink-0 items-center gap-2">
               <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-[var(--brand)] text-white shadow-xs">
                 <BarChart3 className="h-4.5 w-4.5" strokeWidth={2.4} />
               </span>
               <span className="text-lg font-bold tracking-tight text-slate-900">
-                晴盘<span className="hidden sm:inline font-medium text-slate-500 ml-1.5 text-sm">A股投研</span>
+                晴盘
+                <span className="ml-1.5 hidden text-sm font-medium text-slate-500 xl:inline">
+                  A股投研
+                </span>
               </span>
             </Link>
 
@@ -132,7 +123,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               type="button"
               onClick={openSettings}
               className={cn(
-                "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-semibold transition active:scale-95 shrink-0",
+                "inline-flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-semibold transition active:scale-95",
                 statusTone
               )}
               title="点击查看数据源与同花顺免费 API 设置"
@@ -151,8 +142,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             </button>
           </div>
 
-          {/* 桌面端主导航 */}
-          <nav className="hidden md:flex items-center gap-1.5">
+          {/* 桌面端统一单行主导航：四大投研 | 三池档案 | 高股息 | 全市场雷达 | 新高审计 */}
+          <nav aria-label="主导航" className="hidden items-center gap-1 md:flex">
             {NAV_ITEMS.map((item) => {
               const Icon = item.icon;
               const active = isNavItemActive(item.href);
@@ -160,19 +151,24 @@ export function AppShell({ children }: { children: React.ReactNode }) {
                 <Link
                   key={item.href}
                   href={item.href}
+                  aria-current={active ? "page" : undefined}
                   className={cn(
-                    "inline-flex items-center gap-2 rounded-lg px-3.5 py-2 text-[15px] font-semibold transition",
-                    active
-                      ? "bg-[var(--brand-soft)] text-[var(--brand)]"
-                      : "text-slate-600 hover:bg-slate-100 hover:text-slate-900"
+                    "inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg px-3 py-2 text-[14px] font-semibold transition lg:px-3.5 lg:text-[15px]",
+                    getDesktopNavStyle(item.accent, active)
                   )}
                 >
-                  <Icon className="h-4.5 w-4.5" />
+                  <Icon className="h-4 w-4 shrink-0" />
                   <span>{item.label}</span>
-                  {item.href === "/compare" && compareIds.length > 0 ? (
-                    <span className="ml-0.5 rounded-full bg-[var(--brand)] px-1.5 text-xs leading-5 text-white tabular-nums">
-                      {compareIds.length}
-                    </span>
+                  {item.accent === "emerald" ? (
+                    <span
+                      aria-hidden="true"
+                      className="h-1.5 w-1.5 rounded-full bg-emerald-500"
+                    />
+                  ) : item.accent === "violet" ? (
+                    <span
+                      aria-hidden="true"
+                      className="h-1.5 w-1.5 rounded-full bg-violet-500"
+                    />
                   ) : null}
                 </Link>
               );
@@ -180,7 +176,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </nav>
 
           {/* 右侧快捷动作 */}
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex shrink-0 items-center gap-2">
             <button
               type="button"
               onClick={() => void refreshStocks()}
@@ -214,9 +210,9 @@ export function AppShell({ children }: { children: React.ReactNode }) {
         </footer>
       </main>
 
-      {/* 手机端底部 Tab 导航 */}
+      {/* 手机端底部 5 Tab 导航 */}
       <nav
-        aria-label="主导航"
+        aria-label="移动端主导航"
         className="fixed inset-x-0 bottom-0 z-30 border-t border-[var(--border-subtle)] bg-white/95 backdrop-blur-md pb-safe md:hidden"
       >
         <div className="grid grid-cols-5">
@@ -227,17 +223,24 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               <Link
                 key={item.href}
                 href={item.href}
+                aria-current={active ? "page" : undefined}
                 className={cn(
                   "relative flex flex-col items-center justify-center gap-0.5 py-2 text-[11px] font-medium transition active:bg-slate-50",
-                  active ? "text-[var(--brand)]" : "text-slate-500"
+                  active ? getMobileNavActiveColor(item.accent) : "text-slate-500"
                 )}
               >
                 <span className="relative">
                   <Icon className="h-5 w-5" strokeWidth={active ? 2.3 : 1.9} />
-                  {item.href === "/compare" && compareIds.length > 0 ? (
-                    <span className="absolute -right-2.5 -top-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-[var(--brand)] px-1 text-[10px] font-bold leading-none text-white tabular-nums">
-                      {compareIds.length}
-                    </span>
+                  {item.accent === "emerald" ? (
+                    <span
+                      aria-hidden="true"
+                      className="absolute -right-1 -top-0.5 h-1.5 w-1.5 rounded-full bg-emerald-500"
+                    />
+                  ) : item.accent === "violet" ? (
+                    <span
+                      aria-hidden="true"
+                      className="absolute -right-1 -top-0.5 h-1.5 w-1.5 rounded-full bg-violet-500"
+                    />
                   ) : null}
                 </span>
                 <span>{item.shortLabel}</span>
@@ -251,7 +254,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       {toastMessage ? (
         <div
           role="status"
-          className="fixed left-1/2 top-28 z-50 -translate-x-1/2 whitespace-nowrap rounded-full bg-slate-900/92 px-4 py-2 text-xs font-medium text-white shadow-lg"
+          className="fixed left-1/2 top-20 z-50 -translate-x-1/2 whitespace-nowrap rounded-full bg-slate-900/92 px-4 py-2 text-xs font-medium text-white shadow-lg"
         >
           {toastMessage}
         </div>

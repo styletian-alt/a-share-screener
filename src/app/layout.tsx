@@ -5,12 +5,12 @@ import { getStocksSnapshot } from "@/lib/data/ths-adapter";
 import "./globals.css";
 
 export const metadata: Metadata = {
-  title: "晴盘 · A股选股看板",
-  description: "纯云端、手机端优先的 A股筛选与左右滑动对比看板，预留同花顺 API 与 Supabase 接入。",
+  title: "晴盘 · A股投研与量化平台",
+  description: "面向 A 股实盘的四大投研体系、三池档案、高股息筛选、全市场雷达与新高异构审计平台。",
   appleWebApp: {
     capable: true,
     statusBarStyle: "default",
-    title: "晴盘选股",
+    title: "晴盘投研",
   },
 };
 
