@@ -7,6 +7,7 @@ import type { DataSourceMeta, StockItem } from "@/lib/data/types";
 import { getBeijingClockParts, getBeijingDateStr } from "@/lib/time/beijing";
 import { SENTIMENT_STAGES, SHORT_TERM_MODES } from "./catalog";
 import {
+  BREADTH_DATA_UNAVAILABLE_STAGE,
   computeChiNextRealBreadth,
   computeFullMarketBreadth,
   extractExternalRadarSeedCandidates,
@@ -1782,6 +1783,7 @@ export async function generateMultiSystemRecommendations(options?: {
   // 第一步：优先使用全市场 ~5,225 股实时宽度接管情绪周期与三级熔断（缺失时自动回退样本）
   const hasFullBreadth = Boolean(
     liveFullBreadth &&
+      liveFullBreadth.stage !== BREADTH_DATA_UNAVAILABLE_STAGE &&
       (liveFullBreadth.totalActiveNonSt >= 1000 ||
         Boolean(options?.fullMarketCatalogOverride))
   );
@@ -1796,9 +1798,9 @@ export async function generateMultiSystemRecommendations(options?: {
   let effectiveMaxPosPct = 30;
   let effectiveMaxPosLabel = "20%–30%";
 
-  if (hasFullBreadth && liveFullBreadth) {
+  if (hasFullBreadth && liveFullBreadth && liveFullBreadth.stage !== BREADTH_DATA_UNAVAILABLE_STAGE) {
     const b = liveFullBreadth;
-    detectedStage = b.stage;
+    detectedStage = liveFullBreadth.stage;
     circuitBreakerLevel = b.circuitBreakerLevel;
     sampleCircuitBreaker = b.circuitBreakerLevel === 2;
     circuitBreakerSummary = `【全市场 ${b.totalActiveNonSt} 股真实宽度接管】${b.breakerReason}`;

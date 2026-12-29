@@ -328,7 +328,7 @@ async function loadRadarTabPool(timeoutMs: number): Promise<TabPoolBundle> {
   if (isSupabaseServerPersistenceConfigured()) {
     const rows = await supabaseRestSelect<DiscoveryRow>(
       "market_discovery_snapshots",
-      "select=scan_date,saved_at,payload_json&order=scan_date.desc,saved_at.desc&limit=1",
+      "select=scan_date,saved_at,payload_json&total_scanned=gt.0&order=scan_date.desc,saved_at.desc&limit=1",
       Math.min(timeoutMs, 2400)
     );
     if (rows && rows.length > 0 && rows[0]?.payload_json) {

@@ -8,6 +8,7 @@ import {
   supabaseRestUpsert,
 } from "@/lib/supabase/server";
 import { getBeijingNowInfo, type PersistenceBackend } from "./daily-scan-store";
+import { isASharePreMarketWindow } from "./full-market-guard";
 import { auditStocksCninfoRisk, classifyAnnouncementRisk, type FetchLike } from "./risk-guard";
 import { evaluateFullMarketSnapshotIntegrity } from "./ui-status-helpers";
 import { RESEARCH_PROFILE_BY_CODE } from "./universe";
@@ -93,6 +94,50 @@ export interface FullMarketCandidate {
   targetSystem: string;
 }
 
+export const BREADTH_DATA_UNAVAILABLE_STAGE =
+  "数据不可用（盘前未开盘或行情异常）" as const;
+
+export type FullMarketStageLabel = SentimentStage | typeof BREADTH_DATA_UNAVAILABLE_STAGE;
+
+export type FullMarketScanAbortCode =
+  | "pre_market_no_data"
+  | "upstream_empty_quotes"
+  | "coverage_insufficient"
+  | "incomplete_breadth";
+
+export interface FullMarketUpstreamDiagnostics {
+  catalogCount: number;
+  quotedCount: number;
+  activeNonStCount: number;
+  zeroTurnoverCount: number;
+  totalTurnoverBillion: number;
+  failedBatchCount: number;
+  totalBatches: number;
+  upstreamStatusCodes: number[];
+  upstreamErrors: string[];
+  latestQuoteTimestamp: string | null;
+}
+
+/**
+ * 全市场扫描硬门禁中止异常（区分盘前无成交 `pre_market_no_data` 与盘中/盘后上游接口异常），
+ * 透出上游 HTTP 状态码与失败明细，杜绝静默吞异常或将 0 只/残缺快照写入云端。
+ */
+export class FullMarketScanGuardError extends Error {
+  readonly code: FullMarketScanAbortCode;
+  readonly diagnostics: FullMarketUpstreamDiagnostics;
+
+  constructor(
+    code: FullMarketScanAbortCode,
+    message: string,
+    diagnostics: FullMarketUpstreamDiagnostics
+  ) {
+    super(message);
+    this.name = "FullMarketScanGuardError";
+    this.code = code;
+    this.diagnostics = diagnostics;
+  }
+}
+
 export interface FullMarketBreadth {
   totalListedCatalog: number;
   totalActiveNonSt: number;
@@ -113,7 +158,7 @@ export interface FullMarketBreadth {
   growth20cmAvgPct: number;
   microCapAvgPct: number; // < 60亿
   largeCapAvgPct: number; // >= 800亿
-  stage: SentimentStage;
+  stage: FullMarketStageLabel;
   maxPositionLabel: string;
   maxPositionPct: number;
   /** 0=正常, 1=减半仓警戒, 2=体系一熔断空仓 */
@@ -194,6 +239,9 @@ export interface FullMarketDiscoveryReport {
   storageBackend?: PersistenceBackend;
   persistedToCloud?: boolean;
   persistedToLocal?: boolean;
+  /** 若因快照不完整（0只或<85%/<4500）被写入门禁拒绝落库，记录拒绝标记与原因 */
+  skippedPersistBecauseIncomplete?: boolean;
+  skipPersistReason?: string | null;
   /** 仅持久化在云端/本地 JSON 的同日历史版本数组（最多保留最近 5 版），HTTP 响应中剥离以减小体积 */
   versionHistory?: Array<Omit<FullMarketDiscoveryReport, "versionHistory">>;
   quoteCoverage?: {
@@ -290,6 +338,14 @@ export interface FullMarketQuotesFetchResult {
   cybCoverageRatio: number;
   failedBatchCount: number;
   totalBatches: number;
+  /** 上游行情接口返回过的所有 HTTP 状态码（去重） */
+  upstreamStatusCodes: number[];
+  /** 上游报错样本（去重，最多 10 条，含 HTTP 状态码 / 超时 / 空批次原因） */
+  upstreamErrors: string[];
+  /** 已返回行情但成交额为 0 的标的数（用于识别盘前 09:30 前清零） */
+  zeroTurnoverCount: number;
+  /** 上游行情中的最新时间戳（YYYYMMDDHHMMSS，便于日志排障） */
+  latestQuoteTimestamp: string | null;
 }
 
 /**
@@ -334,6 +390,10 @@ export async function fetchFullMarketQuotesWithCoverage(
   const gbkDecoder = new TextDecoder("gbk");
   let cursor = 0;
   let failedBatchCount = 0;
+  let zeroTurnoverCount = 0;
+  let latestQuoteTimestamp: string | null = null;
+  const upstreamStatusSet = new Set<number>();
+  const upstreamErrorSet = new Set<string>();
 
   async function worker() {
     while (cursor < batches.length) {
@@ -349,6 +409,7 @@ export async function fetchFullMarketQuotesWithCoverage(
             cache: "no-store",
             signal: AbortSignal.timeout(timeoutMs),
           });
+          upstreamStatusSet.add(res.status);
           if (!res.ok) {
             lastErrMsg = `HTTP ${res.status}`;
             if (attempt < retries) {
@@ -381,6 +442,10 @@ export async function fetchFullMarketQuotesWithCoverage(
             const latestPrice = parseFinite(fields[3]) ?? 0;
             const prevClose = parseFinite(fields[4]) ?? 0;
             const openPrice = parseFinite(fields[5]) ?? 0;
+            const rawTs = (fields[30] ?? "").trim();
+            if (rawTs.length >= 12 && (!latestQuoteTimestamp || rawTs > latestQuoteTimestamp)) {
+              latestQuoteTimestamp = rawTs;
+            }
             const highPrice = parseFinite(fields[33]) ?? 0;
             const lowPrice = parseFinite(fields[34]) ?? 0;
             const changePct = parseFinite(fields[32]) ?? 0;
@@ -395,6 +460,7 @@ export async function fetchFullMarketQuotesWithCoverage(
             const pb = parseFinite(fields[46]);
 
             const isSt = /ST|退/i.test(name);
+            if (amtWan <= 0) zeroTurnoverCount += 1;
             const isSuspended = latestPrice <= 0 || amtWan <= 0;
 
             byCode.set(meta.c, {
@@ -446,6 +512,9 @@ export async function fetchFullMarketQuotesWithCoverage(
 
       if (!succeeded) {
         failedBatchCount += 1;
+        if (upstreamErrorSet.size < 10) {
+          upstreamErrorSet.add(`batch#${idx + 1}: ${lastErrMsg}`);
+        }
         console.warn(
           `[full-market-scanner] 腾讯行情批次 ${idx + 1}/${batches.length} 重试 ${retries} 次后仍失败: ${lastErrMsg}`
         );
@@ -471,6 +540,10 @@ export async function fetchFullMarketQuotesWithCoverage(
     cybCoverageRatio: cybCatalogCount > 0 ? cybQuotedCount / cybCatalogCount : 1,
     failedBatchCount,
     totalBatches: batches.length,
+    upstreamStatusCodes: Array.from(upstreamStatusSet).sort((a, b) => a - b),
+    upstreamErrors: Array.from(upstreamErrorSet),
+    zeroTurnoverCount,
+    latestQuoteTimestamp,
   };
 }
 
@@ -854,6 +927,37 @@ export function computeFullMarketBreadth(
   const activeNonSt = quotes.filter((q) => !q.isSt && !q.isSuspended && q.prevClose > 0);
   const n = activeNonSt.length;
 
+  // 硬红线：禁止对 0 只样本计算情绪阶段与仓位建议（杜绝 0/5225 误判为「冰点期 / 0%–10%」）
+  if (n === 0) {
+    return {
+      totalListedCatalog: totalCatalog,
+      totalActiveNonSt: 0,
+      upCount: 0,
+      downCount: 0,
+      flatCount: 0,
+      upRatioPct: 0,
+      medianReturnPct: 0,
+      limitUpCount: 0,
+      blownBoardCount: 0,
+      blownBoardRatePct: null,
+      limitDownCount: 0,
+      bigLossCount: 0,
+      bigLossRatePct: 0,
+      totalTurnoverBillion: 0,
+      mainBoardAvgPct: 0,
+      growth20cmAvgPct: 0,
+      microCapAvgPct: 0,
+      largeCapAvgPct: 0,
+      stage: BREADTH_DATA_UNAVAILABLE_STAGE,
+      maxPositionLabel: BREADTH_DATA_UNAVAILABLE_STAGE,
+      maxPositionPct: 0,
+      circuitBreakerLevel: 0,
+      breakerReason: "有效活跃非ST样本为 0（盘前未开盘或行情接口异常），禁止参与情绪周期与熔断判定",
+      circuitBreakerTriggered: false,
+      circuitBreakerReasons: [],
+    };
+  }
+
   let upCount = 0;
   let downCount = 0;
   let flatCount = 0;
@@ -1084,14 +1188,45 @@ export function computeChiNextRealBreadth(
 export async function runFullMarketDiscoveryScan(options?: {
   lookbackDays?: number;
   persist?: boolean;
+  now?: Date;
+  catalogOverride?: CompactCodeRecord[];
   quoteFetchImpl?: FetchLike;
   riskFetchImpl?: FetchLike;
+  supabaseUpsertImpl?: (
+    table: string,
+    row: Record<string, unknown>,
+    onConflict: string
+  ) => Promise<boolean>;
+  writeLocalImpl?: (filePath: string, content: string) => Promise<void>;
 }): Promise<FullMarketDiscoveryReport> {
   const t0 = Date.now();
   const lookbackDays = options?.lookbackDays ?? 7;
-  const bj = getBeijingNowInfo();
+  const now = options?.now ?? new Date();
+  const bj = getBeijingNowInfo(now);
+  const preMarket = isASharePreMarketWindow(now);
 
-  const catalog = await loadAShareCatalog();
+  // 盘前窗口硬拦截（交易日 00:00–09:30）：若未注入自定义行情测试桩，开盘前直接中止扫描避免把清零盘口落库
+  if (preMarket.isPreMarket && !options?.quoteFetchImpl) {
+    const preDiagnostics: FullMarketUpstreamDiagnostics = {
+      catalogCount: 0,
+      quotedCount: 0,
+      activeNonStCount: 0,
+      zeroTurnoverCount: 0,
+      totalTurnoverBillion: 0,
+      failedBatchCount: 0,
+      totalBatches: 0,
+      upstreamStatusCodes: [],
+      upstreamErrors: [],
+      latestQuoteTimestamp: null,
+    };
+    throw new FullMarketScanGuardError(
+      "pre_market_no_data",
+      `盘前未开盘（当前 ${bj.dateStr} ${String(bj.hour).padStart(2, "0")}:${String(bj.minute).padStart(2, "0")} < 09:30），上游当日成交额尚未产生，已中止覆盖扫描`,
+      preDiagnostics
+    );
+  }
+
+  const catalog = options?.catalogOverride ?? (await loadAShareCatalog());
   const quoteRes = await fetchFullMarketQuotesWithCoverage(catalog, {
     fetchImpl: options?.quoteFetchImpl,
     concurrency: 6,
@@ -1099,25 +1234,78 @@ export async function runFullMarketDiscoveryScan(options?: {
     timeoutMs: 8000,
   });
 
-  // Batch 2 P0：全市场覆盖率 90%（创业板 85%）硬门控——覆盖不足立即 Fail-Closed 报错，绝不用残缺数据接管熔断或覆盖云端快照！
+  const baseDiagnostics = (
+    activeNonStCount: number,
+    totalTurnoverBillion: number
+  ): FullMarketUpstreamDiagnostics => ({
+    catalogCount: quoteRes.catalogCount,
+    quotedCount: quoteRes.quotedCount,
+    activeNonStCount,
+    zeroTurnoverCount: quoteRes.zeroTurnoverCount,
+    totalTurnoverBillion,
+    failedBatchCount: quoteRes.failedBatchCount,
+    totalBatches: quoteRes.totalBatches,
+    upstreamStatusCodes: quoteRes.upstreamStatusCodes,
+    upstreamErrors: quoteRes.upstreamErrors,
+    latestQuoteTimestamp: quoteRes.latestQuoteTimestamp,
+  });
+
+  // Batch 2 P0：全市场覆盖率 90%（创业板 85%）硬门控——覆盖不足立即 Fail-Closed 报错并透出上游状态码/错误
   if (
     quoteRes.coverageRatio < FULL_MARKET_MIN_COVERAGE_RATIO ||
     quoteRes.cybCoverageRatio < CHINEXT_MIN_COVERAGE_RATIO
   ) {
+    const statusText =
+      quoteRes.upstreamStatusCodes.length > 0
+        ? `上游HTTP=[${quoteRes.upstreamStatusCodes.join(",")}]`
+        : "上游无HTTP响应";
+    const errSample =
+      quoteRes.upstreamErrors.length > 0
+        ? `，错误样本：${quoteRes.upstreamErrors.slice(0, 3).join("；")}`
+        : "";
     const errMsg = `全市场行情覆盖率不足（全市场 ${quoteRes.quotedCount}/${quoteRes.catalogCount} = ${(
       quoteRes.coverageRatio * 100
     ).toFixed(1)}% < ${FULL_MARKET_MIN_COVERAGE_RATIO * 100}%，创业板 ${quoteRes.cybQuotedCount}/${
       quoteRes.cybCatalogCount
     } = ${(quoteRes.cybCoverageRatio * 100).toFixed(1)}% < ${
       CHINEXT_MIN_COVERAGE_RATIO * 100
-    }%，失败批次 ${quoteRes.failedBatchCount}/${quoteRes.totalBatches}），按 Fail-Closed 中止扫描并拒绝覆盖快照`;
+    }%，失败批次 ${quoteRes.failedBatchCount}/${quoteRes.totalBatches}，${statusText}${errSample}），按 Fail-Closed 中止扫描并拒绝覆盖快照`;
     console.error(`[full-market-scanner] ${errMsg}`);
-    throw new Error(errMsg);
+    throw new FullMarketScanGuardError(
+      quoteRes.quotedCount === 0 ? "upstream_empty_quotes" : "coverage_insufficient",
+      errMsg,
+      baseDiagnostics(0, 0)
+    );
   }
 
   const quotesByCode = quoteRes.byCode;
   const allQuotes = Array.from(quotesByCode.values());
   const breadth = computeFullMarketBreadth(catalog.length, allQuotes);
+
+  // 盘前成交归零 / 0 只有效非ST / 完整性未达标硬门禁：严禁继续向下游归档或污染云端快照！
+  const breadthIntegrity = evaluateFullMarketSnapshotIntegrity(breadth);
+  if (breadth.totalActiveNonSt === 0 || breadth.totalTurnoverBillion <= 0) {
+    const diag = baseDiagnostics(breadth.totalActiveNonSt, breadth.totalTurnoverBillion);
+    const isPreMarketZero =
+      preMarket.isPreMarket ||
+      (quoteRes.quotedCount > 0 && quoteRes.zeroTurnoverCount >= quoteRes.quotedCount * 0.9);
+    const code: FullMarketScanAbortCode = isPreMarketZero
+      ? "pre_market_no_data"
+      : "upstream_empty_quotes";
+    const errMsg = isPreMarketZero
+      ? `探测到全市场当日成交额归零（有效非ST 0/${catalog.length} 只，零成交 ${quoteRes.zeroTurnoverCount}/${quoteRes.quotedCount} 只，最新行情时间戳 ${quoteRes.latestQuoteTimestamp ?? "未知"}），判定为盘前未开盘清零（pre_market_no_data），已中止覆盖并不落盘`
+      : `全市场实扫有效非ST为 0/${catalog.length} 只（上游HTTP=[${quoteRes.upstreamStatusCodes.join(",")}]，失败批次 ${quoteRes.failedBatchCount}/${quoteRes.totalBatches}，错误：${quoteRes.upstreamErrors.slice(0, 3).join("；") || "行情成交额异常归零"}），已按 Fail-Closed 中止落盘`;
+    console.error(`[full-market-scanner] [${code}] ${errMsg}`);
+    throw new FullMarketScanGuardError(code, errMsg, diag);
+  }
+
+  if (!breadthIntegrity.isComplete) {
+    const diag = baseDiagnostics(breadth.totalActiveNonSt, breadth.totalTurnoverBillion);
+    const errMsg = `${breadthIntegrity.reason ?? "快照完整性校验未通过"}（上游HTTP=[${quoteRes.upstreamStatusCodes.join(",")}]，失败批次 ${quoteRes.failedBatchCount}/${quoteRes.totalBatches}），已拒绝写入云端与本地快照`;
+    console.error(`[full-market-scanner] [incomplete_breadth] ${errMsg}`);
+    throw new FullMarketScanGuardError("incomplete_breadth", errMsg, diag);
+  }
+
   const chiNextBreadth = computeChiNextRealBreadth(allQuotes, breadth.circuitBreakerLevel);
   const cninfoRes = await fetchCninfoStatutoryEvents(lookbackDays, quotesByCode);
   const events = cninfoRes.events;
@@ -1412,95 +1600,121 @@ export async function runFullMarketDiscoveryScan(options?: {
 
   let persistedToCloud = false;
   let persistedToLocal = false;
+  let skippedPersistBecauseIncomplete = false;
+  let skipPersistReason: string | null = null;
+
   if (options?.persist !== false) {
-    // 保留同日历史快照版本（最多 5 版），存入 payload_json.versionHistory（无需破坏性数据库表结构迁移）
-    const cleanCurrent = stripVersionHistory(report);
-    const existingRaw = await readRawDiscoverySnapshot(report.scanDate).catch(() => null);
-    const priorVersions: Array<Omit<FullMarketDiscoveryReport, "versionHistory">> = [];
-    if (existingRaw?.report) {
-      const existingList =
-        Array.isArray(existingRaw.report.versionHistory) &&
-        existingRaw.report.versionHistory.length > 0
-          ? existingRaw.report.versionHistory
-          : [stripVersionHistory(existingRaw.report)];
-      for (const v of existingList) {
-        const vid = v.versionId || v.generatedAt;
-        if (!vid || vid === cleanCurrent.versionId) continue;
-        // 若旧版为残缺快照（<85% / <4500），在写入全新完整快照时自动淘汰旧残缺版
-        if (!evaluateFullMarketSnapshotIntegrity(v.breadth).isComplete) continue;
-        priorVersions.push(stripVersionHistory({ ...v, versionId: vid }));
-      }
-    }
-    const payloadToStore: FullMarketDiscoveryReport = {
-      ...cleanCurrent,
-      versionHistory: [cleanCurrent, ...priorVersions].slice(0, MAX_VERSIONS_PER_DATE),
-    };
-
-    if (isSupabaseServerPersistenceConfigured()) {
-      const [okSnap] = await Promise.all([
-        supabaseRestUpsert(
-          "market_discovery_snapshots",
-          {
-            scan_date: report.scanDate,
-            total_scanned: breadth.totalActiveNonSt,
-            limit_up_count: breadth.limitUpCount,
-            limit_down_count: breadth.limitDownCount,
-            blown_board_rate_pct: breadth.blownBoardRatePct,
-            total_turnover_billion: breadth.totalTurnoverBillion,
-            market_stage: breadth.stage,
-            circuit_breaker_triggered: breadth.circuitBreakerTriggered,
-            announcements_count: events.length,
-            payload_json: payloadToStore,
-            saved_at: report.generatedAt,
-            updated_at: report.generatedAt,
-          },
-          "scan_date"
-        ),
-        // 同步写入 Milestone 3 每日 1 行宽度与熔断结构化日志表 market_breadth_daily
-        supabaseRestUpsert(
-          "market_breadth_daily",
-          {
-            scan_date: report.scanDate,
-            total_stocks: breadth.totalActiveNonSt,
-            up_count: breadth.upCount,
-            down_count: breadth.downCount,
-            up_ratio: round4(breadth.upRatioPct / 100),
-            median_return: round4(breadth.medianReturnPct / 100),
-            limit_up_count: breadth.limitUpCount,
-            limit_down_count: breadth.limitDownCount,
-            blown_board_count: breadth.blownBoardCount,
-            blown_board_rate:
-              breadth.blownBoardRatePct !== null
-                ? round4(breadth.blownBoardRatePct / 100)
-                : null,
-            big_loss_count: breadth.bigLossCount,
-            big_loss_rate: round4(breadth.bigLossRatePct / 100),
-            total_turnover_yi: breadth.totalTurnoverBillion,
-            market_stage: breadth.stage,
-            circuit_breaker_level: breadth.circuitBreakerLevel,
-            breaker_reason: breadth.breakerReason,
-            updated_at: report.generatedAt,
-          },
-          "scan_date"
-        ),
-      ]);
-      persistedToCloud = okSnap;
-    }
-
-    try {
-      await mkdir(DISCOVERY_DIR, { recursive: true });
-      await writeFile(
-        path.join(DISCOVERY_DIR, `${report.scanDate}.json`),
-        JSON.stringify(payloadToStore, null, 2),
-        "utf-8"
+    // 写入前最终硬门禁：当 effectiveCount === 0 或未通过完整性校验（<85% 或 <4500 只）时，
+    // 严禁写入 Supabase 主表、market_breadth_daily、versionHistory 与本地 JSON！
+    const finalIntegrity = evaluateFullMarketSnapshotIntegrity(report.breadth);
+    if (finalIntegrity.effectiveCount === 0 || !finalIntegrity.isComplete) {
+      skippedPersistBecauseIncomplete = true;
+      skipPersistReason =
+        finalIntegrity.reason ??
+        `有效非ST股数 ${finalIntegrity.effectiveCount}/${finalIntegrity.catalogTotal} 未达完整性门槛，拒绝落库`;
+      console.warn(
+        `[full-market-scanner] 写入门禁拦截：${skipPersistReason}，已跳过 Supabase 主表与 versionHistory 持久化`
       );
-      persistedToLocal = true;
-    } catch (err) {
-      if (!persistedToCloud) {
-        console.error(
-          `[full-market-scanner] 全市场快照云端与本地双写均失败 (${report.scanDate}):`,
-          err instanceof Error ? err.message : String(err)
-        );
+    } else {
+      // 保留同日历史快照版本（最多 5 版），存入 payload_json.versionHistory（剔除任何 0 只或残缺历史版）
+      const cleanCurrent = stripVersionHistory(report);
+      const existingRaw = await readRawDiscoverySnapshot(report.scanDate, {
+        includeZeroDirty: false,
+      }).catch(() => null);
+      const priorVersions: Array<Omit<FullMarketDiscoveryReport, "versionHistory">> = [];
+      if (existingRaw?.report) {
+        const existingList =
+          Array.isArray(existingRaw.report.versionHistory) &&
+          existingRaw.report.versionHistory.length > 0
+            ? existingRaw.report.versionHistory
+            : [stripVersionHistory(existingRaw.report)];
+        for (const v of existingList) {
+          const vid = v.versionId || v.generatedAt;
+          if (!vid || vid === cleanCurrent.versionId) continue;
+          const vIntegrity = evaluateFullMarketSnapshotIntegrity(v.breadth);
+          if (vIntegrity.effectiveCount === 0 || !vIntegrity.isComplete) continue;
+          priorVersions.push(stripVersionHistory({ ...v, versionId: vid }));
+        }
+      }
+      const payloadToStore: FullMarketDiscoveryReport = {
+        ...cleanCurrent,
+        versionHistory: [cleanCurrent, ...priorVersions].slice(0, MAX_VERSIONS_PER_DATE),
+      };
+
+      const upsertFn =
+        options?.supabaseUpsertImpl ??
+        (isSupabaseServerPersistenceConfigured()
+          ? (table: string, row: Record<string, unknown>, onConflict: string) =>
+              supabaseRestUpsert(table, row, onConflict)
+          : null);
+
+      if (upsertFn) {
+        const [okSnap] = await Promise.all([
+          upsertFn(
+            "market_discovery_snapshots",
+            {
+              scan_date: report.scanDate,
+              total_scanned: breadth.totalActiveNonSt,
+              limit_up_count: breadth.limitUpCount,
+              limit_down_count: breadth.limitDownCount,
+              blown_board_rate_pct: breadth.blownBoardRatePct,
+              total_turnover_billion: breadth.totalTurnoverBillion,
+              market_stage: breadth.stage,
+              circuit_breaker_triggered: breadth.circuitBreakerTriggered,
+              announcements_count: events.length,
+              payload_json: payloadToStore,
+              saved_at: report.generatedAt,
+              updated_at: report.generatedAt,
+            },
+            "scan_date"
+          ),
+          // 同步写入 Milestone 3 每日 1 行宽度与熔断结构化日志表 market_breadth_daily
+          upsertFn(
+            "market_breadth_daily",
+            {
+              scan_date: report.scanDate,
+              total_stocks: breadth.totalActiveNonSt,
+              up_count: breadth.upCount,
+              down_count: breadth.downCount,
+              up_ratio: round4(breadth.upRatioPct / 100),
+              median_return: round4(breadth.medianReturnPct / 100),
+              limit_up_count: breadth.limitUpCount,
+              limit_down_count: breadth.limitDownCount,
+              blown_board_count: breadth.blownBoardCount,
+              blown_board_rate:
+                breadth.blownBoardRatePct !== null
+                  ? round4(breadth.blownBoardRatePct / 100)
+                  : null,
+              big_loss_count: breadth.bigLossCount,
+              big_loss_rate: round4(breadth.bigLossRatePct / 100),
+              total_turnover_yi: breadth.totalTurnoverBillion,
+              market_stage: breadth.stage,
+              circuit_breaker_level: breadth.circuitBreakerLevel,
+              breaker_reason: breadth.breakerReason,
+              updated_at: report.generatedAt,
+            },
+            "scan_date"
+          ),
+        ]);
+        persistedToCloud = okSnap;
+      }
+
+      try {
+        const targetPath = path.join(DISCOVERY_DIR, `${report.scanDate}.json`);
+        if (options?.writeLocalImpl) {
+          await options.writeLocalImpl(targetPath, JSON.stringify(payloadToStore, null, 2));
+        } else {
+          await mkdir(DISCOVERY_DIR, { recursive: true });
+          await writeFile(targetPath, JSON.stringify(payloadToStore, null, 2), "utf-8");
+        }
+        persistedToLocal = true;
+      } catch (err) {
+        if (!persistedToCloud) {
+          console.error(
+            `[full-market-scanner] 全市场快照云端与本地双写均失败 (${report.scanDate}):`,
+            err instanceof Error ? err.message : String(err)
+          );
+        }
       }
     }
   }
@@ -1514,6 +1728,8 @@ export async function runFullMarketDiscoveryScan(options?: {
       : "none",
     persistedToCloud,
     persistedToLocal,
+    skippedPersistBecauseIncomplete,
+    skipPersistReason,
   };
 }
 
@@ -1598,6 +1814,24 @@ function normalizeLoadedReport(report: FullMarketDiscoveryReport): FullMarketDis
   const clean = stripVersionHistory(report);
   const b = clean.breadth;
   if (!b) return clean;
+  // 兼容兜底：历史遗留的 0 只快照禁止再显示「冰点期 / 0%–10%」，统一矫正为「数据不可用（盘前未开盘或行情异常）」
+  if ((b.totalActiveNonSt ?? 0) === 0) {
+    return {
+      ...clean,
+      breadth: {
+        ...b,
+        totalActiveNonSt: 0,
+        stage: BREADTH_DATA_UNAVAILABLE_STAGE,
+        maxPositionLabel: BREADTH_DATA_UNAVAILABLE_STAGE,
+        maxPositionPct: 0,
+        circuitBreakerLevel: 0,
+        circuitBreakerTriggered: false,
+        circuitBreakerReasons: [],
+        breakerReason:
+          "有效活跃非ST样本为 0（盘前未开盘或行情接口异常），禁止参与情绪周期与熔断判定",
+      },
+    };
+  }
   const level: 0 | 1 | 2 =
     b.circuitBreakerLevel === 0 || b.circuitBreakerLevel === 1 || b.circuitBreakerLevel === 2
       ? b.circuitBreakerLevel
@@ -1621,6 +1855,22 @@ function normalizeLoadedReport(report: FullMarketDiscoveryReport): FullMarketDis
   };
 }
 
+function isNonEmptyDiscoveryReport(
+  report: Pick<FullMarketDiscoveryReport, "breadth"> | null | undefined
+): boolean {
+  const activeCount = report?.breadth?.totalActiveNonSt;
+  return typeof activeCount === "number" && Number.isFinite(activeCount) && activeCount > 0;
+}
+
+/**
+ * 过滤掉 effectiveCount === 0 的脏快照版本（供版本列表与默认读取共用）。
+ */
+export function filterValidDiscoveryVersions(
+  entries: Array<Omit<FullMarketDiscoveryReport, "versionHistory">>
+): Array<Omit<FullMarketDiscoveryReport, "versionHistory">> {
+  return entries.filter((v) => isNonEmptyDiscoveryReport(v));
+}
+
 function toVersionMeta(
   entry: Omit<FullMarketDiscoveryReport, "versionHistory">
 ): FullMarketSnapshotVersionMeta {
@@ -1638,46 +1888,85 @@ function toVersionMeta(
 }
 
 async function readRawDiscoverySnapshot(
-  dateStr?: string
+  dateStr?: string,
+  options?: { maxDate?: string; includeZeroDirty?: boolean }
 ): Promise<{ report: FullMarketDiscoveryReport; backend: PersistenceBackend } | null> {
   const validDate = dateStr && /^\d{4}-\d{2}-\d{2}$/.test(dateStr) ? dateStr : undefined;
+  const maxDate =
+    options?.maxDate && /^\d{4}-\d{2}-\d{2}$/.test(options.maxDate)
+      ? options.maxDate
+      : undefined;
+  const skipZero = options?.includeZeroDirty !== true;
 
   if (isSupabaseServerPersistenceConfigured()) {
-    const query = validDate
-      ? `select=scan_date,payload_json&scan_date=eq.${encodeURIComponent(validDate)}&limit=1`
-      : "select=scan_date,payload_json&order=scan_date.desc&limit=1";
+    const filters: string[] = [];
+    if (validDate) {
+      filters.push(`scan_date=eq.${encodeURIComponent(validDate)}`);
+    } else if (maxDate) {
+      filters.push(`scan_date=lte.${encodeURIComponent(maxDate)}`);
+    }
+    if (skipZero) {
+      // 自动跳过历史 0 只脏快照（如 2026-12-29 09:11 空快照）
+      filters.push("total_scanned=gt.0");
+    }
+    const query = `select=scan_date,payload_json&${
+      filters.length > 0 ? `${filters.join("&")}&` : ""
+    }order=scan_date.desc&limit=5`;
     const rows = await supabaseRestSelect<SupabaseDiscoveryRow>(
       "market_discovery_snapshots",
       query
     );
-    if (rows && rows.length > 0 && rows[0].payload_json) {
-      return { report: rows[0].payload_json, backend: "supabase" };
+    if (rows && rows.length > 0) {
+      for (const row of rows) {
+        if (!row.payload_json) continue;
+        if (skipZero && !isNonEmptyDiscoveryReport(row.payload_json)) {
+          const histValid = Array.isArray(row.payload_json.versionHistory)
+            ? filterValidDiscoveryVersions(row.payload_json.versionHistory)
+            : [];
+          if (histValid.length === 0) continue;
+        }
+        return { report: row.payload_json, backend: "supabase" };
+      }
     }
   }
 
-  // 本地 JSON 降级：指定日期读对应文件；未指定日期则按文件名降序取最新归档文件
+  // 本地 JSON 降级：指定日期读对应文件；未指定日期则按文件名降序跳过 0 只脏快照并满足 maxDate 约束
   try {
-    let targetFile: string | null = null;
+    const candidateFiles: string[] = [];
     if (validDate) {
-      targetFile = `${validDate}.json`;
+      candidateFiles.push(`${validDate}.json`);
     } else {
       const files = await readdir(DISCOVERY_DIR);
       const dateFiles = files
         .filter((f) => /^\d{4}-\d{2}-\d{2}\.json$/.test(f))
+        .filter((f) => !maxDate || f.slice(0, 10) <= maxDate)
         .sort((a, b) => (a < b ? 1 : -1));
-      targetFile = dateFiles[0] ?? null;
+      candidateFiles.push(...dateFiles.slice(0, 10));
     }
-    if (!targetFile) return null;
-    const raw = await readFile(path.join(DISCOVERY_DIR, targetFile), "utf-8");
-    const parsed = JSON.parse(raw) as FullMarketDiscoveryReport;
-    return { report: parsed, backend: "local_json" };
+
+    for (const file of candidateFiles) {
+      try {
+        const raw = await readFile(path.join(DISCOVERY_DIR, file), "utf-8");
+        const parsed = JSON.parse(raw) as FullMarketDiscoveryReport;
+        if (skipZero && !isNonEmptyDiscoveryReport(parsed)) {
+          const histValid = Array.isArray(parsed.versionHistory)
+            ? filterValidDiscoveryVersions(parsed.versionHistory)
+            : [];
+          if (histValid.length === 0) continue;
+        }
+        return { report: parsed, backend: "local_json" };
+      } catch {
+        continue;
+      }
+    }
+    return null;
   } catch {
     return null;
   }
 }
 
 /**
- * 列出所有已归档的全市场雷达历史快照摘要（仅拉取元数据列，不传输 payload_json，合并云端与本地降级日期）。
+ * 列出所有已归档的全市场雷达历史快照摘要（仅拉取元数据列，自动过滤 effectiveCount === 0 的脏快照）。
  */
 export async function listFullMarketDiscoverySnapshots(
   limit = 90
@@ -1687,18 +1976,19 @@ export async function listFullMarketDiscoverySnapshots(
   if (isSupabaseServerPersistenceConfigured()) {
     const rows = await supabaseRestSelect<SupabaseDiscoveryMetaRow>(
       "market_discovery_snapshots",
-      `select=scan_date,total_scanned,limit_up_count,limit_down_count,total_turnover_billion,market_stage,circuit_breaker_triggered,announcements_count,saved_at,updated_at&order=scan_date.desc&limit=${Math.max(
+      `select=scan_date,total_scanned,limit_up_count,limit_down_count,total_turnover_billion,market_stage,circuit_breaker_triggered,announcements_count,saved_at,updated_at&total_scanned=gt.0&order=scan_date.desc&limit=${Math.max(
         1,
         Math.min(180, limit)
       )}`
     );
     if (rows) {
       for (const r of rows) {
-        if (!r.scan_date) continue;
+        const totalScanned = Number(r.total_scanned ?? 0);
+        if (!r.scan_date || totalScanned <= 0) continue;
         byDate.set(r.scan_date, {
           scanDate: r.scan_date,
           savedAt: r.updated_at || r.saved_at || `${r.scan_date}T00:00:00Z`,
-          totalScanned: Number(r.total_scanned ?? 0),
+          totalScanned,
           limitUpCount: Number(r.limit_up_count ?? 0),
           limitDownCount: Number(r.limit_down_count ?? 0),
           totalTurnoverBillion:
@@ -1726,10 +2016,12 @@ export async function listFullMarketDiscoverySnapshots(
       try {
         const raw = await readFile(path.join(DISCOVERY_DIR, file), "utf-8");
         const parsed = JSON.parse(raw) as FullMarketDiscoveryReport;
+        const totalScanned = parsed.breadth?.totalActiveNonSt ?? 0;
+        if (totalScanned <= 0) continue;
         byDate.set(scanDate, {
           scanDate,
           savedAt: parsed.generatedAt || `${scanDate}T00:00:00Z`,
-          totalScanned: parsed.breadth?.totalActiveNonSt ?? 0,
+          totalScanned,
           limitUpCount: parsed.breadth?.limitUpCount ?? 0,
           limitDownCount: parsed.breadth?.limitDownCount ?? 0,
           totalTurnoverBillion: parsed.breadth?.totalTurnoverBillion ?? null,
@@ -1752,18 +2044,20 @@ export async function listFullMarketDiscoverySnapshots(
 }
 
 /**
- * 读取指定日期（或最新日期）与指定历史版本的全市场雷达快照，同时返回可选历史日期列表与当日版本列表。
+ * 读取指定日期（或最新有效日期）与指定历史版本的全市场雷达快照，
+ * 自动过滤 effectiveCount === 0 的脏快照，支持交易日盘前（00:00–09:30）回退至上一交易日完整收盘快照。
  */
 export async function readFullMarketDiscoveryWithVersions(options?: {
   dateStr?: string;
   versionId?: string;
+  maxDate?: string;
 }): Promise<{
   report: FullMarketDiscoveryReport | null;
   versionsForDate: FullMarketSnapshotVersionMeta[];
   availableDates: FullMarketSnapshotSummary[];
 }> {
   const [rawRes, availableDates] = await Promise.all([
-    readRawDiscoverySnapshot(options?.dateStr),
+    readRawDiscoverySnapshot(options?.dateStr, { maxDate: options?.maxDate }),
     listFullMarketDiscoverySnapshots(90),
   ]);
 
@@ -1772,19 +2066,25 @@ export async function readFullMarketDiscoveryWithVersions(options?: {
   }
 
   const rawReport = rawRes.report;
-  const rawList: Array<Omit<FullMarketDiscoveryReport, "versionHistory">> =
+  const rawListAll: Array<Omit<FullMarketDiscoveryReport, "versionHistory">> =
     Array.isArray(rawReport.versionHistory) && rawReport.versionHistory.length > 0
       ? rawReport.versionHistory.map((v) => stripVersionHistory(v))
       : [stripVersionHistory(rawReport)];
 
-  const versionsForDate = rawList
+  // 严格过滤掉 effectiveCount === 0 的历史脏版本
+  const validList = filterValidDiscoveryVersions(rawListAll);
+  if (validList.length === 0) {
+    return { report: null, versionsForDate: [], availableDates };
+  }
+
+  const versionsForDate = validList
     .map((v) => toVersionMeta(v))
     .sort((a, b) => (a.generatedAt < b.generatedAt ? 1 : -1));
 
   const targetVersionId = options?.versionId?.trim();
   const chosenEntry = targetVersionId
-    ? rawList.find((v) => (v.versionId || v.generatedAt) === targetVersionId) ?? rawList[0]
-    : rawList[0];
+    ? validList.find((v) => (v.versionId || v.generatedAt) === targetVersionId) ?? validList[0]
+    : validList[0];
 
   const normalized = normalizeLoadedReport(chosenEntry);
   return {
@@ -1800,11 +2100,18 @@ export async function readFullMarketDiscoveryWithVersions(options?: {
 }
 
 export async function readLatestFullMarketDiscovery(
-  dateStr?: string
+  dateStr?: string,
+  options?: { maxDate?: string }
 ): Promise<FullMarketDiscoveryReport | null> {
-  const rawRes = await readRawDiscoverySnapshot(dateStr);
+  const rawRes = await readRawDiscoverySnapshot(dateStr, { maxDate: options?.maxDate });
   if (!rawRes) return null;
-  const normalized = normalizeLoadedReport(rawRes.report);
+  const validList = Array.isArray(rawRes.report.versionHistory) && rawRes.report.versionHistory.length > 0
+    ? filterValidDiscoveryVersions(rawRes.report.versionHistory.map((v) => stripVersionHistory(v)))
+    : isNonEmptyDiscoveryReport(rawRes.report)
+    ? [stripVersionHistory(rawRes.report)]
+    : [];
+  if (validList.length === 0) return null;
+  const normalized = normalizeLoadedReport(validList[0]);
   return {
     ...normalized,
     storageBackend: rawRes.backend,

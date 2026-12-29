@@ -72,9 +72,54 @@ export function getServerAdminSecret(): {
 
 export interface AShareMarketSessionStatus {
   isClosed: boolean;
+  isPreMarket: boolean;
+  todayDate: string;
+  previousTradingDate: string;
   sessionLabel: string;
   /** 当市场处于休市时段时，最近一次产生最新行情数据的北京时间截止点（ISO +08:00） */
   latestMarketDataCutoffIso: string | null;
+}
+
+export interface ASharePreMarketWindowStatus {
+  isPreMarket: boolean;
+  todayDate: string;
+  previousTradingDate: string;
+  reason: string | null;
+}
+
+/**
+ * 判定当前北京时间是否处于交易日盘前未开盘窗口（00:00–09:29:59）：
+ * - 在 09:30 正式连续竞价开盘前，上游实时行情当日成交量/成交额会提前归零，
+ *   全市场 5,225 股扫描极易将全部标的误判为停牌（0 只）；
+ * - 此时前端默认回退上一交易日完整收盘快照，主动重扫则按 `pre_market_no_data` 中止覆盖。
+ */
+export function isASharePreMarketWindow(
+  now = new Date(),
+  options?: { extraClosedDatesEnv?: string }
+): ASharePreMarketWindowStatus {
+  const bj = getBeijingClockParts(now);
+  const tradingCheck = isAShareTradingDay(bj.dateStr, {
+    extraClosedDatesEnv: options?.extraClosedDatesEnv,
+  });
+  const previousTradingDate = getPreviousAShareTradingDay(bj.dateStr, {
+    extraClosedDatesEnv: options?.extraClosedDatesEnv,
+  });
+
+  if (tradingCheck.isTradingDay && bj.minutesOfDay < 9 * 60 + 30) {
+    return {
+      isPreMarket: true,
+      todayDate: bj.dateStr,
+      previousTradingDate,
+      reason: "盘前未开盘（09:30 开盘后更新当日数据），当前展示上一交易日收盘快照",
+    };
+  }
+
+  return {
+    isPreMarket: false,
+    todayDate: bj.dateStr,
+    previousTradingDate,
+    reason: null,
+  };
 }
 
 /**
@@ -88,26 +133,29 @@ export function getAShareMarketSessionStatus(
   const tradingCheck = isAShareTradingDay(bj.dateStr, {
     extraClosedDatesEnv: options?.extraClosedDatesEnv,
   });
+  const prevTradeDay = getPreviousAShareTradingDay(bj.dateStr, {
+    extraClosedDatesEnv: options?.extraClosedDatesEnv,
+  });
 
   if (!tradingCheck.isTradingDay) {
-    const prevTradeDay = getPreviousAShareTradingDay(bj.dateStr, {
-      extraClosedDatesEnv: options?.extraClosedDatesEnv,
-    });
     return {
       isClosed: true,
+      isPreMarket: false,
+      todayDate: bj.dateStr,
+      previousTradingDate: prevTradeDay,
       sessionLabel: `休市（${tradingCheck.reason}）`,
       latestMarketDataCutoffIso: `${prevTradeDay}T15:05:00+08:00`,
     };
   }
 
-  // 交易日盘前（00:00 ~ 09:14）：尚未集合竞价，最新行情仍为上一交易日收盘
-  if (bj.minutesOfDay < 9 * 60 + 15) {
-    const prevTradeDay = getPreviousAShareTradingDay(bj.dateStr, {
-      extraClosedDatesEnv: options?.extraClosedDatesEnv,
-    });
+  // 交易日盘前（00:00 ~ 09:29）：正式连续竞价尚未开盘，上游当日成交量/成交额常已归零，最新有效全市场收盘仍为上一交易日
+  if (bj.minutesOfDay < 9 * 60 + 30) {
     return {
       isClosed: true,
-      sessionLabel: "盘前未开市（< 09:15）",
+      isPreMarket: true,
+      todayDate: bj.dateStr,
+      previousTradingDate: prevTradeDay,
+      sessionLabel: "盘前未开盘（< 09:30）",
       latestMarketDataCutoffIso: `${prevTradeDay}T15:05:00+08:00`,
     };
   }
@@ -116,6 +164,9 @@ export function getAShareMarketSessionStatus(
   if (bj.minutesOfDay >= 11 * 60 + 35 && bj.minutesOfDay < 13 * 60) {
     return {
       isClosed: true,
+      isPreMarket: false,
+      todayDate: bj.dateStr,
+      previousTradingDate: prevTradeDay,
       sessionLabel: "午间休市（11:30–13:00）",
       latestMarketDataCutoffIso: `${bj.dateStr}T11:30:00+08:00`,
     };
@@ -125,6 +176,9 @@ export function getAShareMarketSessionStatus(
   if (bj.minutesOfDay >= 15 * 60 + 5) {
     return {
       isClosed: true,
+      isPreMarket: false,
+      todayDate: bj.dateStr,
+      previousTradingDate: prevTradeDay,
       sessionLabel: "盘后已休市（>= 15:05）",
       latestMarketDataCutoffIso: `${bj.dateStr}T15:05:00+08:00`,
     };
@@ -132,21 +186,30 @@ export function getAShareMarketSessionStatus(
 
   return {
     isClosed: false,
+    isPreMarket: false,
+    todayDate: bj.dateStr,
+    previousTradingDate: prevTradeDay,
     sessionLabel: bj.minutesOfDay < 12 * 60 ? "上午交易时段" : "下午交易时段",
     latestMarketDataCutoffIso: null,
   };
 }
 
-export type RescanCacheHitReason = "recent_within_5m" | "market_closed_no_new_data";
+export type RescanCacheHitReason =
+  | "recent_within_5m"
+  | "market_closed_no_new_data"
+  | "pre_market_no_data";
 
 export interface RescanCachePolicyDecision {
   shouldUseCache: boolean;
+  /** 为 true 表示当前处于盘前未开盘窗口，必须中止覆盖重扫（即使传了 force=true） */
+  shouldAbortRescan?: boolean;
   reason:
     | RescanCacheHitReason
     | "incomplete_snapshot"
     | "force_rescan_requested"
     | "fresh_scan_needed";
   sessionLabel: string;
+  previousTradingDate?: string;
   integrity?: FullMarketSnapshotIntegrity;
   remainingSec?: number;
   message?: string;
@@ -188,6 +251,23 @@ export function evaluateFullMarketRescanCachePolicy(
   const session = getAShareMarketSessionStatus(now, {
     extraClosedDatesEnv: options?.extraClosedDatesEnv,
   });
+
+  // 门禁 0（最高优先级）：交易日 00:00–09:30 盘前未开盘窗口，上游成交量/成交额已归零，
+  // 严禁执行重扫并覆盖云端快照（即便携带 force=true 亦按 pre_market_no_data 中止，直接回退展示上一交易日完整收盘快照）
+  if (session.isPreMarket) {
+    const integrity = latestSnapshot
+      ? evaluateFullMarketSnapshotIntegrity(latestSnapshot.breadth)
+      : undefined;
+    return {
+      shouldUseCache: Boolean(latestSnapshot && integrity?.isComplete),
+      shouldAbortRescan: true,
+      reason: "pre_market_no_data",
+      sessionLabel: session.sessionLabel,
+      previousTradingDate: session.previousTradingDate,
+      integrity,
+      message: `盘前未开盘（09:30 开盘后更新当日数据），上游当日成交额尚未产生，已中止覆盖并回退展示上一交易日（${session.previousTradingDate}）收盘快照。`,
+    };
+  }
 
   if (!latestSnapshot || !latestSnapshot.generatedAt) {
     return {

@@ -25,9 +25,20 @@ import {
   evaluateFullMarketRescanCachePolicy,
   getAShareMarketSessionStatus,
   getServerAdminSecret,
+  isASharePreMarketWindow,
   releaseOperationLock,
   tryAcquireOperationLock,
 } from "@/lib/research/full-market-guard";
+import {
+  BREADTH_DATA_UNAVAILABLE_STAGE,
+  computeFullMarketBreadth,
+  filterValidDiscoveryVersions,
+  FullMarketScanGuardError,
+  runFullMarketDiscoveryScan,
+  type CompactCodeRecord,
+  type FullMarketDiscoveryReport,
+  type RawMarketQuote,
+} from "@/lib/research/full-market-scanner";
 import { evaluateFullMarketSnapshotIntegrity } from "@/lib/research/ui-status-helpers";
 import {
   formatBeijingDateTime,
@@ -735,4 +746,178 @@ test("Server-side proxy routes attach Bearer secret only on server and expose ze
     "utf-8"
   );
   assert.ok(newHighClient.includes("/api/research/new-high/rescan"));
+});
+
+test("盘前 09:11 成交归零不落盘 + 回退上一交易日完整快照 + 透出盘中上游异常", async () => {
+  // 1) 交易日 2026-12-29 09:11（盘前未开盘窗口 00:00–09:30）判定与上一交易日回退
+  const preMarketTime = new Date("2026-12-29T09:11:00+08:00");
+  const preStatus = isASharePreMarketWindow(preMarketTime);
+  assert.equal(preStatus.isPreMarket, true);
+  assert.equal(preStatus.todayDate, "2026-12-29");
+  assert.equal(preStatus.previousTradingDate, "2026-12-28");
+  assert.ok(preStatus.reason?.includes("盘前未开盘（09:30 开盘后更新当日数据）"));
+
+  // 09:30 正式开盘后退出盘前窗口
+  assert.equal(isASharePreMarketWindow(new Date("2026-12-29T09:30:00+08:00")).isPreMarket, false);
+
+  // 2) 盘前 09:11 即便携带 force=true 点击重扫，也必须按 pre_market_no_data 中止覆盖并回退展示上一交易日完整快照
+  const prevCompleteSnapshot = {
+    scanDate: "2026-12-28",
+    generatedAt: "2026-12-28T21:47:52+08:00",
+    storageBackend: "supabase" as const,
+    breadth: { totalActiveNonSt: 5027, totalListedCatalog: 5225 },
+  };
+  const prePolicy = evaluateFullMarketRescanCachePolicy(prevCompleteSnapshot, {
+    now: preMarketTime,
+    supabaseConfigured: true,
+    force: true,
+  });
+  assert.equal(prePolicy.reason, "pre_market_no_data");
+  assert.equal(prePolicy.shouldAbortRescan, true);
+  assert.equal(prePolicy.shouldUseCache, true);
+  assert.equal(prePolicy.previousTradingDate, "2026-12-28");
+
+  // 3) 模拟盘前 09:11 拉取全市场行情时全部标的成交额 amtWan=0：严禁落盘 Supabase 或本地 JSON，直接以 pre_market_no_data 中止
+  const miniCatalog: CompactCodeRecord[] = [
+    { c: "600519.SH", s: "600519", n: "贵州茅台", b: "MAIN_SH" },
+    { c: "300750.SZ", s: "300750", n: "宁德时代", b: "CYB" },
+  ];
+  const makeQtZeroTurnoverLine = (prefix: "sh" | "sz", sym: string, name: string) => {
+    const f = new Array<string>(50).fill("0");
+    f[1] = name;
+    f[2] = sym;
+    f[3] = "100.00";
+    f[4] = "100.00";
+    f[5] = "0.00";
+    f[30] = "20261229091100";
+    f[32] = "0.00";
+    f[37] = "0"; // 盘前当日成交额归零
+    return `v_${prefix}${sym}="${f.join("~")}";`;
+  };
+
+  let upsertCalls = 0;
+  let localWriteCalls = 0;
+  await assert.rejects(
+    () =>
+      runFullMarketDiscoveryScan({
+        now: preMarketTime,
+        persist: true,
+        catalogOverride: miniCatalog,
+        quoteFetchImpl: async () =>
+          new Response(
+            [
+              makeQtZeroTurnoverLine("sh", "600519", "贵州茅台"),
+              makeQtZeroTurnoverLine("sz", "300750", "宁德时代"),
+            ].join("\n"),
+            { status: 200 }
+          ),
+        supabaseUpsertImpl: async () => {
+          upsertCalls += 1;
+          return true;
+        },
+        writeLocalImpl: async () => {
+          localWriteCalls += 1;
+        },
+      }),
+    (err: unknown) => {
+      assert.ok(err instanceof FullMarketScanGuardError);
+      assert.equal(err.code, "pre_market_no_data");
+      assert.equal(err.diagnostics.activeNonStCount, 0);
+      assert.equal(err.diagnostics.zeroTurnoverCount, 2);
+      assert.deepEqual(err.diagnostics.upstreamStatusCodes, [200]);
+      return true;
+    }
+  );
+  assert.equal(upsertCalls, 0, "盘前 0 成交扫描严禁写入 Supabase");
+  assert.equal(localWriteCalls, 0, "盘前 0 成交扫描严禁写入本地缓存");
+
+  // 4) 09:30 开盘后上游接口返回 HTTP 503 导致 0 只：必须透出上游 HTTP 状态码与错误信息，且严禁落盘
+  const inSessionTime = new Date("2026-12-29T10:15:00+08:00");
+  await assert.rejects(
+    () =>
+      runFullMarketDiscoveryScan({
+        now: inSessionTime,
+        persist: true,
+        catalogOverride: miniCatalog,
+        quoteFetchImpl: async () => new Response("Service Unavailable", { status: 503 }),
+        supabaseUpsertImpl: async () => {
+          upsertCalls += 1;
+          return true;
+        },
+        writeLocalImpl: async () => {
+          localWriteCalls += 1;
+        },
+      }),
+    (err: unknown) => {
+      assert.ok(err instanceof FullMarketScanGuardError);
+      assert.equal(err.code, "upstream_empty_quotes");
+      assert.ok(err.diagnostics.upstreamStatusCodes.includes(503));
+      assert.ok(err.diagnostics.upstreamErrors.length > 0);
+      assert.ok(err.message.includes("503"));
+      return true;
+    }
+  );
+  assert.equal(upsertCalls, 0);
+  assert.equal(localWriteCalls, 0);
+
+  // 5) 历史版本列表自动过滤 effectiveCount === 0 的脏快照（如 2026-12-29 09:11 0 只记录）
+  const dirtyZeroVersion = {
+    scanDate: "2026-12-29",
+    generatedAt: "2026-12-29T01:11:37.595Z",
+    versionId: "2026-12-29T01:11:37.595Z",
+    breadth: computeFullMarketBreadth(5225, []),
+  } as unknown as Omit<FullMarketDiscoveryReport, "versionHistory">;
+  const cleanPrevVersion = {
+    scanDate: "2026-12-28",
+    generatedAt: "2026-12-28T13:47:52.545Z",
+    versionId: "2026-12-28T13:47:52.545Z",
+    breadth: { ...computeFullMarketBreadth(5225, []), totalActiveNonSt: 5027 },
+  } as unknown as Omit<FullMarketDiscoveryReport, "versionHistory">;
+
+  const filtered = filterValidDiscoveryVersions([dirtyZeroVersion, cleanPrevVersion]);
+  assert.equal(filtered.length, 1);
+  assert.equal(filtered[0].scanDate, "2026-12-28");
+});
+
+test("0 只快照不参与情绪判定：严禁误判为冰点期 / 0%–10%，必须返回数据不可用", () => {
+  // 1) 完全空数组（0 只）
+  const emptyBreadth = computeFullMarketBreadth(5225, []);
+  assert.equal(emptyBreadth.totalActiveNonSt, 0);
+  assert.equal(emptyBreadth.stage, BREADTH_DATA_UNAVAILABLE_STAGE);
+  assert.notEqual(emptyBreadth.stage, "冰点期");
+  assert.equal(emptyBreadth.maxPositionLabel, BREADTH_DATA_UNAVAILABLE_STAGE);
+  assert.ok(!emptyBreadth.maxPositionLabel.includes("0%–10%"));
+  assert.equal(emptyBreadth.maxPositionPct, 0);
+  assert.equal(emptyBreadth.circuitBreakerTriggered, false);
+  assert.equal(emptyBreadth.circuitBreakerLevel, 0);
+
+  // 2) 全量停牌/盘前零成交（5225 只返回但全部 isSuspended=true）同样得到 0 只有效样本，严禁判冰点期
+  const allSuspendedQuotes: RawMarketQuote[] = [
+    {
+      code: "600519.SH",
+      symbol: "600519",
+      name: "贵州茅台",
+      board: "MAIN_SH",
+      latestPrice: 1500,
+      prevClose: 1500,
+      openPrice: 0,
+      highPrice: 0,
+      lowPrice: 0,
+      changePct: 0,
+      amplitude: 0,
+      turnoverAmountBillion: 0,
+      turnoverRatePct: 0,
+      peTtm: 20,
+      pb: 7,
+      floatCapBillion: 18000,
+      totalCapBillion: 18000,
+      isSt: false,
+      isSuspended: true,
+    },
+  ];
+  const zeroActiveBreadth = computeFullMarketBreadth(5225, allSuspendedQuotes);
+  assert.equal(zeroActiveBreadth.totalActiveNonSt, 0);
+  assert.equal(zeroActiveBreadth.stage, BREADTH_DATA_UNAVAILABLE_STAGE);
+  assert.equal(zeroActiveBreadth.maxPositionLabel, BREADTH_DATA_UNAVAILABLE_STAGE);
+  assert.equal(zeroActiveBreadth.circuitBreakerTriggered, false);
 });

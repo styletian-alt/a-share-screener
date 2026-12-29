@@ -26,6 +26,7 @@ import type {
   FullMarketDiscoveryReport,
   FullMarketSnapshotSummary,
   FullMarketSnapshotVersionMeta,
+  FullMarketUpstreamDiagnostics,
 } from "@/lib/research/full-market-scanner";
 import type { OosClosedLoopReport } from "@/lib/research/oos-tracker";
 import type {
@@ -49,12 +50,15 @@ interface FullMarketApiResponse extends Partial<FullMarketDiscoveryReport> {
   found?: boolean;
   requestedDate?: string | null;
   fromCache?: boolean;
-  cacheHitReason?: "recent_within_5m" | "market_closed_no_new_data" | null;
+  cacheHitReason?: "recent_within_5m" | "market_closed_no_new_data" | "pre_market_no_data" | null;
   cacheNotice?: string | null;
+  preMarketFallback?: boolean;
+  preMarketNotice?: string | null;
   sessionLabel?: string;
   cooldownRemainingSec?: number;
   availableDates?: FullMarketSnapshotSummary[];
   versionsForDate?: FullMarketSnapshotVersionMeta[];
+  upstreamDiagnostics?: FullMarketUpstreamDiagnostics;
   error?: string;
   code?: string;
   retryAfterSec?: number;
@@ -176,6 +180,7 @@ export function FullMarketPortfolioView() {
     tone: "info" | "warn" | "ok";
     text: string;
   } | null>(null);
+  const [preMarketNotice, setPreMarketNotice] = useState<string | null>(null);
   const [selectedSnapshotDate, setSelectedSnapshotDate] = useState<string>("");
   const [selectedVersionId, setSelectedVersionId] = useState<string>("");
   const [notFoundDate, setNotFoundDate] = useState<string | null>(null);
@@ -262,6 +267,7 @@ export function FullMarketPortfolioView() {
       if (Array.isArray(json.versionsForDate)) {
         setVersionsForDate(json.versionsForDate);
       }
+      setPreMarketNotice(json.preMarketFallback && json.preMarketNotice ? json.preMarketNotice : null);
 
       if (json.found === false || !json.breadth || !json.scanDate) {
         setDiscovery(null);
@@ -342,9 +348,22 @@ export function FullMarketPortfolioView() {
         return;
       }
       if (!res.ok || json.error) {
-        throw new Error(json.error || `HTTP ${res.status}`);
+        const diag = json.upstreamDiagnostics;
+        const diagSuffix = diag
+          ? `（上游 HTTP=[${diag.upstreamStatusCodes.join(",") || "无"}]，失败批次 ${diag.failedBatchCount}/${diag.totalBatches}，零成交 ${diag.zeroTurnoverCount}/${diag.quotedCount}）`
+          : "";
+        throw new Error(`${json.error || `HTTP ${res.status}`}${diagSuffix}`);
       }
       applyDiscoveryResponse(json);
+      if (json.code === "pre_market_no_data" || json.cacheHitReason === "pre_market_no_data") {
+        setRescanNotice({
+          tone: "warn",
+          text:
+            json.cacheNotice ||
+            "盘前未开盘（09:30 开盘后更新当日数据），已中止覆盖并保留上一交易日完整收盘快照。",
+        });
+        return;
+      }
       // 仅当返回完整快照时才开启 60 秒冷却，避免残缺快照被错误锁死无法补全
       const returnedIntegrity = json.breadth
         ? evaluateFullMarketSnapshotIntegrity(json.breadth)
@@ -697,7 +716,17 @@ export function FullMarketPortfolioView() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2 text-xs">
-          {isIncompleteSnapshot && snapshotIntegrity ? (
+          {preMarketNotice ? (
+        <div className="flex items-start gap-2 rounded-xl border border-blue-200 bg-blue-50 px-4 py-2.5 text-xs font-medium text-blue-950">
+          <Info className="mt-0.5 h-4 w-4 shrink-0 text-blue-700" />
+          <span>
+            {preMarketNotice}
+            {discovery?.scanDate ? `（当前快照日期：${discovery.scanDate}）` : ""}
+          </span>
+        </div>
+      ) : null}
+
+      {isIncompleteSnapshot && snapshotIntegrity ? (
             <span className="inline-flex items-center gap-1 rounded-full border border-rose-300 bg-rose-50 px-2.5 py-1 font-bold text-rose-800">
               ⚠️ 快照不完整（仅 {snapshotIntegrity.effectiveCount}/{snapshotIntegrity.catalogTotal} 只），建议强制重扫补全
             </span>
@@ -724,6 +753,16 @@ export function FullMarketPortfolioView() {
           ) : null}
         </div>
       </section>
+
+      {preMarketNotice ? (
+        <div className="flex items-start gap-2 rounded-xl border border-blue-200 bg-blue-50 px-4 py-2.5 text-xs font-medium text-blue-950">
+          <Info className="mt-0.5 h-4 w-4 shrink-0 text-blue-700" />
+          <span>
+            {preMarketNotice}
+            {discovery?.scanDate ? `（当前快照日期：${discovery.scanDate}）` : ""}
+          </span>
+        </div>
+      ) : null}
 
       {isIncompleteSnapshot && snapshotIntegrity ? (
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-950">
@@ -872,10 +911,16 @@ export function FullMarketPortfolioView() {
                       全市场真实宽度 [K]
                     </span>
                     <span className="text-lg font-extrabold text-slate-900">
-                      情绪阶段：{b.stage}
+                      情绪阶段：
+                      {b.totalActiveNonSt === 0
+                        ? "数据不可用（盘前未开盘或行情异常）"
+                        : b.stage}
                     </span>
                     <span className="rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-0.5 text-xs font-bold text-blue-800">
-                      建议短线总仓位上限：{b.maxPositionLabel}
+                      建议短线总仓位上限：
+                      {b.totalActiveNonSt === 0
+                        ? "数据不可用（盘前未开盘或行情异常）"
+                        : b.maxPositionLabel}
                     </span>
                   </div>
 
