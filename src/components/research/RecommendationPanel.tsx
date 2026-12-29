@@ -6,13 +6,16 @@ import {
   Calendar,
   CheckCircle2,
   Clock,
+  Filter,
   Flame,
+  Info,
   Loader2,
   Lock,
   RefreshCw,
   ShieldAlert,
   Sparkles,
   TrendingUp,
+  X,
 } from "lucide-react";
 import { SHORT_TERM_MODES } from "@/lib/research/catalog";
 import type {
@@ -27,8 +30,16 @@ import type {
   LiveRecommendationItem,
   MultiSystemRecommendationsResponse,
   ShortTermMarketContext,
+  ShortTermThemeLadder,
   ValueMarketContext,
 } from "@/lib/research/recommendation-engine";
+import {
+  doesRecommendationMatchTheme,
+  getThemeCategoryBadge,
+  getThemeRoleBadgeMeta,
+  isNearLimitUpByCode,
+  splitTopThemesLayout,
+} from "@/lib/research/short-term-theme-ui";
 import {
   buildFreezeDraftFromRecommendation,
   getSnapshotArchiveDate,
@@ -908,151 +919,401 @@ export function RecommendationCard({
   );
 }
 
-/** 体系一 V1.1 专属：市场情绪周期 + 熔断红线 + 最强题材 TOP5 梯队 + M1–M5 独立池 */
-function ShortTermV11ContextBanner({ ctx }: { ctx: ShortTermMarketContext }) {
+/** TOP5 主攻题材单卡：支持「上 2 核心主线 / 下 3 轮动主线」层级区分与点击筛选联动 */
+function TopThemeLadderCard({
+  theme,
+  rank,
+  variant,
+  isSelected,
+  activeMatchCount,
+  watchMatchCount,
+  onToggleSelect,
+}: {
+  theme: ShortTermThemeLadder;
+  rank: number;
+  variant: "primary" | "secondary";
+  isSelected: boolean;
+  activeMatchCount: number;
+  watchMatchCount: number;
+  onToggleSelect?: (themeName: string) => void;
+}) {
+  const isPrimary = variant === "primary";
+  const categoryBadge = getThemeCategoryBadge(theme.categoryHint);
+
+  const rankBadgeClass =
+    rank === 1
+      ? "bg-gradient-to-br from-rose-600 via-red-500 to-amber-500 text-white shadow-xs"
+      : rank === 2
+      ? "bg-gradient-to-br from-orange-500 to-rose-500 text-white shadow-xs"
+      : rank === 3
+      ? "bg-blue-600 text-white"
+      : "bg-gradient-to-br from-slate-500 to-sky-700 text-white";
+
+  const surfaceClass = isSelected
+    ? "border-blue-500 border-t-[3px] border-t-blue-600 bg-blue-50/25 ring-2 ring-blue-500/35 shadow-sm"
+    : rank === 1
+    ? "border-rose-200/90 border-t-[3px] border-t-rose-500 bg-gradient-to-br from-rose-50/55 via-white to-amber-50/35 hover:border-rose-300 hover:shadow-sm"
+    : rank === 2
+    ? "border-amber-200/90 border-t-[3px] border-t-amber-500 bg-gradient-to-br from-amber-50/45 via-white to-orange-50/30 hover:border-amber-300 hover:shadow-sm"
+    : "border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50/40 hover:shadow-xs";
+
   return (
-    <div className="space-y-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs">
-      {/* 1. 情绪周期与空仓熔断总览 */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="rounded-full bg-rose-600 px-2.5 py-0.5 text-xs font-bold text-white">
-            V1.1 情绪诊断
+    <button
+      type="button"
+      onClick={() => onToggleSelect?.(theme.themeName)}
+      aria-pressed={isSelected}
+      className={cn(
+        "group flex h-full w-full flex-col rounded-2xl border text-left transition-all duration-150 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-600",
+        isPrimary ? "p-5" : "p-4",
+        surfaceClass,
+        onToggleSelect ? "cursor-pointer" : "cursor-default"
+      )}
+    >
+      {/* 卡片头部：排名圆角数字徽标 + 题材名称 + 放大涨幅 */}
+      <span className="flex w-full items-start justify-between gap-2.5">
+        <span className="flex min-w-0 items-center gap-2.5">
+          <span
+            className={cn(
+              "inline-flex shrink-0 items-center justify-center rounded-lg font-extrabold tracking-tight tabular-nums",
+              isPrimary ? "h-7 min-w-8 px-2 text-xs" : "h-6 min-w-7 px-1.5 text-xs",
+              rankBadgeClass
+            )}
+          >
+            #{rank}
           </span>
-          <span className="text-base font-bold text-slate-900">
-            当前阶段：{ctx.stage}
+          <span
+            className={cn(
+              "truncate font-bold tracking-tight text-slate-900",
+              isPrimary ? "text-lg" : "text-base"
+            )}
+            title={theme.themeName}
+          >
+            {theme.themeName}
           </span>
-          <span className="rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-0.5 text-xs font-bold text-blue-800">
-            建议总仓位上限：{ctx.maxPositionLabel}
-          </span>
-        </div>
+        </span>
 
         <span
           className={cn(
-            "inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-bold",
-            ctx.circuitBreakerTriggered
-              ? "border-rose-300 bg-rose-100 text-rose-800"
-              : "border-emerald-200 bg-emerald-50 text-emerald-700"
+            "shrink-0 font-bold tabular-nums leading-none whitespace-nowrap",
+            isPrimary ? "text-xl" : "text-lg",
+            theme.avgChangePct > 0
+              ? "text-[var(--up)]"
+              : theme.avgChangePct < 0
+              ? "text-[var(--down)]"
+              : "text-slate-600"
           )}
         >
-          <ShieldAlert className="h-3.5 w-3.5" />
-          {ctx.circuitBreakerTriggered ? "已触发空仓熔断（0%）" : "未触发熔断红线"}
+          {theme.avgChangePct > 0 ? "+" : ""}
+          {theme.avgChangePct.toFixed(2)}%
         </span>
-      </div>
+      </span>
 
-      <p className="text-xs text-slate-600">
-        <strong>动态评分体制：</strong>
-        {ctx.weightRegimeLabel} · {ctx.circuitBreakerSummary}
-      </p>
+      {/* 主线定性彩色胶囊 + 板块家数/成交额 + 筛选命中提示 */}
+      <span className="mt-2.5 flex w-full flex-wrap items-center justify-between gap-2">
+        <span className="flex flex-wrap items-center gap-2">
+          <span
+            title={theme.categoryHint}
+            className={cn(
+              "inline-flex items-center rounded-full border px-2.5 py-0.5 text-[11px] font-semibold whitespace-nowrap",
+              categoryBadge.toneClass
+            )}
+          >
+            {categoryBadge.label}
+          </span>
+          <span className="text-xs text-slate-500 tabular-nums whitespace-nowrap">
+            {theme.stockCount}只 · {theme.totalTurnoverBillion.toFixed(0)}亿
+          </span>
+        </span>
 
-      {/* 样本盘面量化监控条 */}
-      <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6 text-xs">
-        <div className="rounded-xl bg-slate-50 p-2.5">
-          <div className="text-[11px] text-slate-500">核心池上涨占比</div>
-          <div className="mt-0.5 text-sm font-extrabold text-slate-900 tabular-nums">
-            {ctx.sampleMetrics.upRatioPct}% ({ctx.sampleMetrics.upCount}/{ctx.sampleMetrics.scannedCount})
-          </div>
-        </div>
-        <div className="rounded-xl bg-slate-50 p-2.5">
-          <div className="text-[11px] text-slate-500">强势大涨 / 大面(≤-7%)</div>
-          <div className="mt-0.5 text-sm font-extrabold tabular-nums">
-            <span className="text-[var(--up)]">{ctx.sampleMetrics.strongUpCount}</span>
-            <span className="mx-1 text-slate-400">/</span>
-            <span className="text-[var(--down)]">
-              {ctx.sampleMetrics.bigLossCount} ({ctx.sampleMetrics.bigLossRatePct}%)
+        {isSelected ? (
+          <span className="inline-flex items-center gap-1 rounded-full bg-blue-600 px-2.5 py-0.5 text-[11px] font-semibold text-white whitespace-nowrap">
+            <Filter className="h-3 w-3" />
+            已筛选
+          </span>
+        ) : activeMatchCount > 0 ? (
+          <span className="inline-flex items-center gap-1 rounded-full border border-blue-200/80 bg-blue-50/75 px-2 py-0.5 text-[11px] font-semibold text-blue-700 whitespace-nowrap transition group-hover:bg-blue-100/80">
+            命中 {activeMatchCount} 只
+          </span>
+        ) : watchMatchCount > 0 ? (
+          <span className="inline-flex items-center gap-1 rounded-full border border-amber-200/80 bg-amber-50/80 px-2 py-0.5 text-[11px] font-semibold text-amber-800 whitespace-nowrap transition group-hover:bg-amber-100/80">
+            观察池 {watchMatchCount} 只
+          </span>
+        ) : null}
+      </span>
+
+      {/* 内部竞争角色梯队 TOP3 列表 */}
+      <span
+        className={cn(
+          "mt-3.5 block w-full divide-y divide-slate-100",
+          isPrimary
+            ? "rounded-xl border border-slate-200/75 bg-white/90"
+            : "border-t border-slate-100 pt-1.5"
+        )}
+      >
+        {theme.leaders.map((leader, leaderIdx) => {
+          const roleMeta = getThemeRoleBadgeMeta(leader.role);
+          const nearLimitUp = isNearLimitUpByCode(leader.code, leader.changePct);
+          const leaderRankClass =
+            leaderIdx === 0
+              ? "border-amber-200 bg-amber-50 text-amber-800"
+              : leaderIdx === 1
+              ? "border-slate-200 bg-slate-100 text-slate-700"
+              : "border-slate-200/80 bg-slate-50 text-slate-500";
+
+          return (
+            <span
+              key={leader.code}
+              className={cn(
+                "flex items-center justify-between gap-2 transition-colors",
+                isPrimary
+                  ? "px-3 py-2.5 hover:bg-slate-50/90 first:rounded-t-xl last:rounded-b-xl"
+                  : "rounded-lg px-2 py-2 hover:bg-slate-50"
+              )}
+            >
+              <span className="flex min-w-0 items-center gap-2">
+                <span
+                  className={cn(
+                    "inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full border text-[11px] font-bold tabular-nums",
+                    leaderRankClass
+                  )}
+                >
+                  {leaderIdx + 1}
+                </span>
+                <span
+                  className={cn(
+                    "truncate font-semibold text-slate-900 whitespace-nowrap",
+                    isPrimary ? "text-[15px]" : "text-sm"
+                  )}
+                  title={`${leader.name} (${leader.code})`}
+                >
+                  {leader.name}
+                </span>
+                <span
+                  className={cn(
+                    "inline-flex shrink-0 items-center rounded-full border px-2 py-0.5 text-[11px] font-semibold whitespace-nowrap",
+                    roleMeta.toneClass
+                  )}
+                >
+                  {roleMeta.label}
+                </span>
+              </span>
+
+              <span
+                className={cn(
+                  "shrink-0 font-bold tabular-nums whitespace-nowrap",
+                  isPrimary ? "text-[15px]" : "text-sm",
+                  nearLimitUp
+                    ? "rounded-md bg-rose-50 px-2 py-0.5 text-rose-600 ring-1 ring-inset ring-rose-200/70"
+                    : leader.changePct > 0
+                    ? "text-[var(--up)]"
+                    : leader.changePct < 0
+                    ? "text-[var(--down)]"
+                    : "text-slate-600"
+                )}
+                title={nearLimitUp ? "触及/接近板块涨停阈值" : undefined}
+              >
+                {leader.changePct > 0 ? "+" : ""}
+                {leader.changePct.toFixed(2)}%
+              </span>
+            </span>
+          );
+        })}
+      </span>
+    </button>
+  );
+}
+
+/** 体系一 V1.1 专属：市场情绪周期 + 熔断红线 + 最强题材 TOP5（上 2 下 3）+ 独立口径说明条 */
+function ShortTermV11ContextBanner({
+  ctx,
+  selectedThemeName,
+  onToggleTheme,
+  themeActiveCounts,
+  themeWatchCounts,
+  hasAnyCandidates,
+}: {
+  ctx: ShortTermMarketContext;
+  selectedThemeName?: string | null;
+  onToggleTheme?: (themeName: string) => void;
+  themeActiveCounts?: Record<string, number>;
+  themeWatchCounts?: Record<string, number>;
+  hasAnyCandidates?: boolean;
+}) {
+  const { primaryThemes, secondaryThemes } = splitTopThemesLayout(ctx.topThemes);
+
+  return (
+    <div className="space-y-4">
+      {/* 1. V1.1 情绪周期与空仓熔断总览 */}
+      <div className="space-y-3 rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="rounded-full bg-rose-600 px-2.5 py-0.5 text-xs font-bold text-white">
+              V1.1 情绪诊断
+            </span>
+            <span className="text-base font-bold text-slate-900">
+              当前阶段：{ctx.stage}
+            </span>
+            <span className="rounded-lg border border-blue-200 bg-blue-50 px-2.5 py-0.5 text-xs font-bold text-blue-800">
+              建议总仓位上限：{ctx.maxPositionLabel}
             </span>
           </div>
+
+          <span
+            className={cn(
+              "inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-bold",
+              ctx.circuitBreakerTriggered
+                ? "border-rose-300 bg-rose-100 text-rose-800"
+                : "border-emerald-200 bg-emerald-50 text-emerald-700"
+            )}
+          >
+            <ShieldAlert className="h-3.5 w-3.5" />
+            {ctx.circuitBreakerTriggered ? "已触发空仓熔断（0%）" : "未触发熔断红线"}
+          </span>
         </div>
-        <div className="rounded-xl bg-slate-50 p-2.5">
-          <div className="text-[11px] text-slate-500">主板 vs 双创20CM</div>
-          <div className="mt-0.5 text-sm font-extrabold text-slate-900 tabular-nums">
-            {ctx.sampleMetrics.mainBoardAvgPct > 0 ? "+" : ""}
-            {ctx.sampleMetrics.mainBoardAvgPct}% vs{" "}
-            {ctx.sampleMetrics.growth20cmAvgPct > 0 ? "+" : ""}
-            {ctx.sampleMetrics.growth20cmAvgPct}%
+
+        <p className="text-xs text-slate-600">
+          <strong>动态评分体制：</strong>
+          {ctx.weightRegimeLabel} · {ctx.circuitBreakerSummary}
+        </p>
+
+        {/* 样本盘面量化监控条 */}
+        <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6 text-xs">
+          <div className="rounded-xl bg-slate-50 p-2.5">
+            <div className="text-[11px] text-slate-500">核心池上涨占比</div>
+            <div className="mt-0.5 text-sm font-extrabold text-slate-900 tabular-nums">
+              {ctx.sampleMetrics.upRatioPct}% ({ctx.sampleMetrics.upCount}/{ctx.sampleMetrics.scannedCount})
+            </div>
           </div>
-        </div>
-        <div className="rounded-xl bg-slate-50 p-2.5">
-          <div className="text-[11px] text-slate-500">小盘 vs 大盘权重</div>
-          <div className="mt-0.5 text-sm font-extrabold text-slate-900 tabular-nums">
-            {ctx.sampleMetrics.smallCapAvgPct > 0 ? "+" : ""}
-            {ctx.sampleMetrics.smallCapAvgPct}% vs{" "}
-            {ctx.sampleMetrics.largeCapAvgPct > 0 ? "+" : ""}
-            {ctx.sampleMetrics.largeCapAvgPct}%
+          <div className="rounded-xl bg-slate-50 p-2.5">
+            <div className="text-[11px] text-slate-500">强势大涨 / 大面(≤-7%)</div>
+            <div className="mt-0.5 text-sm font-extrabold tabular-nums">
+              <span className="text-[var(--up)]">{ctx.sampleMetrics.strongUpCount}</span>
+              <span className="mx-1 text-slate-400">/</span>
+              <span className="text-[var(--down)]">
+                {ctx.sampleMetrics.bigLossCount} ({ctx.sampleMetrics.bigLossRatePct}%)
+              </span>
+            </div>
           </div>
-        </div>
-        <div className="rounded-xl bg-slate-50 p-2.5">
-          <div className="text-[11px] text-slate-500">样本池总成交额</div>
-          <div className="mt-0.5 text-sm font-extrabold text-slate-900 tabular-nums">
-            {ctx.sampleMetrics.totalTurnoverBillion.toFixed(0)} 亿
+          <div className="rounded-xl bg-slate-50 p-2.5">
+            <div className="text-[11px] text-slate-500">主板 vs 双创20CM</div>
+            <div className="mt-0.5 text-sm font-extrabold text-slate-900 tabular-nums">
+              {ctx.sampleMetrics.mainBoardAvgPct > 0 ? "+" : ""}
+              {ctx.sampleMetrics.mainBoardAvgPct}% vs{" "}
+              {ctx.sampleMetrics.growth20cmAvgPct > 0 ? "+" : ""}
+              {ctx.sampleMetrics.growth20cmAvgPct}%
+            </div>
           </div>
-        </div>
-        <div className="rounded-xl bg-slate-50 p-2.5">
-          <div className="text-[11px] text-slate-500">M1–M5 入选池分布</div>
-          <div className="mt-0.5 text-xs font-bold text-blue-800 tabular-nums">
-            {SHORT_TERM_MODES.map((m) => `${m.id}:${ctx.modePoolCounts[m.id] ?? 0}`).join(" ")}
+          <div className="rounded-xl bg-slate-50 p-2.5">
+            <div className="text-[11px] text-slate-500">小盘 vs 大盘权重</div>
+            <div className="mt-0.5 text-sm font-extrabold text-slate-900 tabular-nums">
+              {ctx.sampleMetrics.smallCapAvgPct > 0 ? "+" : ""}
+              {ctx.sampleMetrics.smallCapAvgPct}% vs{" "}
+              {ctx.sampleMetrics.largeCapAvgPct > 0 ? "+" : ""}
+              {ctx.sampleMetrics.largeCapAvgPct}%
+            </div>
+          </div>
+          <div className="rounded-xl bg-slate-50 p-2.5">
+            <div className="text-[11px] text-slate-500">样本池总成交额</div>
+            <div className="mt-0.5 text-sm font-extrabold text-slate-900 tabular-nums">
+              {ctx.sampleMetrics.totalTurnoverBillion.toFixed(0)} 亿
+            </div>
+          </div>
+          <div className="rounded-xl bg-slate-50 p-2.5">
+            <div className="text-[11px] text-slate-500">M1–M5 入选池分布</div>
+            <div className="mt-0.5 text-xs font-bold text-blue-800 tabular-nums">
+              {SHORT_TERM_MODES.map((m) => `${m.id}:${ctx.modePoolCounts[m.id] ?? 0}`).join(" ")}
+            </div>
           </div>
         </div>
       </div>
 
-      {/* 2. 最强题材 TOP5 及内部角色梯队 */}
+      {/* 2. 最强主攻题材 TOP5 独立纯净板块（上 2 核心主线 + 下 3 轮动/潜在主线） */}
       {ctx.topThemes.length > 0 ? (
-        <div className="space-y-2 pt-1">
-          <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-bold text-slate-800">
-            <span>最强主攻题材 TOP{ctx.topThemes.length}（含内部竞争角色梯队 TOP3）</span>
-            {ctx.ebbingThemes.length > 0 ? (
-              <span className="rounded bg-slate-100 px-2 py-0.5 font-semibold text-slate-600">
-                退潮黑名单（规避）：{ctx.ebbingThemes.join("、")}
+        <div className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-2xs">
+          <div className="flex flex-wrap items-center justify-between gap-2.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <Flame className="h-5 w-5 text-rose-600" />
+              <h3 className="text-base font-bold text-slate-900">
+                最强主攻题材 TOP{ctx.topThemes.length}
+              </h3>
+              <span className="text-xs font-medium text-slate-500">
+                含内部竞争角色梯队 TOP3
               </span>
-            ) : null}
+              {hasAnyCandidates && onToggleTheme ? (
+                <span className="rounded-full border border-slate-200 bg-slate-50 px-2.5 py-0.5 text-[11px] font-medium text-slate-600">
+                  点击卡片可筛选下方标的
+                </span>
+              ) : null}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              {selectedThemeName && onToggleTheme ? (
+                <button
+                  type="button"
+                  onClick={() => onToggleTheme(selectedThemeName)}
+                  className="inline-flex items-center gap-1 rounded-full border border-blue-200 bg-blue-50 px-2.5 py-0.5 text-xs font-semibold text-blue-700 transition hover:bg-blue-100"
+                >
+                  <Filter className="h-3 w-3" />
+                  已选：{selectedThemeName}
+                  <X className="h-3 w-3" />
+                </button>
+              ) : null}
+              {ctx.ebbingThemes.length > 0 ? (
+                <span className="rounded-full border border-slate-200 bg-slate-100 px-2.5 py-0.5 text-xs font-semibold text-slate-600">
+                  退潮黑名单（规避）：{ctx.ebbingThemes.join("、")}
+                </span>
+              ) : null}
+            </div>
           </div>
-          <div className="grid grid-cols-1 gap-2 md:grid-cols-2 xl:grid-cols-5">
-            {ctx.topThemes.map((t, idx) => (
-              <div
-                key={t.themeName}
-                className="rounded-xl border border-slate-200 bg-slate-50/50 p-2.5 text-xs"
-              >
-                <div className="flex items-center justify-between gap-1">
-                  <span className="font-bold text-slate-900 truncate">
-                    #{idx + 1} {t.themeName}
-                  </span>
-                  <span
-                    className={cn(
-                      "font-bold tabular-nums",
-                      t.avgChangePct >= 0 ? "text-[var(--up)]" : "text-[var(--down)]"
-                    )}
-                  >
-                    {t.avgChangePct > 0 ? "+" : ""}
-                    {t.avgChangePct}%
-                  </span>
-                </div>
-                <div className="mt-0.5 text-[10px] text-slate-500 truncate">{t.categoryHint}</div>
-                <div className="mt-1.5 space-y-1">
-                  {t.leaders.map((l) => (
-                    <div key={l.code} className="flex items-center justify-between gap-1 text-[11px]">
-                      <span className="truncate font-medium text-slate-800">
-                        {l.name}
-                        <span className="ml-1 text-[10px] text-indigo-700">[{l.role}]</span>
-                      </span>
-                      <span
-                        className={cn(
-                          "shrink-0 font-mono tabular-nums",
-                          l.changePct >= 0 ? "text-[var(--up)]" : "text-[var(--down)]"
-                        )}
-                      >
-                        {l.changePct > 0 ? "+" : ""}
-                        {l.changePct}%
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            ))}
-          </div>
+
+          {/* 第一行：#1、#2 核心主线（桌面端 50% / 50%） */}
+          {primaryThemes.length > 0 ? (
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+              {primaryThemes.map((t, idx) => (
+                <TopThemeLadderCard
+                  key={t.themeName}
+                  theme={t}
+                  rank={idx + 1}
+                  variant="primary"
+                  isSelected={selectedThemeName === t.themeName}
+                  activeMatchCount={themeActiveCounts?.[t.themeName] ?? 0}
+                  watchMatchCount={themeWatchCounts?.[t.themeName] ?? 0}
+                  onToggleSelect={onToggleTheme}
+                />
+              ))}
+            </div>
+          ) : null}
+
+          {/* 第二行：#3、#4、#5 轮动/潜在主线（桌面端 33.3% × 3） */}
+          {secondaryThemes.length > 0 ? (
+            <div className="grid grid-cols-1 gap-3.5 md:grid-cols-3">
+              {secondaryThemes.map((t, idx) => (
+                <TopThemeLadderCard
+                  key={t.themeName}
+                  theme={t}
+                  rank={idx + 3}
+                  variant="secondary"
+                  isSelected={selectedThemeName === t.themeName}
+                  activeMatchCount={themeActiveCounts?.[t.themeName] ?? 0}
+                  watchMatchCount={themeWatchCounts?.[t.themeName] ?? 0}
+                  onToggleSelect={onToggleTheme}
+                />
+              ))}
+            </div>
+          ) : null}
         </div>
       ) : null}
 
+      {/* 3. 剥离后的独立浅灰口径说明条（位于 TOP5 区域下方，保持主板块纯净） */}
       {ctx.dataGaps.length > 0 ? (
-        <p className="text-[11px] text-slate-500">{ctx.dataGaps.join(" ")}</p>
+        <div className="flex items-start gap-2 rounded-xl border border-slate-200/80 bg-slate-50/90 px-4 py-2.5 text-xs leading-relaxed text-slate-500">
+          <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-slate-400" />
+          <div className="space-y-0.5">
+            {ctx.dataGaps.map((gap, i) => (
+              <p key={i}>{gap}</p>
+            ))}
+          </div>
+        </div>
       ) : null}
     </div>
   );
@@ -1194,6 +1455,7 @@ export function SystemRecommendationsSection({ systemId }: { systemId: SystemId 
   const [selectedVersion, setSelectedVersion] = useState<string>("");
   const [aiRankTab, setAiRankTab] = useState<AiRankTabId | "summary">("summary");
   const [viewMode, setViewMode] = useState<"formal" | "watch">("formal");
+  const [selectedThemeName, setSelectedThemeName] = useState<string | null>(null);
   const {
     data,
     loading,
@@ -1239,6 +1501,41 @@ export function SystemRecommendationsSection({ systemId }: { systemId: SystemId 
     }
     return group?.items ?? [];
   })();
+
+  const topThemes =
+    systemId === "short-term" ? data?.shortTermMarketContext?.topThemes ?? [] : [];
+  const activeSelectedThemeObj =
+    selectedThemeName
+      ? topThemes.find((t) => t.themeName === selectedThemeName) ?? null
+      : null;
+
+  const themeActiveCounts: Record<string, number> = {};
+  const themeWatchCounts: Record<string, number> = {};
+  if (systemId === "short-term" && topThemes.length > 0) {
+    for (const theme of topThemes) {
+      themeActiveCounts[theme.themeName] = renderedItems.filter((item) =>
+        doesRecommendationMatchTheme(item, theme)
+      ).length;
+      themeWatchCounts[theme.themeName] = watchItems.filter((item) =>
+        doesRecommendationMatchTheme(item, theme)
+      ).length;
+    }
+  }
+
+  const displayedItems = activeSelectedThemeObj
+    ? renderedItems.filter((item) =>
+        doesRecommendationMatchTheme(item, activeSelectedThemeObj)
+      )
+    : renderedItems;
+  const selectedThemeWatchCount = activeSelectedThemeObj
+    ? themeWatchCounts[activeSelectedThemeObj.themeName] ?? 0
+    : 0;
+  const hasAnyShortTermCandidates =
+    (group?.items.length ?? 0) > 0 || watchItems.length > 0;
+
+  const handleToggleThemeFilter = (themeName: string) => {
+    setSelectedThemeName((prev) => (prev === themeName ? null : themeName));
+  };
 
   return (
     <section className="space-y-4">
@@ -1293,6 +1590,7 @@ export function SystemRecommendationsSection({ systemId }: { systemId: SystemId 
                 setSelectedResearchDate(e.target.value);
                 setSelectedSlot("");
                 setSelectedVersion("");
+                setSelectedThemeName(null);
               }}
               className="bg-transparent text-sm font-medium text-slate-800 focus:outline-none"
             />
@@ -1306,6 +1604,7 @@ export function SystemRecommendationsSection({ systemId }: { systemId: SystemId 
                 setSelectedResearchDate(e.target.value);
                 setSelectedSlot("");
                 setSelectedVersion("");
+                setSelectedThemeName(null);
               }}
               className="rounded-xl border border-slate-200 bg-white px-2.5 py-2 text-xs font-medium text-slate-700"
             >
@@ -1321,7 +1620,10 @@ export function SystemRecommendationsSection({ systemId }: { systemId: SystemId 
             <select
               aria-label="历史快照版本"
               value={selectedVersion || data?.selectedVersionId || versionsForDate[0]?.versionId || ""}
-              onChange={(e) => setSelectedVersion(e.target.value)}
+              onChange={(e) => {
+                setSelectedVersion(e.target.value);
+                setSelectedThemeName(null);
+              }}
               className="rounded-xl border border-slate-200 bg-white px-2.5 py-2 text-xs font-medium text-slate-700"
             >
               {versionsForDate.map((v) => (
@@ -1344,6 +1646,7 @@ export function SystemRecommendationsSection({ systemId }: { systemId: SystemId 
                   onClick={() => {
                     setSelectedSlot(s);
                     setSelectedVersion("");
+                    setSelectedThemeName(null);
                   }}
                   className={cn(
                     "rounded-lg px-2 py-0.5 font-semibold",
@@ -1430,7 +1733,14 @@ export function SystemRecommendationsSection({ systemId }: { systemId: SystemId 
       ) : null}
 
       {systemId === "short-term" && data?.shortTermMarketContext ? (
-        <ShortTermV11ContextBanner ctx={data.shortTermMarketContext} />
+        <ShortTermV11ContextBanner
+          ctx={data.shortTermMarketContext}
+          selectedThemeName={activeSelectedThemeObj?.themeName ?? null}
+          onToggleTheme={handleToggleThemeFilter}
+          themeActiveCounts={themeActiveCounts}
+          themeWatchCounts={themeWatchCounts}
+          hasAnyCandidates={hasAnyShortTermCandidates}
+        />
       ) : null}
       {systemId === "value-reval" && data?.valueMarketContext ? (
         <ValueV11ContextBanner ctx={data.valueMarketContext} />
@@ -1447,6 +1757,26 @@ export function SystemRecommendationsSection({ systemId }: { systemId: SystemId 
         <ChiNextV11ContextBanner ctx={data.chiNextMarketContext} />
       ) : null}
 
+      {activeSelectedThemeObj ? (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-blue-200 bg-blue-50/75 px-4 py-2.5 text-xs text-blue-950">
+          <div className="flex flex-wrap items-center gap-2 font-semibold">
+            <Filter className="h-3.5 w-3.5 text-blue-700" />
+            <span>
+              已按主攻题材筛选：<strong>{activeSelectedThemeObj.themeName}</strong>
+              （当前列表命中 {displayedItems.length} / {renderedItems.length} 只）
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setSelectedThemeName(null)}
+            className="inline-flex items-center gap-1 rounded-lg border border-blue-300 bg-white px-2.5 py-1 text-xs font-semibold text-blue-800 transition hover:bg-blue-100/70"
+          >
+            <X className="h-3.5 w-3.5" />
+            清除题材筛选
+          </button>
+        </div>
+      ) : null}
+
       {loading ? (
         <div className="flex items-center justify-center gap-2.5 rounded-2xl border border-slate-200 bg-white py-12 text-base text-slate-600">
           <Loader2 className="h-5 w-5 animate-spin text-blue-700" />
@@ -1456,36 +1786,69 @@ export function SystemRecommendationsSection({ systemId }: { systemId: SystemId 
         <div className="rounded-2xl border border-amber-200 bg-amber-50 p-5 text-sm text-amber-900">
           {error}
         </div>
-      ) : renderedItems.length === 0 ? (
-        <div className="rounded-2xl border border-dashed border-rose-300 bg-rose-50/40 p-8 text-center text-sm text-slate-700">
-          <div className="font-bold text-rose-800">
-            {viewMode === "watch"
-              ? "忽略熔断后，策略本身亦无符合条件的观察候选（原始命中 0 只）"
-              : group?.emptyReasonKind === "circuit_breaker_blocked"
-              ? `正式建议为 0 只：被 Level 2 熔断/弱势体制拦截（原始策略命中 ${
-                  group.circuitBlockedCount ?? watchItems.length
-                } 只）`
-              : group?.emptyReasonKind === "risk_source_degraded"
-              ? "公告风控源不可用，已按 Fail-Closed 拦截全部候选（0 只输出）"
-              : "策略本身无符合条件标的（原始命中 0 只）"}
+      ) : displayedItems.length === 0 ? (
+        activeSelectedThemeObj ? (
+          <div className="rounded-2xl border border-dashed border-blue-300 bg-blue-50/35 p-8 text-center text-sm text-slate-700">
+            <div className="font-bold text-slate-900">
+              {viewMode === "formal" && selectedThemeWatchCount > 0
+                ? `当前「正式建议」受熔断控制暂无「${activeSelectedThemeObj.themeName}」标的，但「观察候选」中命中 ${selectedThemeWatchCount} 只`
+                : `当前${viewMode === "watch" ? "「观察候选」" : "「正式建议」"}暂无属于「${activeSelectedThemeObj.themeName}」的标的`}
+            </div>
+            <p className="mt-1 text-xs text-slate-600">
+              {viewMode === "formal" && selectedThemeWatchCount > 0
+                ? "可一键切换至「观察候选」查看该题材策略命中标的，或清除题材筛选。"
+                : "可点击顶部其他主攻题材卡片切换筛选，或清除当前筛选条件查看全部标的。"}
+            </p>
+            <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
+              {viewMode === "formal" && selectedThemeWatchCount > 0 ? (
+                <button
+                  type="button"
+                  onClick={() => setViewMode("watch")}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-amber-600 px-4 py-2 text-xs font-bold text-white shadow-2xs hover:bg-amber-700"
+                >
+                  查看该题材「观察候选」（{selectedThemeWatchCount} 只） →
+                </button>
+              ) : null}
+              <button
+                type="button"
+                onClick={() => setSelectedThemeName(null)}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-4 py-2 text-xs font-bold text-slate-700 hover:bg-slate-50"
+              >
+                清除题材筛选
+              </button>
+            </div>
           </div>
-          <p className="mt-1 text-xs text-slate-600">
-            {group?.emptyReasonDetail ??
-              "严守空仓优先原则与规范第 11 条：情绪退潮、触发熔断或未通过实证/价值陷阱门控时允许输出为空，严禁凑数。"}
-          </p>
-          {viewMode === "formal" && watchItems.length > 0 ? (
-            <button
-              type="button"
-              onClick={() => setViewMode("watch")}
-              className="mt-3 inline-flex items-center gap-1.5 rounded-xl bg-amber-600 px-4 py-2 text-xs font-bold text-white shadow-2xs hover:bg-amber-700"
-            >
-              切换查看「观察候选」（{watchItems.length} 只策略命中标的） →
-            </button>
-          ) : null}
-        </div>
+        ) : (
+          <div className="rounded-2xl border border-dashed border-rose-300 bg-rose-50/40 p-8 text-center text-sm text-slate-700">
+            <div className="font-bold text-rose-800">
+              {viewMode === "watch"
+                ? "忽略熔断后，策略本身亦无符合条件的观察候选（原始命中 0 只）"
+                : group?.emptyReasonKind === "circuit_breaker_blocked"
+                ? `正式建议为 0 只：被 Level 2 熔断/弱势体制拦截（原始策略命中 ${
+                    group.circuitBlockedCount ?? watchItems.length
+                  } 只）`
+                : group?.emptyReasonKind === "risk_source_degraded"
+                ? "公告风控源不可用，已按 Fail-Closed 拦截全部候选（0 只输出）"
+                : "策略本身无符合条件标的（原始命中 0 只）"}
+            </div>
+            <p className="mt-1 text-xs text-slate-600">
+              {group?.emptyReasonDetail ??
+                "严守空仓优先原则与规范第 11 条：情绪退潮、触发熔断或未通过实证/价值陷阱门控时允许输出为空，严禁凑数。"}
+            </p>
+            {viewMode === "formal" && watchItems.length > 0 ? (
+              <button
+                type="button"
+                onClick={() => setViewMode("watch")}
+                className="mt-3 inline-flex items-center gap-1.5 rounded-xl bg-amber-600 px-4 py-2 text-xs font-bold text-white shadow-2xs hover:bg-amber-700"
+              >
+                切换查看「观察候选」（{watchItems.length} 只策略命中标的） →
+              </button>
+            ) : null}
+          </div>
+        )
       ) : (
         <div className="space-y-4">
-          {renderedItems.map((item) => (
+          {displayedItems.map((item) => (
             <RecommendationCard
               key={`${viewMode}-${item.id}`}
               item={item}
